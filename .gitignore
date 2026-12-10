@@ -1,0 +1,5 @@
+/target
+/graphify-out
+# Maintainer-only docs
+/docs/BRAND.md
+/docs/DESIGN.md
