@@ -1,0 +1,54 @@
+# distrohop targets: one [[target]] per distro and desktop.
+#
+#   name             used in commands, libvirt domain names and data dirs ([a-z0-9-])
+#   distro, version  the distro and its release
+#   desktop          desktop or compositor; picks how readiness is probed
+#   desktop_version  optional, shown by `distrohop ls`
+#   session          "wayland" or "x11"
+#   backend          "disk" (unattended install from an ISO) or "bootc" (OCI image)
+#   ssh_port         host port on 127.0.0.1 forwarded to the guest's ssh; one per target
+#   user, password   the test user: autologin, sudo inside the guest
+#
+# backend = "disk" takes a [target.disk] table:
+#   installer        how the unattended install runs: "ubuntu-autoinstall"
+#   iso_url          installer ISO, cached under $XDG_CACHE_HOME/distrohop
+#   iso_sha256       its sha256
+#   recipe           directory under recipes/ with the install config
+#   disk_gib         virtual size of the base disk (default 30)
+#
+# backend = "bootc" takes a [target.bootc] table:
+#   from             base image
+#   layers           directories under images/ holding a Containerfile, applied in order
+
+[[target]]
+name = "ubuntu-gnome"
+distro = "ubuntu"
+version = "24.04.4"
+desktop = "gnome"
+desktop_version = "46"
+session = "wayland"
+backend = "disk"
+ssh_port = 2297
+user = "tester"
+password = "tester"
+
+[target.disk]
+installer = "ubuntu-autoinstall"
+iso_url = "https://releases.ubuntu.com/24.04.4/ubuntu-24.04.4-live-server-amd64.iso"
+iso_sha256 = "e907d92eeec9df64163a7e454cbc8d7755e8ddc7ed42f99dbc80c40f1a138433"
+recipe = "ubuntu-gnome"
+
+[[target]]
+name = "arch-sway"
+distro = "arch"
+version = "rolling"
+desktop = "sway"
+session = "wayland"
+backend = "bootc"
+ssh_port = 2298
+user = "tester"
+password = "tester"
+
+[target.bootc]
+from = "ghcr.io/bootcrew/arch-bootc:latest"
+layers = ["arch", "sway", "testkit"]

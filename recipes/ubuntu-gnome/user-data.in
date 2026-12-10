@@ -1,0 +1,113 @@
+#cloud-config
+# Ubuntu 24.04 autoinstall: server ISO -> Ubuntu Desktop (minimal), after
+# github.com/canonical/autoinstall-desktop (written for 22.04, adapted to 24.04).
+# `distrohop build` fills the @...@ placeholders.
+autoinstall:
+  version: 1
+  locale: en_US.UTF-8
+  keyboard:
+    layout: us
+  timezone: Etc/UTC
+  source:
+    search_drivers: false
+  apt:
+    geoip: false
+    mirror-selection:
+      primary:
+        - uri: http://archive.ubuntu.com/ubuntu
+    fallback: abort
+  storage:
+    layout:
+      name: direct
+  identity:
+    realname: Tester
+    username: @USER@
+    hostname: @HOSTNAME@
+    password: '@PASSWORD_HASH@'
+  ssh:
+    install-server: true
+    authorized-keys:
+      - '@SSH_PUBKEY@'
+  # Ubuntu Desktop uses the HWE kernel.
+  kernel:
+    flavor: hwe
+  packages:
+    - ubuntu-desktop-minimal
+  # The snaps an Ubuntu 24.04 Desktop (minimal) has. Subiquity turns these
+  # into cloud-init `snap install` commands that run on the FIRST BOOT.
+  snaps:
+    - name: firefox
+    - name: snap-store
+    - name: snapd-desktop-integration
+    - name: firmware-updater
+  drivers:
+    install: false
+  codecs:
+    install: false
+  updates: security
+  shutdown: poweroff
+  late-commands:
+    - echo "DISTROHOP-LATE-START $(date -u +%FT%TZ)" > /dev/ttyS0
+    # Network the installer received so far (all apt downloads happen before this).
+    - cat /proc/net/dev > /target/root/distrohop-netdev-late-start.txt
+    - |
+      cat > /target/root/distrohop-late-target.sh <<'EOF'
+      #!/bin/sh
+      set -eux
+      export DEBIAN_FRONTEND=noninteractive
+      # Boot splash as on Ubuntu Desktop.
+      sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"/' /etc/default/grub
+      update-grub
+      # NetworkManager renders all networking, as on Ubuntu Desktop.
+      rm -f /etc/netplan/00-installer-config*.yaml /etc/netplan/50-cloud-init.yaml
+      printf 'network:\n  version: 2\n  renderer: NetworkManager\n' > /etc/netplan/01-network-manager-all.yaml
+      chmod 600 /etc/netplan/01-network-manager-all.yaml
+      # Server enables systemd-networkd; with NetworkManager rendering, its
+      # wait-online unit holds network-online.target (and so graphical.target)
+      # for its 2 min timeout on every boot. Ubuntu Desktop does not use networkd.
+      systemctl disable systemd-networkd.service systemd-networkd.socket systemd-networkd-wait-online.service
+      # Remove server-only packages (Canonical's list, minus openssh-server).
+      # Each is removed only if installed and only if removing it takes nothing
+      # outside this list with it (the list was made for 22.04).
+      cands="btrfs-progs lvm2 xfsprogs ubuntu-server ubuntu-server-minimal binutils byobu curl dmeventd finalrd gawk kpartx mdadm ncurses-term needrestart open-iscsi sg3-utils ssh-import-id sssd thin-provisioning-tools vim tmux sosreport screen open-vm-tools motd-news-config lxd-agent-loader landscape-common htop git fonts-ubuntu-console ethtool"
+      cands="$cands $(dpkg-query -W -f '${Package}\n' 'cryptsetup*' 2>/dev/null | tr '\n' ' ')"
+      inst=""
+      for p in $cands; do
+        if [ "$(dpkg-query -W -f '${db:Status-Status}' "$p" 2>/dev/null)" = installed ]; then inst="$inst $p"; fi
+      done
+      keep=""
+      ok=""
+      for p in $inst; do
+        extra=$(apt-get -s remove "$p" | awk '/^Remv /{print $2}' | while read -r r; do
+          case " $inst " in *" $r "*) ;; *) printf '%s ' "$r" ;; esac
+        done)
+        if [ -z "$extra" ]; then ok="$ok $p"; else keep="$keep $p(needs:$extra)"; fi
+      done
+      echo "removed:$ok" > /root/distrohop-removed.txt
+      echo "kept:$keep" >> /root/distrohop-removed.txt
+      if [ -n "$ok" ]; then apt-get remove -y $ok; fi
+      # Keep cloud-init: it finishes the install (snaps) on the first boot.
+      apt-get install -y cloud-init
+      apt-get autoremove -y
+      # GDM autologin for the test user. Wayland is GDM's default; WaylandEnable stays commented.
+      f=/etc/gdm3/custom.conf
+      sed -i -e 's/^#\s*AutomaticLoginEnable\s*=.*/AutomaticLoginEnable=true/' \
+             -e 's/^#\s*AutomaticLogin\s*=.*/AutomaticLogin=@USER@/' "$f"
+      if ! grep -q '^AutomaticLoginEnable=true' "$f" || ! grep -q '^AutomaticLogin=@USER@' "$f"; then
+        sed -i '/^\[daemon\]/a AutomaticLoginEnable=true\nAutomaticLogin=@USER@' "$f"
+      fi
+      # The test user has been through GNOME's first-login welcome, else it shows on every fresh overlay.
+      install -d -o @USER@ -g @USER@ -m 0755 /home/@USER@/.config
+      echo yes > /home/@USER@/.config/gnome-initial-setup-done
+      chown @USER@:@USER@ /home/@USER@/.config/gnome-initial-setup-done
+      for p in ubuntu-desktop-minimal gdm3 gnome-shell openssh-server network-manager cloud-init; do
+        [ "$(dpkg-query -W -f '${db:Status-Status}' "$p")" = installed ]
+      done
+      dpkg-query -W -f '${Package} ${Version}\n' gnome-shell gdm3 ubuntu-desktop-minimal linux-generic-hwe-24.04 > /root/distrohop-versions.txt
+      EOF
+    - curtin in-target -- sh /root/distrohop-late-target.sh > /dev/ttyS0 2>&1
+    - cat /proc/net/dev > /target/root/distrohop-netdev-late-end.txt
+    - echo "DISTROHOP-LATE-END $(date -u +%FT%TZ)" > /dev/ttyS0
+  error-commands:
+    - echo "DISTROHOP-AUTOINSTALL-FAILED $(date -u +%FT%TZ)" > /dev/ttyS0
+    - sh -c 'tail -n 120 /var/log/installer/subiquity-server-debug.log > /dev/ttyS0 2>&1; tail -n 80 /var/log/installer/curtin-install.log > /dev/ttyS0 2>&1; true'

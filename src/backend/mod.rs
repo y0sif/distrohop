@@ -1,0 +1,70 @@
+//! The two ways a target gets its system, behind one trait.
+//!
+//! Both backends run the target as one libvirt domain in `qemu:///session`, named
+//! by [`Target::domain`]. What is common to any domain lives outside the trait:
+//! the one-VM-at-a-time check, the safety check of the defined XML
+//! ([`crate::libvirt::check_domain`], run again by the caller after every boot),
+//! waiting for the desktop, screenshots.
+
+mod bootc;
+mod disk;
+
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+
+use crate::ssh::Ssh;
+use crate::targets::{BackendSpec, Catalog, Target};
+
+/// What `distrohop ls` shows about a target's base.
+pub enum BaseState {
+    Missing,
+    /// A build started and did not finish.
+    Partial,
+    /// Built and sealed; bytes allocated on the host's disk.
+    Sealed {
+        bytes: u64,
+    },
+}
+
+/// A boot that was started.
+pub struct Booted {
+    /// When the domain was started.
+    pub started: Instant,
+    /// For a fresh boot: how long throwing away the last run's state took.
+    pub reset_took: Option<Duration>,
+}
+
+pub trait Backend {
+    /// Builds the target's base: long, prints its progress. Fails when a base
+    /// already exists.
+    fn build(&self) -> Result<()>;
+
+    /// Whether the base exists.
+    fn base_state(&self) -> Result<BaseState>;
+
+    /// Starts the target's domain and returns once it has started; the caller
+    /// waits for the desktop. `fresh` first throws away all state of the last run
+    /// (a reset); otherwise the last run's disk is kept. `console` adds a SPICE
+    /// console on 127.0.0.1, else the domain has no graphics at all. The caller
+    /// has already checked that no other domain runs, and that this one is not
+    /// running unless `fresh`.
+    fn boot(&self, fresh: bool, console: bool) -> Result<Booted>;
+
+    /// Shuts the target's domain down cleanly (a hard stop after a timeout).
+    fn stop(&self) -> Result<()>;
+
+    /// How to reach the guest's sshd.
+    fn ssh(&self) -> Result<Ssh>;
+}
+
+pub fn human_bytes(b: u64) -> String {
+    format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64)
+}
+
+pub fn for_target<'a>(target: &'a Target, catalog: &'a Catalog) -> Result<Box<dyn Backend + 'a>> {
+    Ok(match &target.backend {
+        BackendSpec::Disk(spec) => Box::new(disk::Disk::new(target, spec, catalog)?),
+        BackendSpec::Bootc(spec) => Box::new(bootc::Bootc::new(target, spec)),
+    })
+}

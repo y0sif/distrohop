@@ -1,0 +1,189 @@
+//! When is a target's desktop up, and the per-run session settings.
+//!
+//! A desktop counts as up when the test user has a logind session of the
+//! target's type (wayland or x11), the desktop's main process runs as that user,
+//! and the desktop's own check answers (GNOME: Shell's version on D-Bus). GNOME
+//! answers on D-Bus about 2 s before it draws, so for desktops with
+//! `frame_check` the wait goes on until a screenshot is no longer the dark boot
+//! splash.
+
+use std::path::Path;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+
+use crate::image;
+use crate::libvirt;
+use crate::ssh::{Reply, Ssh, sh_quote};
+use crate::targets::Target;
+
+pub struct Desktop {
+    pub name: &'static str,
+    /// The session's main process, run by the test user.
+    pub process: &'static str,
+    /// Shell run once the process is up: exits non-zero until the desktop answers,
+    /// and sets `detail` for the report.
+    pub answers: &'static str,
+    /// Also wait for a frame that is not the boot splash.
+    pub frame_check: bool,
+    /// Run in the session after every boot: changes that live in the run's disk only.
+    pub per_run: &'static str,
+}
+
+const DESKTOPS: &[Desktop] = &[
+    Desktop {
+        name: "gnome",
+        process: "gnome-shell",
+        answers: "v=$(gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell \
+                  --method org.freedesktop.DBus.Properties.Get org.gnome.Shell ShellVersion 2>/dev/null) || exit 1\n\
+                  detail=\"GNOME Shell $(printf '%s' \"$v\" | tr -dc '0-9.')\"",
+        frame_check: true,
+        // GNOME blanks and locks after 5 min idle; a test run must not.
+        per_run: "gsettings set org.gnome.desktop.session idle-delay 0 && \
+                  gsettings set org.gnome.desktop.screensaver lock-enabled false",
+    },
+    Desktop {
+        name: "sway",
+        process: "sway",
+        answers: "detail=sway",
+        frame_check: false,
+        per_run: "",
+    },
+];
+
+pub fn lookup(name: &str) -> Result<&'static Desktop> {
+    DESKTOPS
+        .iter()
+        .find(|d| d.name == name)
+        .with_context(|| format!("no readiness check for desktop {name:?} yet"))
+}
+
+fn probe_script(d: &Desktop, t: &Target) -> String {
+    let user = sh_quote(&t.user);
+    format!(
+        "sid=''
+for s in $(loginctl list-sessions --no-legend | awk -v u={user} '$3==u {{print $1}}'); do
+  if [ \"$(loginctl show-session \"$s\" -p Type --value)\" = {session} ]; then sid=$s; break; fi
+done
+[ -n \"$sid\" ] || exit 1
+state=$(loginctl show-session \"$sid\" -p State --value)
+pgrep -u {user} -x {process} >/dev/null || exit 1
+{answers}
+echo \"$detail, {session} session $sid $state\"",
+        session = t.session,
+        process = sh_quote(d.process),
+        answers = d.answers,
+    )
+}
+
+/// How long a boot took, from the moment the domain was started.
+pub struct Ready {
+    pub ssh: Duration,
+    pub answered: Duration,
+    pub on_screen: Option<Duration>,
+    pub detail: String,
+}
+
+impl Ready {
+    /// The time the desktop was up: on screen when that was checked.
+    pub fn up(&self) -> Duration {
+        self.on_screen.unwrap_or(self.answered)
+    }
+
+    pub fn describe(&self) -> String {
+        let mut s = format!(
+            "ssh {}, {} at {}",
+            secs(self.ssh),
+            self.detail,
+            secs(self.answered)
+        );
+        if let Some(t) = self.on_screen {
+            s.push_str(&format!(", on screen at {}", secs(t)));
+        }
+        s
+    }
+}
+
+pub fn secs(d: Duration) -> String {
+    format!("{:.1} s", d.as_secs_f64())
+}
+
+/// Waits for the desktop of a started domain, then applies the per-run settings.
+/// `scratch` is a directory for screenshots.
+pub fn wait_ready(
+    t: &Target,
+    ssh: &Ssh,
+    started: Instant,
+    scratch: &Path,
+    timeout: Duration,
+) -> Result<Ready> {
+    let d = lookup(&t.desktop)?;
+    let domain = t.domain();
+    let script = probe_script(d, t);
+    let mut ssh_at = None;
+    let (answered, detail) = loop {
+        if !libvirt::is_running(&domain)? {
+            bail!("{domain} stopped while booting");
+        }
+        let elapsed = started.elapsed();
+        if let Reply::Ran { ok, stdout } = ssh.run(&script)? {
+            ssh_at.get_or_insert(elapsed);
+            if ok {
+                break (started.elapsed(), stdout.trim().to_string());
+            }
+        }
+        if elapsed > timeout {
+            let shot = scratch.join("no-desktop.png");
+            let _ = image::shot(&domain, &scratch.join("frame.img"), &shot);
+            bail!(
+                "no {} desktop {} after start (ssh {}); screenshot: {}; the VM is still \
+                 running (`distrohop stop {}`)",
+                t.desktop,
+                secs(timeout),
+                if ssh_at.is_some() {
+                    "up"
+                } else {
+                    "never answered"
+                },
+                shot.display(),
+                t.name
+            );
+        }
+        sleep(Duration::from_secs(2));
+    };
+    let on_screen = if d.frame_check {
+        wait_frame(&domain, scratch, started)?
+    } else {
+        None
+    };
+    if !d.per_run.is_empty()
+        && let Err(e) = ssh.output(d.per_run)
+    {
+        eprintln!("warning: per-run desktop settings failed: {e:#}");
+    }
+    Ok(Ready {
+        ssh: ssh_at.unwrap_or(answered),
+        answered,
+        on_screen,
+        detail,
+    })
+}
+
+/// Screenshots every 0.5 s until most of the frame is lit; `None` after 20 s.
+fn wait_frame(domain: &str, scratch: &Path, started: Instant) -> Result<Option<Duration>> {
+    let file = scratch.join("frame.img");
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(20) {
+        libvirt::screenshot(domain, &file)?;
+        let lit = image::lit_fraction(&image::load(&file)?);
+        if lit > 0.5 {
+            let _ = std::fs::remove_file(&file);
+            return Ok(Some(started.elapsed()));
+        }
+        sleep(Duration::from_millis(500));
+    }
+    let _ = std::fs::remove_file(&file);
+    eprintln!("warning: the desktop answered but the screen still looks like the boot splash");
+    Ok(None)
+}

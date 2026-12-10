@@ -4,8 +4,8 @@ distrohop switches Linux distros and desktops in a VM, and resets them in second
 testing an app on the Linux setups its developer doesn't run: boot a target, install the app the
 way users do, run a scenario, check the result, reset. A real-machine "hop" mode comes later.
 
-One Rust binary. It shells out to `podman`, `bcvk`, `virsh`, `qemu-img`, `xorriso` and `ssh`
-instead of linking libvirt. Everything runs rootless in `qemu:///session`.
+One Rust binary. It shells out to `podman`, `bcvk`, `virsh`, `qemu-img`, `xorriso`, `ssh`,
+`curl` and `openssl` instead of linking libvirt. Everything runs rootless in `qemu:///session`.
 
 ## Build and check
 
@@ -27,8 +27,8 @@ cargo fmt --check
     unattended install from the distro's ISO into a base qcow2 (recipe in `recipes/<target>/`),
     booted once and sealed read-only with its UEFI variables file. Each run boots a throwaway
     qcow2 overlay; reset deletes the overlay.
-- **Bases** are built on first use and kept under `$XDG_DATA_HOME/distrohop` (6 to 13 GB each).
-  Downloads (ISOs) are cached under `$XDG_CACHE_HOME/distrohop`.
+- **Bases** are built by `distrohop build` and kept under `$XDG_DATA_HOME/distrohop` (6 to 13 GB
+  each). Downloads (ISOs) are cached under `$XDG_CACHE_HOME/distrohop`.
 - **Scenarios** live in `scenarios/<name>/`: a script run against a booted target plus host-side
   checks. The runner resets the target, snapshots the host's `/proc/bus/input/devices`, runs the
   scenario, and fails the run if the snapshot changed.

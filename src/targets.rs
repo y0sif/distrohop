@@ -1,0 +1,436 @@
+//! The target catalog: `targets.toml` and the recipe files it points at.
+//!
+//! The binary embeds the repo's `targets.toml` and recipes. `--targets FILE` (or
+//! `DISTROHOP_TARGETS`) loads another file instead; its recipes are then read from
+//! `recipes/` next to it. Every target is validated on load, so a bad file fails
+//! before any VM work starts.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+const EMBEDDED_TARGETS: &str = include_str!("../targets.toml");
+
+/// Recipe files built into the binary, by path relative to the repo root.
+const EMBEDDED_FILES: &[(&str, &str)] = &[
+    (
+        "recipes/ubuntu-gnome/user-data.in",
+        include_str!("../recipes/ubuntu-gnome/user-data.in"),
+    ),
+    (
+        "recipes/ubuntu-gnome/firstboot-info.sh",
+        include_str!("../recipes/ubuntu-gnome/firstboot-info.sh"),
+    ),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Session {
+    Wayland,
+    X11,
+}
+
+impl fmt::Display for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Session::Wayland => "wayland",
+            Session::X11 => "x11",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum BackendKind {
+    Disk,
+    Bootc,
+}
+
+/// How a disk target's unattended install runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Installer {
+    /// Ubuntu live-server ISO: casper kernel boot with `autoinstall`, a CIDATA seed,
+    /// cloud-init finishing the install on the first boot.
+    UbuntuAutoinstall,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiskSpec {
+    pub installer: Installer,
+    pub iso_url: String,
+    pub iso_sha256: String,
+    pub recipe: String,
+    #[serde(default = "default_disk_gib")]
+    pub disk_gib: u32,
+}
+
+fn default_disk_gib() -> u32 {
+    30
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootcSpec {
+    pub from: String,
+    pub layers: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum BackendSpec {
+    Disk(DiskSpec),
+    Bootc(BootcSpec),
+}
+
+impl BackendSpec {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            BackendSpec::Disk(_) => "disk",
+            BackendSpec::Bootc(_) => "bootc",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFile {
+    #[serde(default)]
+    target: Vec<RawTarget>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTarget {
+    name: String,
+    distro: String,
+    version: String,
+    desktop: String,
+    desktop_version: Option<String>,
+    session: Session,
+    backend: BackendKind,
+    ssh_port: u16,
+    user: String,
+    password: String,
+    disk: Option<DiskSpec>,
+    bootc: Option<BootcSpec>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub name: String,
+    pub distro: String,
+    pub version: String,
+    pub desktop: String,
+    pub desktop_version: Option<String>,
+    pub session: Session,
+    pub ssh_port: u16,
+    pub user: String,
+    pub password: String,
+    pub backend: BackendSpec,
+}
+
+impl Target {
+    /// The libvirt domain a run of this target boots in.
+    pub fn domain(&self) -> String {
+        format!("distrohop-{}", self.name)
+    }
+}
+
+/// The loaded targets plus where their recipe files come from.
+pub struct Catalog {
+    pub targets: Vec<Target>,
+    /// Directory holding `recipes/`; `None` reads the embedded copies.
+    root: Option<PathBuf>,
+}
+
+impl Catalog {
+    /// Loads `path`, or the embedded `targets.toml` when `path` is `None`.
+    pub fn load(path: Option<&Path>) -> Result<Catalog> {
+        match path {
+            None => Ok(Catalog {
+                targets: parse(EMBEDDED_TARGETS).context("built-in targets.toml")?,
+                root: None,
+            }),
+            Some(path) => {
+                let text = std::fs::read_to_string(path)
+                    .with_context(|| format!("reading {}", path.display()))?;
+                let targets = parse(&text).with_context(|| format!("{}", path.display()))?;
+                let root = path
+                    .parent()
+                    .map(|p| {
+                        if p.as_os_str().is_empty() {
+                            PathBuf::from(".")
+                        } else {
+                            p.to_path_buf()
+                        }
+                    })
+                    .unwrap_or_else(|| PathBuf::from("."));
+                Ok(Catalog {
+                    targets,
+                    root: Some(root),
+                })
+            }
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Result<&Target> {
+        match self.targets.iter().find(|t| t.name == name) {
+            Some(t) => Ok(t),
+            None => {
+                let names: Vec<&str> = self.targets.iter().map(|t| t.name.as_str()).collect();
+                bail!("no target named {name:?}; targets: {}", names.join(", "))
+            }
+        }
+    }
+
+    /// Reads a file of the repo layout (`recipes/<recipe>/<file>`).
+    pub fn read_file(&self, rel: &str) -> Result<String> {
+        match &self.root {
+            Some(root) => {
+                let path = root.join(rel);
+                std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading {}", path.display()))
+            }
+            None => EMBEDDED_FILES
+                .iter()
+                .find(|(p, _)| *p == rel)
+                .map(|(_, text)| (*text).to_string())
+                .with_context(|| format!("{rel} is not built into this binary")),
+        }
+    }
+}
+
+/// Parses and validates a targets file.
+fn parse(text: &str) -> Result<Vec<Target>> {
+    let raw: RawFile = toml::from_str(text)?;
+    if raw.target.is_empty() {
+        bail!("no [[target]] entries");
+    }
+    let mut names = HashSet::new();
+    let mut ports = HashSet::new();
+    let mut targets = Vec::with_capacity(raw.target.len());
+    for t in raw.target {
+        let name = t.name.clone();
+        let target = validate(t).with_context(|| format!("target {name:?}"))?;
+        if !names.insert(target.name.clone()) {
+            bail!("target {name:?} is listed twice");
+        }
+        if !ports.insert(target.ssh_port) {
+            bail!(
+                "target {name:?}: ssh_port {} is already used by another target",
+                target.ssh_port
+            );
+        }
+        targets.push(target);
+    }
+    Ok(targets)
+}
+
+fn validate(t: RawTarget) -> Result<Target> {
+    if !is_id(&t.name) {
+        bail!("name must be lowercase letters, digits and '-', starting with a letter or digit");
+    }
+    for (key, value) in [
+        ("distro", &t.distro),
+        ("version", &t.version),
+        ("desktop", &t.desktop),
+        ("password", &t.password),
+    ] {
+        if value.trim().is_empty() {
+            bail!("{key} is empty");
+        }
+    }
+    if t.ssh_port < 1024 {
+        bail!("ssh_port {} is below 1024", t.ssh_port);
+    }
+    if !is_user_name(&t.user) {
+        bail!("user {:?} is not a valid Linux user name", t.user);
+    }
+    let backend = match (t.backend, t.disk, t.bootc) {
+        (BackendKind::Disk, Some(disk), None) => {
+            validate_disk(&disk)?;
+            BackendSpec::Disk(disk)
+        }
+        (BackendKind::Bootc, None, Some(bootc)) => {
+            validate_bootc(&bootc)?;
+            BackendSpec::Bootc(bootc)
+        }
+        (BackendKind::Disk, _, _) => {
+            bail!("backend \"disk\" needs a [target.disk] table and no other")
+        }
+        (BackendKind::Bootc, _, _) => {
+            bail!("backend \"bootc\" needs a [target.bootc] table and no other")
+        }
+    };
+    Ok(Target {
+        name: t.name,
+        distro: t.distro,
+        version: t.version,
+        desktop: t.desktop,
+        desktop_version: t.desktop_version,
+        session: t.session,
+        ssh_port: t.ssh_port,
+        user: t.user,
+        password: t.password,
+        backend,
+    })
+}
+
+fn validate_disk(d: &DiskSpec) -> Result<()> {
+    let scheme_ok = ["https://", "http://", "file://"]
+        .iter()
+        .any(|s| d.iso_url.starts_with(s));
+    let file_name = d.iso_url.rsplit('/').next().unwrap_or("");
+    if !scheme_ok || file_name.is_empty() {
+        bail!("iso_url must be an http(s) or file URL ending in a file name");
+    }
+    if d.iso_sha256.len() != 64 || !d.iso_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("iso_sha256 must be 64 hex digits");
+    }
+    if !is_id(&d.recipe) {
+        bail!("recipe must name a directory under recipes/ ([a-z0-9-])");
+    }
+    if !(10..=500).contains(&d.disk_gib) {
+        bail!("disk_gib {} is outside 10..=500", d.disk_gib);
+    }
+    Ok(())
+}
+
+fn validate_bootc(b: &BootcSpec) -> Result<()> {
+    if b.from.trim().is_empty() {
+        bail!("bootc.from is empty");
+    }
+    if let Some(bad) = b.layers.iter().find(|l| !is_id(l)) {
+        bail!("bootc layer {bad:?} must name a directory under images/ ([a-z0-9-])");
+    }
+    Ok(())
+}
+
+fn is_id(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    matches!(bytes.next(), Some(b'a'..=b'z' | b'0'..=b'9'))
+        && bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+}
+
+fn is_user_name(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    s.len() <= 32
+        && matches!(bytes.next(), Some(b'a'..=b'z' | b'_'))
+        && bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const UBUNTU: &str = r#"
+[[target]]
+name = "ubuntu-gnome"
+distro = "ubuntu"
+version = "24.04.4"
+desktop = "gnome"
+session = "wayland"
+backend = "disk"
+ssh_port = 2297
+user = "tester"
+password = "tester"
+[target.disk]
+installer = "ubuntu-autoinstall"
+iso_url = "https://example.org/u.iso"
+iso_sha256 = "e907d92eeec9df64163a7e454cbc8d7755e8ddc7ed42f99dbc80c40f1a138433"
+recipe = "ubuntu-gnome"
+"#;
+
+    const SWAY: &str = r#"
+[[target]]
+name = "arch-sway"
+distro = "arch"
+version = "rolling"
+desktop = "sway"
+session = "wayland"
+backend = "bootc"
+ssh_port = 2298
+user = "tester"
+password = "tester"
+[target.bootc]
+from = "ghcr.io/bootcrew/arch-bootc:latest"
+layers = ["arch", "sway"]
+"#;
+
+    /// Each row: a description, the file text, and `None` when it must load or
+    /// `Some(fragment)` of the error it must fail with.
+    #[test]
+    fn targets_file_validation() {
+        let two = format!("{UBUNTU}{SWAY}");
+        let dup_name = format!("{UBUNTU}{}", UBUNTU.replace("2297", "2299"));
+        let dup_port = format!("{UBUNTU}{}", SWAY.replace("2298", "2297"));
+        let rows: Vec<(&str, String, Option<&str>)> = vec![
+            ("built-in file", EMBEDDED_TARGETS.to_string(), None),
+            ("disk and bootc targets", two, None),
+            ("empty file", String::new(), Some("no [[target]]")),
+            ("duplicate name", dup_name, Some("listed twice")),
+            ("duplicate ssh port", dup_port, Some("already used")),
+            (
+                "bad name",
+                UBUNTU.replace("\"ubuntu-gnome\"\ndistro", "\"Ubuntu_GNOME\"\ndistro"),
+                Some("name must be"),
+            ),
+            (
+                "privileged ssh port",
+                UBUNTU.replace("2297", "22"),
+                Some("below 1024"),
+            ),
+            (
+                "bad user",
+                UBUNTU.replace("user = \"tester\"", "user = \"Tester X\""),
+                Some("not a valid Linux user"),
+            ),
+            (
+                "disk backend without its table",
+                UBUNTU.split("[target.disk]").next().unwrap().to_string(),
+                Some("needs a [target.disk]"),
+            ),
+            (
+                "disk backend with a bootc table too",
+                format!("{UBUNTU}[target.bootc]\nfrom = \"x\"\nlayers = []\n"),
+                Some("needs a [target.disk]"),
+            ),
+            (
+                "bootc backend without its table",
+                SWAY.split("[target.bootc]").next().unwrap().to_string(),
+                Some("needs a [target.bootc]"),
+            ),
+            (
+                "short sha256",
+                UBUNTU.replace("e907d92e", "e907"),
+                Some("64 hex digits"),
+            ),
+            (
+                "iso url without a file name",
+                UBUNTU.replace("https://example.org/u.iso", "https://example.org/"),
+                Some("iso_url"),
+            ),
+            (
+                "bootc layer that is not a directory name",
+                SWAY.replace("\"sway\"]", "\"../sway\"]"),
+                Some("bootc layer"),
+            ),
+        ];
+        for (row, text, want_err) in rows {
+            let got = parse(&text);
+            match (want_err, got) {
+                (None, Ok(_)) => {}
+                (None, Err(e)) => panic!("{row}: want Ok, got error: {e:#}"),
+                (Some(frag), Ok(_)) => panic!("{row}: want an error with {frag:?}, got Ok"),
+                (Some(frag), Err(e)) => {
+                    let msg = format!("{e:#}");
+                    assert!(msg.contains(frag), "{row}: error {msg:?} lacks {frag:?}");
+                }
+            }
+        }
+    }
+}
