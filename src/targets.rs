@@ -1,8 +1,8 @@
 //! The target catalog: `targets.toml` and the recipe files it points at.
 //!
-//! The binary embeds the repo's `targets.toml` and recipes. `--targets FILE` (or
-//! `DISTROHOP_TARGETS`) loads another file instead; its recipes are then read from
-//! `recipes/` next to it. Every target is validated on load, so a bad file fails
+//! The binary embeds the repo's `targets.toml`, recipes and image layers.
+//! `--targets FILE` (or `DISTROHOP_TARGETS`) loads another file instead; its
+//! recipes and layers are then read from `recipes/` and `images/` next to it. Every target is validated on load, so a bad file fails
 //! before any VM work starts.
 
 use std::collections::HashSet;
@@ -14,7 +14,7 @@ use serde::Deserialize;
 
 const EMBEDDED_TARGETS: &str = include_str!("../targets.toml");
 
-/// Recipe files built into the binary, by path relative to the repo root.
+/// Recipe and image files built into the binary, by path relative to the repo root.
 const EMBEDDED_FILES: &[(&str, &str)] = &[
     (
         "recipes/ubuntu-gnome/user-data.in",
@@ -23,6 +23,18 @@ const EMBEDDED_FILES: &[(&str, &str)] = &[
     (
         "recipes/ubuntu-gnome/firstboot-info.sh",
         include_str!("../recipes/ubuntu-gnome/firstboot-info.sh"),
+    ),
+    (
+        "images/arch/Containerfile",
+        include_str!("../images/arch/Containerfile"),
+    ),
+    (
+        "images/sway/Containerfile",
+        include_str!("../images/sway/Containerfile"),
+    ),
+    (
+        "images/testkit/Containerfile",
+        include_str!("../images/testkit/Containerfile"),
     ),
 ];
 
@@ -78,6 +90,12 @@ fn default_disk_gib() -> u32 {
 pub struct BootcSpec {
     pub from: String,
     pub layers: Vec<String>,
+    #[serde(default = "default_bootc_disk_gib")]
+    pub disk_gib: u32,
+}
+
+fn default_bootc_disk_gib() -> u32 {
+    20
 }
 
 #[derive(Debug, Clone)]
@@ -143,7 +161,7 @@ impl Target {
 /// The loaded targets plus where their recipe files come from.
 pub struct Catalog {
     pub targets: Vec<Target>,
-    /// Directory holding `recipes/`; `None` reads the embedded copies.
+    /// Directory holding `recipes/` and `images/`; `None` reads the embedded copies.
     root: Option<PathBuf>,
 }
 
@@ -187,7 +205,8 @@ impl Catalog {
         }
     }
 
-    /// Reads a file of the repo layout (`recipes/<recipe>/<file>`).
+    /// Reads a file of the repo layout (`recipes/<recipe>/<file>`,
+    /// `images/<layer>/Containerfile`).
     pub fn read_file(&self, rel: &str) -> Result<String> {
         match &self.root {
             Some(root) => {
@@ -294,18 +313,25 @@ fn validate_disk(d: &DiskSpec) -> Result<()> {
     if !is_id(&d.recipe) {
         bail!("recipe must name a directory under recipes/ ([a-z0-9-])");
     }
-    if !(10..=500).contains(&d.disk_gib) {
-        bail!("disk_gib {} is outside 10..=500", d.disk_gib);
-    }
-    Ok(())
+    check_disk_gib(d.disk_gib)
 }
 
 fn validate_bootc(b: &BootcSpec) -> Result<()> {
-    if b.from.trim().is_empty() {
-        bail!("bootc.from is empty");
+    if b.from.trim().is_empty() || b.from.contains(char::is_whitespace) {
+        bail!("bootc.from must be an image reference");
+    }
+    if b.layers.is_empty() {
+        bail!("bootc.layers is empty");
     }
     if let Some(bad) = b.layers.iter().find(|l| !is_id(l)) {
         bail!("bootc layer {bad:?} must name a directory under images/ ([a-z0-9-])");
+    }
+    check_disk_gib(b.disk_gib)
+}
+
+fn check_disk_gib(gib: u32) -> Result<()> {
+    if !(10..=500).contains(&gib) {
+        bail!("disk_gib {gib} is outside 10..=500");
     }
     Ok(())
 }
@@ -358,7 +384,7 @@ user = "tester"
 password = "tester"
 [target.bootc]
 from = "ghcr.io/bootcrew/arch-bootc:latest"
-layers = ["arch", "sway"]
+layers = ["arch", "sway", "testkit"]
 "#;
 
     /// Each row: a description, the file text, and `None` when it must load or
@@ -416,8 +442,28 @@ layers = ["arch", "sway"]
             ),
             (
                 "bootc layer that is not a directory name",
-                SWAY.replace("\"sway\"]", "\"../sway\"]"),
+                SWAY.replace("\"testkit\"]", "\"../testkit\"]"),
                 Some("bootc layer"),
+            ),
+            (
+                "bootc without layers",
+                SWAY.replace("[\"arch\", \"sway\", \"testkit\"]", "[]"),
+                Some("layers is empty"),
+            ),
+            (
+                "bootc from that is not an image reference",
+                SWAY.replace("ghcr.io/bootcrew/arch-bootc:latest", "arch bootc"),
+                Some("image reference"),
+            ),
+            (
+                "bootc backend with a disk too small",
+                format!("{SWAY}disk_gib = 5\n"),
+                Some("disk_gib 5"),
+            ),
+            (
+                "disk backend with a disk too large",
+                format!("{UBUNTU}disk_gib = 900\n"),
+                Some("disk_gib 900"),
             ),
         ];
         for (row, text, want_err) in rows {

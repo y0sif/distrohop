@@ -17,8 +17,10 @@
 #   disk_gib         virtual size of the base disk (default 30)
 #
 # backend = "bootc" takes a [target.bootc] table:
-#   from             base image
-#   layers           directories under images/ holding a Containerfile, applied in order
+#   from             image the first layer builds on
+#   layers           directories under images/ holding a Containerfile, built in order,
+#                    each on the one before; each starts `ARG BASE` / `FROM ${BASE}`
+#   disk_gib         virtual size of the base disk (default 20)
 
 [[target]]
 name = "ubuntu-gnome"

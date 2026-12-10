@@ -1,0 +1,444 @@
+//! A sealed base and the throwaway overlay each run boots: the run path both
+//! backends share. A backend only builds the base; booting, resetting, stopping and
+//! ssh are the same for every target.
+//!
+//! A base is two files under `base/`, the qcow2 and its UEFI variables file. The
+//! seal makes both read-only and records their sha256 in `base/SHA256SUMS`; nothing
+//! writes them after that (qemu opens a backing file read-only, the variables are
+//! copied per run). The run's own UEFI variables are a copy of the base's, never the
+//! libvirt `<nvram template>`: with firmware autoselection libvirt refuses a
+//! template no firmware descriptor names. A reset deletes the overlay and that copy.
+
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+
+use super::{BaseState, Booted};
+use crate::desktop::secs;
+use crate::image;
+use crate::libvirt::{self, DomainSpec};
+use crate::paths::TargetDirs;
+use crate::ssh::{Reply, Ssh, sh_quote};
+use crate::targets::Target;
+
+/// The qemu-img first on PATH can be another one (an Android SDK's): use the system's.
+pub const QEMU_IMG: &str = "/usr/bin/qemu-img";
+
+const STOP_TIMEOUT: Duration = Duration::from_secs(120);
+const POWEROFF_TIMEOUT: Duration = Duration::from_secs(180);
+
+pub struct Sealed<'a> {
+    pub target: &'a Target,
+    pub dirs: TargetDirs,
+}
+
+impl<'a> Sealed<'a> {
+    pub fn new(target: &'a Target) -> Result<Sealed<'a>> {
+        Ok(Sealed {
+            target,
+            dirs: TargetDirs::new(&target.name)?,
+        })
+    }
+
+    pub fn base_disk(&self) -> PathBuf {
+        self.dirs.base.join("base.qcow2")
+    }
+
+    pub fn base_vars(&self) -> PathBuf {
+        self.dirs.base.join("base_VARS.fd")
+    }
+
+    fn sums(&self) -> PathBuf {
+        self.dirs.base.join("SHA256SUMS")
+    }
+
+    fn overlay(&self) -> PathBuf {
+        self.dirs.run.join("overlay.qcow2")
+    }
+
+    fn run_vars(&self) -> PathBuf {
+        self.dirs.run.join("VARS.fd")
+    }
+
+    pub fn sealed(&self) -> bool {
+        self.sums().exists() && self.base_disk().exists() && self.base_vars().exists()
+    }
+
+    /// Fails when the base is already built.
+    pub fn check_unbuilt(&self) -> Result<()> {
+        if self.sealed() {
+            bail!(
+                "{} is already built; to build it again, delete {} first",
+                self.target.name,
+                self.dirs.base.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// Prints a build step and appends it to `logs/build.log`.
+    pub fn log(&self, msg: &str) {
+        let line = format!("[{}] {}: {msg}", utc_clock(), self.target.name);
+        eprintln!("{line}");
+        let _ = fs::create_dir_all(&self.dirs.logs);
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dirs.logs.join("build.log"))
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    /// Saves a screenshot of `domain` as `logs/<name>`, best effort.
+    pub fn shot(&self, domain: &str, name: &str) {
+        let _ = fs::create_dir_all(&self.dirs.logs);
+        let _ = image::shot(
+            domain,
+            &self.dirs.logs.join("shot.img"),
+            &self.dirs.logs.join(name),
+        );
+    }
+
+    /// The target's ssh key pair, made on first use. Its public half goes into the
+    /// base, so it stays with the base.
+    pub fn ensure_key(&self) -> Result<String> {
+        let key = self.dirs.ssh_key();
+        if !key.exists() {
+            fs::create_dir_all(&self.dirs.key)?;
+            fs::set_permissions(&self.dirs.key, fs::Permissions::from_mode(0o700))?;
+            run_tool(
+                Command::new("ssh-keygen")
+                    .args(["-q", "-t", "ed25519", "-N", "", "-C"])
+                    .arg(format!("distrohop-{}", self.target.name))
+                    .arg("-f")
+                    .arg(&key),
+            )?;
+        }
+        let public = key.with_extension("pub");
+        Ok(fs::read_to_string(&public)
+            .with_context(|| format!("reading {}", public.display()))?
+            .trim()
+            .to_string())
+    }
+
+    /// Removes the last run's overlay: it points at the base being replaced.
+    pub fn drop_run(&self) {
+        for f in [self.overlay(), self.run_vars()] {
+            let _ = fs::remove_file(f);
+        }
+    }
+
+    /// Shell that defines `S`, which runs a command as root with the test user's sudo.
+    pub fn sudo_prelude(&self) -> String {
+        format!(
+            "S() {{ echo {} | sudo -S -p '' \"$@\"; }}\n",
+            sh_quote(&self.target.password)
+        )
+    }
+
+    /// Boots the unsealed base itself, read-write, in the `-firstboot` domain and
+    /// waits for ssh. The domain is stopped and forgotten when the caller fails
+    /// before [`FirstBoot::finish`].
+    pub fn first_boot(&self, ssh_timeout: Duration) -> Result<FirstBoot> {
+        let name = format!("{}-firstboot", self.target.domain());
+        let ssh = self.ssh()?;
+        let base = self.base_disk();
+        let vars = self.base_vars();
+        let console_log = self.dirs.logs.join("firstboot-console.log");
+        fs::write(&console_log, "")?;
+        let uuid = libvirt::uuid(&name)?;
+        let spec = DomainSpec {
+            name: &name,
+            uuid: uuid.as_deref(),
+            disk: &base,
+            nvram: &vars,
+            serial_log: &console_log,
+            ssh_port: Some(self.target.ssh_port),
+            kernel_boot: None,
+            cdroms: Vec::new(),
+            console: false,
+        };
+        libvirt::define(
+            &name,
+            &spec.to_xml(),
+            &self.dirs.build.join("firstboot.xml"),
+            false,
+        )?;
+        let started = Instant::now();
+        libvirt::start(&name)?;
+        let fb = FirstBoot {
+            domain: BuildDomain::new(name),
+            ssh,
+            started,
+        };
+        self.log(&format!("first boot started (domain {})", fb.domain.name));
+        loop {
+            if let Reply::Ran { .. } = fb.ssh.run("true")? {
+                break;
+            }
+            if started.elapsed() > ssh_timeout {
+                self.shot(&fb.domain.name, "firstboot-nossh.png");
+                bail!("first boot: no ssh after {}", secs(ssh_timeout));
+            }
+            sleep(Duration::from_secs(3));
+        }
+        self.log(&format!(
+            "first boot: ssh up after {}",
+            secs(started.elapsed())
+        ));
+        Ok(fb)
+    }
+
+    /// Powers a first boot's guest off from inside (a hard stop after 180 s) and
+    /// forgets its domain. Returns how long the first boot took.
+    pub fn finish_first_boot(&self, mut fb: FirstBoot) -> Result<Duration> {
+        // The connection drops as the guest goes down.
+        let _ = fb
+            .ssh
+            .script(&format!("{}S systemctl poweroff", self.sudo_prelude()));
+        if !libvirt::wait_shut_off(&fb.domain.name, POWEROFF_TIMEOUT, Duration::from_secs(1))? {
+            self.log(&format!(
+                "first boot: no poweroff after {}, stopping it hard",
+                secs(POWEROFF_TIMEOUT)
+            ));
+            libvirt::destroy(&fb.domain.name)?;
+        }
+        let took = fb.started.elapsed();
+        fb.domain.done()?;
+        Ok(took)
+    }
+
+    /// Makes the base read-only and records its sha256.
+    pub fn seal(&self) -> Result<()> {
+        for f in [self.base_disk(), self.base_vars()] {
+            let mut perm = fs::metadata(&f)?.permissions();
+            perm.set_mode(perm.mode() & !0o222);
+            fs::set_permissions(&f, perm)?;
+        }
+        let t0 = Instant::now();
+        let out = Command::new("sha256sum")
+            .args(["base.qcow2", "base_VARS.fd"])
+            .current_dir(&self.dirs.base)
+            .output()
+            .context("running sha256sum")?;
+        if !out.status.success() {
+            bail!("sha256sum failed: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        let _ = fs::remove_file(self.sums());
+        fs::write(self.sums(), &out.stdout)?;
+        fs::set_permissions(self.sums(), fs::Permissions::from_mode(0o444))?;
+        self.log(&format!(
+            "sealed; sha256 took {}:\n{}",
+            secs(t0.elapsed()),
+            String::from_utf8_lossy(&out.stdout).trim_end()
+        ));
+        Ok(())
+    }
+
+    /// Bytes the base takes on the host's disk.
+    pub fn base_bytes(&self) -> u64 {
+        allocated(&self.base_disk()) + allocated(&self.base_vars())
+    }
+
+    pub fn base_state(&self) -> BaseState {
+        if self.sealed() {
+            BaseState::Sealed {
+                bytes: self.base_bytes(),
+            }
+        } else if self.base_disk().exists() {
+            BaseState::Partial
+        } else {
+            BaseState::Missing
+        }
+    }
+
+    fn new_overlay(&self) -> Result<()> {
+        fs::create_dir_all(&self.dirs.run)?;
+        self.drop_run();
+        run_tool(
+            Command::new(QEMU_IMG)
+                .args(["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b"])
+                .arg(self.base_disk())
+                .arg(self.overlay()),
+        )?;
+        fs::copy(self.base_vars(), self.run_vars())?;
+        fs::set_permissions(self.run_vars(), fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+
+    /// Boots the run's overlay, made first when missing; `fresh` throws the last
+    /// run away first. `build_time` goes into the hint when there is no base.
+    pub fn boot(&self, fresh: bool, console: bool, build_time: &str) -> Result<Booted> {
+        if !self.sealed() {
+            bail!(
+                "{0} has no base yet; build it with `distrohop build {0}` ({build_time})",
+                self.target.name
+            );
+        }
+        if fs::metadata(self.base_disk())?.permissions().mode() & 0o222 != 0 {
+            bail!(
+                "{} is writable, so it is not a sealed base; refusing to boot on it",
+                self.base_disk().display()
+            );
+        }
+        let domain = self.target.domain();
+        let t0 = Instant::now();
+        if fresh {
+            if libvirt::is_running(&domain)? {
+                libvirt::destroy(&domain)?;
+            }
+            self.drop_run();
+        }
+        if !self.overlay().exists() || !self.run_vars().exists() {
+            self.new_overlay()?;
+        }
+        fs::create_dir_all(&self.dirs.logs)?;
+        let console_log = self.dirs.logs.join("console.log");
+        if fresh {
+            fs::write(&console_log, "")?;
+        }
+        let uuid = libvirt::uuid(&domain)?;
+        let overlay = self.overlay();
+        let vars = self.run_vars();
+        let spec = DomainSpec {
+            name: &domain,
+            uuid: uuid.as_deref(),
+            disk: &overlay,
+            nvram: &vars,
+            serial_log: &console_log,
+            ssh_port: Some(self.target.ssh_port),
+            kernel_boot: None,
+            cdroms: Vec::new(),
+            console,
+        };
+        libvirt::define(
+            &domain,
+            &spec.to_xml(),
+            &self.dirs.run.join("domain.xml"),
+            console,
+        )?;
+        let reset_took = fresh.then(|| t0.elapsed());
+        let started = Instant::now();
+        libvirt::start(&domain)?;
+        Ok(Booted {
+            started,
+            reset_took,
+        })
+    }
+
+    pub fn stop(&self) -> Result<()> {
+        let domain = self.target.domain();
+        if !libvirt::shutdown(&domain, STOP_TIMEOUT)? {
+            eprintln!(
+                "warning: {domain} did not shut down in {}; stopped it hard",
+                secs(STOP_TIMEOUT)
+            );
+        }
+        Ok(())
+    }
+
+    pub fn ssh(&self) -> Result<Ssh> {
+        let key = self.dirs.ssh_key();
+        if !key.exists() {
+            bail!(
+                "{} has no ssh key yet ({}); build it first",
+                self.target.name,
+                key.display()
+            );
+        }
+        Ok(Ssh {
+            user: self.target.user.clone(),
+            port: self.target.ssh_port,
+            key,
+        })
+    }
+}
+
+/// A base's first boot, running.
+pub struct FirstBoot {
+    pub domain: BuildDomain,
+    pub ssh: Ssh,
+    pub started: Instant,
+}
+
+/// A started build domain: stopped hard and undefined when a build step fails
+/// (dropped before [`BuildDomain::done`]), so no build VM outlives its build.
+pub struct BuildDomain {
+    pub name: String,
+    armed: bool,
+}
+
+impl BuildDomain {
+    pub fn new(name: String) -> BuildDomain {
+        BuildDomain { name, armed: true }
+    }
+
+    /// The domain is shut off: forget it, keeping its UEFI variables (the base's).
+    pub fn done(&mut self) -> Result<()> {
+        self.armed = false;
+        libvirt::undefine(&self.name)
+    }
+}
+
+impl Drop for BuildDomain {
+    fn drop(&mut self) {
+        if self.armed {
+            if libvirt::is_running(&self.name).unwrap_or(false) {
+                let _ = libvirt::destroy(&self.name);
+            }
+            let _ = libvirt::undefine(&self.name);
+        }
+    }
+}
+
+/// Runs a tool, failing with its stderr.
+pub fn run_tool(cmd: &mut Command) -> Result<()> {
+    let out = cmd
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("running {}", cmd.get_program().to_string_lossy()))?;
+    if !out.status.success() {
+        bail!(
+            "{} failed: {}",
+            cmd.get_program().to_string_lossy(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+/// Fails unless each tool is on PATH, and the system's qemu-img is installed.
+pub fn need(tools: &[&str]) -> Result<()> {
+    for tool in tools {
+        let found = std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).any(|dir| dir.join(tool).is_file()))
+            .unwrap_or(false);
+        if !found {
+            bail!("{tool} is not installed (not on PATH)");
+        }
+    }
+    if !Path::new(QEMU_IMG).exists() {
+        bail!("{QEMU_IMG} is missing (qemu-img)");
+    }
+    Ok(())
+}
+
+/// Bytes a file takes on disk (shared reflinked extents count in full).
+fn allocated(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.blocks() * 512).unwrap_or(0)
+}
+
+fn utc_clock() -> String {
+    let s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{:02}:{:02}:{:02}Z", s / 3600 % 24, s / 60 % 60, s % 60)
+}

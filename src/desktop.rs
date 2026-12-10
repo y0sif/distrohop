@@ -2,10 +2,10 @@
 //!
 //! A desktop counts as up when the test user has a logind session of the
 //! target's type (wayland or x11), the desktop's main process runs as that user,
-//! and the desktop's own check answers (GNOME: Shell's version on D-Bus). GNOME
-//! answers on D-Bus about 2 s before it draws, so for desktops with
-//! `frame_check` the wait goes on until a screenshot is no longer the dark boot
-//! splash.
+//! and the desktop's own check answers (GNOME: Shell's version on D-Bus; Sway: an
+//! active output on its IPC socket). A desktop answers before it draws (GNOME by
+//! about 2 s), so for desktops with `frame_check` the wait goes on until a
+//! screenshot is no longer the dark boot screen.
 
 use std::path::Path;
 use std::thread::sleep;
@@ -46,8 +46,14 @@ const DESKTOPS: &[Desktop] = &[
     Desktop {
         name: "sway",
         process: "sway",
-        answers: "detail=sway",
-        frame_check: false,
+        // The IPC socket is $SWAYSOCK in the session: sway-ipc.<uid>.<pid>.sock.
+        answers: "pid=$(pgrep -u \"$(id -u)\" -xo sway) && \
+                  sock=\"/run/user/$(id -u)/sway-ipc.$(id -u).$pid.sock\" && \
+                  swaymsg -s \"$sock\" -r -t get_outputs 2>/dev/null | grep -Eq '\"active\": ?true' || exit 1\n\
+                  detail=\"Sway $(swaymsg -s \"$sock\" -r -t get_version | \
+                  sed -n 's/.*\"human_readable\": *\"\\([^\"]*\\)\".*/\\1/p')\"",
+        frame_check: true,
+        // Sway has no idle blanking or lock unless configured.
         per_run: "",
     },
 ];

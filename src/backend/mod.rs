@@ -1,13 +1,15 @@
 //! The two ways a target gets its system, behind one trait.
 //!
-//! Both backends run the target as one libvirt domain in `qemu:///session`, named
-//! by [`Target::domain`]. What is common to any domain lives outside the trait:
-//! the one-VM-at-a-time check, the safety check of the defined XML
-//! ([`crate::libvirt::check_domain`], run again by the caller after every boot),
-//! waiting for the desktop, screenshots.
+//! A backend builds a target's base; both then run it the same way
+//! ([`sealed`]): a throwaway overlay on the sealed base, booted as one libvirt
+//! domain in `qemu:///session` named by [`Target::domain`]. What is common to any
+//! domain lives outside the trait: the one-VM-at-a-time check, the safety check
+//! of the defined XML ([`crate::libvirt::check_domain`], run again by the caller
+//! after every boot), waiting for the desktop, screenshots.
 
 mod bootc;
 mod disk;
+mod sealed;
 
 use std::time::{Duration, Instant};
 
@@ -65,6 +67,6 @@ pub fn human_bytes(b: u64) -> String {
 pub fn for_target<'a>(target: &'a Target, catalog: &'a Catalog) -> Result<Box<dyn Backend + 'a>> {
     Ok(match &target.backend {
         BackendSpec::Disk(spec) => Box::new(disk::Disk::new(target, spec, catalog)?),
-        BackendSpec::Bootc(spec) => Box::new(bootc::Bootc::new(target, spec)),
+        BackendSpec::Bootc(spec) => Box::new(bootc::Bootc::new(target, spec, catalog)?),
     })
 }
