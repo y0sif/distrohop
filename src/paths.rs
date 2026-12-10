@@ -4,7 +4,8 @@
 //! `base/` the sealed base (never written after the seal), `key/` the target's ssh
 //! key, `run/` the throwaway state of the current run, `build/` the files a build
 //! makes on the way, `logs/` console logs and build logs.
-//! Downloads go to `$XDG_CACHE_HOME/distrohop/`.
+//! Downloads go to `$XDG_CACHE_HOME/distrohop/`, the artifacts of `distrohop test`
+//! runs to `$XDG_STATE_HOME/distrohop/runs/`.
 
 use std::path::PathBuf;
 
@@ -29,6 +30,10 @@ pub fn data_root() -> Result<PathBuf> {
 
 pub fn cache_root() -> Result<PathBuf> {
     Ok(xdg("XDG_CACHE_HOME", ".cache")?.join("distrohop"))
+}
+
+pub fn state_root() -> Result<PathBuf> {
+    Ok(xdg("XDG_STATE_HOME", ".local/state")?.join("distrohop"))
 }
 
 /// The directories of one target.

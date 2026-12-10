@@ -1,0 +1,320 @@
+//! `distrohop test`: a scenario on each target in turn, one VM at a time.
+//!
+//! Per target: reset to a fresh overlay and wait for the desktop, snapshot the
+//! host's `/proc/bus/input/devices`, run the scenario ([`crate::scenario`]),
+//! snapshot again, stop the VM. The artifacts of a run go to
+//! `$XDG_STATE_HOME/distrohop/runs/<UTC time>/`: the scenario as it ran, then one
+//! directory per target with the snapshots, screenshots, `scenario.log`, the
+//! scenario's own evidence and `verdict.txt`; `summary.txt` holds the table printed
+//! at the end.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+
+use crate::backend::{BaseState, for_target};
+use crate::guest::Tty;
+use crate::image;
+use crate::libvirt;
+use crate::paths;
+use crate::scenario::{self, Outcome};
+use crate::targets::{Catalog, Target};
+
+/// How long a scenario may run on one target.
+const SCENARIO_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+const HOST_INPUT: &str = "/proc/bus/input/devices";
+
+pub struct TestArgs<'a> {
+    pub scenario: &'a str,
+    pub on: &'a [String],
+    pub params: &'a [String],
+    /// Leave the last target's VM running.
+    pub keep: bool,
+    /// The `--targets` file, passed on to the scenario's own distrohop calls.
+    pub targets_file: Option<&'a Path>,
+}
+
+struct Row {
+    target: String,
+    pass: bool,
+    took: Duration,
+    reason: String,
+    dir: PathBuf,
+}
+
+/// Runs the test; `Ok(false)` when a target failed.
+pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
+    let files = catalog.scenario_files(a.scenario)?;
+    let declared = match files.iter().find(|(f, _)| f == "params") {
+        Some((_, bytes)) => scenario::parse_params(&String::from_utf8_lossy(bytes))
+            .with_context(|| format!("scenario {}", a.scenario))?,
+        None => Vec::new(),
+    };
+    let params = scenario::resolve_params(&declared, a.params)?;
+
+    let mut targets: Vec<&Target> = Vec::new();
+    for name in a.on {
+        let t = catalog.get(name.trim())?;
+        if targets.iter().any(|x| x.name == t.name) {
+            bail!("{} is listed twice in --on", t.name);
+        }
+        targets.push(t);
+    }
+    if targets.is_empty() {
+        bail!("--on names no target");
+    }
+    for t in &targets {
+        if !matches!(
+            for_target(t, catalog)?.base_state()?,
+            BaseState::Sealed { .. }
+        ) {
+            bail!(
+                "{0} has no base yet; build it first with `distrohop build {0}`",
+                t.name
+            );
+        }
+    }
+    // One VM at a time: the listed targets are reset anyway, anything else is the user's.
+    let ours: Vec<String> = targets.iter().map(|t| t.domain()).collect();
+    let others: Vec<String> = libvirt::running()?
+        .into_iter()
+        .filter(|d| !ours.contains(d))
+        .collect();
+    if !others.is_empty() {
+        bail!(
+            "another VM is running in {}: {}. distrohop runs one VM at a time; stop it first",
+            libvirt::URI,
+            others.join(", ")
+        );
+    }
+    let root = run_dir()?;
+    let scenario_dir = root.join("scenario");
+    fs::create_dir_all(&scenario_dir)?;
+    for (name, bytes) in &files {
+        let path = scenario_dir.join(name);
+        fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
+        if bytes.starts_with(b"#!") {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    let cache = paths::cache_root()?.join("scenarios").join(a.scenario);
+    fs::create_dir_all(&cache)?;
+    let mut env = vec![
+        (
+            "DISTROHOP".to_string(),
+            std::env::current_exe()
+                .context("finding this binary")?
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        (
+            "DISTROHOP_CACHE".to_string(),
+            cache.to_string_lossy().into_owned(),
+        ),
+    ];
+    if let Some(file) = a.targets_file {
+        let abs = fs::canonicalize(file).with_context(|| format!("{}", file.display()))?;
+        env.push((
+            "DISTROHOP_TARGETS".to_string(),
+            abs.to_string_lossy().into_owned(),
+        ));
+    }
+    for (name, value) in &params {
+        env.push((scenario::param_var(name), value.clone()));
+    }
+
+    let names: Vec<&str> = targets.iter().map(|t| t.name.as_str()).collect();
+    println!(
+        "test {} on {}{}; artifacts in {}",
+        a.scenario,
+        names.join(", "),
+        if params.is_empty() {
+            String::new()
+        } else {
+            let p: Vec<String> = params.iter().map(|(n, v)| format!("{n}={v}")).collect();
+            format!(" ({})", p.join(", "))
+        },
+        root.display()
+    );
+    for t in &targets {
+        if libvirt::is_running(&t.domain())? {
+            crate::stop(catalog, Some(&t.name))?;
+        }
+    }
+    let mut rows = Vec::new();
+    for (i, t) in targets.iter().enumerate() {
+        let keep = a.keep && i + 1 == targets.len();
+        let row = one_target(catalog, t, &scenario_dir, &env, &root, keep)?;
+        println!(
+            "{}: {} in {}: {}",
+            t.name,
+            if row.pass { "PASS" } else { "FAIL" },
+            clock(row.took),
+            row.reason
+        );
+        rows.push(row);
+    }
+
+    let table = summary(&rows);
+    print!("\n{table}");
+    fs::write(root.join("summary.txt"), &table)?;
+    if a.keep {
+        let last = targets.last().map(|t| t.name.as_str()).unwrap_or("");
+        println!("{last} is still running (--keep); `distrohop stop {last}` when done");
+    }
+    Ok(rows.iter().all(|r| r.pass))
+}
+
+/// `runs/<UTC time>/`, made new.
+fn run_dir() -> Result<PathBuf> {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let runs = paths::state_root()?.join("runs");
+    let stamp = scenario::utc_stamp(secs);
+    for n in 1.. {
+        let dir = if n == 1 {
+            runs.join(&stamp)
+        } else {
+            runs.join(format!("{stamp}-{n}"))
+        };
+        if !dir.exists() {
+            fs::create_dir_all(&dir)?;
+            return Ok(dir);
+        }
+    }
+    unreachable!()
+}
+
+fn host_input() -> Result<String> {
+    fs::read_to_string(HOST_INPUT).with_context(|| format!("reading {HOST_INPUT}"))
+}
+
+fn one_target(
+    catalog: &Catalog,
+    t: &Target,
+    scenario_dir: &Path,
+    env: &[(String, String)],
+    root: &Path,
+    keep: bool,
+) -> Result<Row> {
+    let dir = root.join(&t.name);
+    fs::create_dir_all(&dir)?;
+    let t0 = Instant::now();
+    let tty = Tty::new(t);
+    let _ = tty.stop();
+    let before = host_input()?;
+    fs::write(dir.join("host-input-before.txt"), &before)?;
+    let domain = t.domain();
+    let shot = |name: &str| {
+        let _ = image::shot(&domain, &dir.join("shot.img"), &dir.join(name));
+    };
+
+    let ran: Result<Outcome, String> = match crate::boot(catalog, t, true) {
+        Err(e) => Err(format!("reset failed: {e:#}")),
+        Ok(()) => {
+            shot("desktop.png");
+            let mut env = env.to_vec();
+            let artifacts = dir.to_string_lossy().into_owned();
+            let session = t.session.to_string();
+            for (k, v) in [
+                ("DISTROHOP_TARGET", t.name.as_str()),
+                ("DISTROHOP_DISTRO", t.distro.as_str()),
+                ("DISTROHOP_VERSION", t.version.as_str()),
+                ("DISTROHOP_DESKTOP", t.desktop.as_str()),
+                ("DISTROHOP_SESSION", session.as_str()),
+                ("DISTROHOP_USER", t.user.as_str()),
+                ("DISTROHOP_PASSWORD", t.password.as_str()),
+                ("DISTROHOP_ARTIFACTS", artifacts.as_str()),
+            ] {
+                env.push((k.to_string(), v.to_string()));
+            }
+            scenario::run_script(
+                &scenario_dir.join("run"),
+                &dir,
+                &env,
+                &dir.join("scenario.log"),
+                &format!("  {} | ", t.name),
+                SCENARIO_LIMIT,
+            )
+            .map_err(|e| format!("the scenario did not run: {e:#}"))
+        }
+    };
+    let _ = tty.stop();
+    if libvirt::is_running(&domain).unwrap_or(false) {
+        shot("end.png");
+    }
+    let after = host_input()?;
+    fs::write(dir.join("host-input-after.txt"), &after)?;
+    let changes = scenario::input_changes(&before, &after);
+    let (pass, reason) = scenario::verdict(ran.as_ref().map_err(String::as_str), &changes);
+
+    if !keep && libvirt::is_running(&domain).unwrap_or(false) {
+        crate::stop(catalog, Some(&t.name))?;
+    }
+    let took = t0.elapsed();
+    fs::write(
+        dir.join("verdict.txt"),
+        format!(
+            "{}\n{reason}\n{}\n",
+            if pass { "PASS" } else { "FAIL" },
+            clock(took)
+        ),
+    )?;
+    Ok(Row {
+        target: t.name.clone(),
+        pass,
+        took,
+        reason,
+        dir,
+    })
+}
+
+fn clock(d: Duration) -> String {
+    let s = d.as_secs();
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn summary(rows: &[Row]) -> String {
+    let mut cells = vec![[
+        "TARGET".to_string(),
+        "VERDICT".to_string(),
+        "TIME".to_string(),
+        "ARTIFACTS".to_string(),
+        "REASON".to_string(),
+    ]];
+    for r in rows {
+        cells.push([
+            r.target.clone(),
+            if r.pass { "PASS" } else { "FAIL" }.to_string(),
+            clock(r.took),
+            r.dir.display().to_string(),
+            r.reason.clone(),
+        ]);
+    }
+    let widths: Vec<usize> = (0..5)
+        .map(|c| {
+            cells
+                .iter()
+                .map(|r| r[c].chars().count())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let mut out = String::new();
+    for row in cells {
+        let line: Vec<String> = row
+            .iter()
+            .zip(&widths)
+            .map(|(cell, w)| format!("{cell:w$}"))
+            .collect();
+        out.push_str(line.join("  ").trim_end());
+        out.push('\n');
+    }
+    out
+}

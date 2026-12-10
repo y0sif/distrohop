@@ -1,0 +1,277 @@
+#!/usr/bin/env bash
+# whisrs-dictation: install whisrs the way a user does, dictate a sentence into a terminal,
+# and check that the text arrived.
+#
+# 1. The README one-liner in an interactive terminal of the session, then `whisrs setup`
+#    driven to the end like a user: local-whisper, tiny.en, the defaults elsewhere (the
+#    Typing step from the `backend` param), the optional modes skipped, the uinput and
+#    service rows done, finish. Every setup screen is saved. The tiny.en model is copied in
+#    from the host cache first (downloaded there once), so setup finds it on disk.
+# 2. relogin=true restarts the guest after setup, as a user logs out and back in.
+# 3. A fake microphone, a terminal window writing what it receives to ~/dictated.txt,
+#    `whisrs toggle`, speech.wav played into the microphone (inside the guest), then the
+#    wait for idle: setup's default stops by itself after 2 s of silence, so a second
+#    toggle only when it still records.
+# 4. `verdict` judges the text, with whisrsd's journal for the reason.
+set -uo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+D=$DISTROHOP
+T=$DISTROHOP_TARGET
+A=$DISTROHOP_ARTIFACTS
+backend=$DISTROHOP_PARAM_BACKEND
+relogin=$DISTROHOP_PARAM_RELOGIN
+
+model=ggml-tiny.en.bin
+model_sha1=c78c86eb1a8faa21b369bcd33207cc90d64ae9df
+model_url=https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$model
+
+say() { printf '%s\n' "$*" >&2; }
+# A distrohop command whose output is progress, not the reason.
+dh() { "$D" "$@" >&2; }
+# A command in the guest over plain ssh.
+g() { "$D" ssh "$T" -- "$@"; }
+# A command in the guest's graphical session.
+gs() { "$D" session "$T" -- "$@"; }
+
+collected=
+# Evidence for any verdict: the daemon's journal, its config, the guest's view of uinput.
+collect() {
+  [ -z "$collected" ] || return 0
+  collected=1
+  local pw
+  pw=$(printf '%q' "$DISTROHOP_PASSWORD")
+  # As root, `--user-unit` matches root's own units only: match the unit field instead.
+  g "echo $pw | sudo -S -p '' journalctl _SYSTEMD_USER_UNIT=whisrs.service -o short-precise --no-pager" \
+    2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' > "$A/whisrsd-journal.txt"
+  g 'cat ~/.config/whisrs/config.toml' > "$A/whisrs-config.toml" 2>/dev/null
+  g 'whisrs --version; id; ls -l /dev/uinput; getfacl -p /dev/uinput 2>/dev/null; echo; cat /proc/bus/input/devices; loginctl' \
+    > "$A/guest-state.txt" 2>&1
+  g "echo $pw | sudo -S -p '' journalctl -b -o short-precise --no-pager" > "$A/guest-journal.txt" 2>/dev/null
+  "$D" shot "$T" "$A/scenario-end.png" >/dev/null 2>&1
+}
+
+# The reason is the last line on stdout.
+fail() {
+  collect
+  printf '%s\n' "$*"
+  exit 1
+}
+
+case $backend in auto | uinput) ;; *) fail "param backend must be auto or uinput, not \"$backend\"" ;; esac
+case $relogin in true | false) ;; *) fail "param relogin must be true or false, not \"$relogin\"" ;; esac
+
+# --- the interactive terminal and the setup screens
+
+n=0
+last_screen=
+# screen NAME: saves the terminal's screen as setup-NN-NAME.txt.
+screen() {
+  n=$((n + 1))
+  last_screen=setup-$(printf %02d "$n")-$1.txt
+  "$D" tty "$T" screen > "$A/$last_screen" 2>/dev/null
+}
+got=
+# await SECONDS TEXT...: waits until the screen shows one of TEXT, sets $got to it, or fails.
+await() {
+  local secs=$1
+  shift
+  if got=$("$D" tty "$T" wait --timeout "$secs" -- "$@" 2>/dev/null); then
+    return 0
+  fi
+  screen timeout
+  fail "setup: no \"$1\" on screen after $secs s (the screen is in $last_screen)"
+}
+shows() { "$D" tty "$T" wait --timeout 0 -- "$@" >/dev/null 2>&1; }
+# await_sudo SECONDS TEXT...: as await, and types the password when sudo asks for it. The
+# prompt counts only at the cursor: an old one stays on the screen under the setup screens.
+await_sudo() {
+  local secs=$1 asked=0 t0=$SECONDS
+  shift
+  while [ $((SECONDS - t0)) -le "$secs" ]; do
+    if "$D" tty "$T" wait --cursor --timeout 0 -- "[sudo] password for" >/dev/null 2>&1; then
+      asked=$((asked + 1))
+      [ "$asked" -le 2 ] || fail "sudo refused the test user's password"
+      screen sudo
+      type_in "$DISTROHOP_PASSWORD"
+      keys Enter
+      # Until the prompt has taken the line, so it is not answered twice.
+      for _ in $(seq 1 50); do
+        "$D" tty "$T" wait --cursor --timeout 0 -- "[sudo] password for" >/dev/null 2>&1 || break
+        sleep 0.2
+      done
+      continue
+    fi
+    if got=$("$D" tty "$T" wait --timeout 0 -- "$@" 2>/dev/null); then
+      return 0
+    fi
+    sleep 0.3
+  done
+  screen timeout
+  fail "setup: no \"$1\" on screen after $secs s (the screen is in $last_screen)"
+}
+keys() { dh tty "$T" keys "$@"; }
+type_in() { dh tty "$T" type "$1"; }
+
+# --- the model, from the host cache
+
+mkdir -p "$DISTROHOP_CACHE"
+cached=$DISTROHOP_CACHE/$model
+if [ ! -f "$cached" ] || [ "$(sha1sum < "$cached" | cut -d' ' -f1)" != "$model_sha1" ]; then
+  say "downloading $model into $DISTROHOP_CACHE (once)"
+  curl -fsSL --retry 3 -o "$cached.part" "$model_url" || fail "downloading $model_url failed"
+  [ "$(sha1sum < "$cached.part" | cut -d' ' -f1)" = "$model_sha1" ] || fail "$model: wrong sha1"
+  mv "$cached.part" "$cached"
+fi
+g 'mkdir -p ~/.local/share/whisrs/models && cat > ~/.local/share/whisrs/models/'"$model" < "$cached" ||
+  fail "copying $model into the guest failed"
+say "copied $model into the guest's model folder"
+
+# --- install: the README one-liner
+
+say "installing whisrs with the README one-liner"
+dh tty "$T" start --log "$A/tty-raw.log" || fail "the interactive terminal did not start"
+type_in 'curl -sSf https://y0sif.github.io/whisrs/install.sh | bash'
+keys Enter
+await_sudo 300 "setup 1/12" "Download failed" "Could not" "Unsupported"
+[ "$got" = "setup 1/12" ] || { screen installer; fail "installer: \"$got\" (the screen is in $last_screen)"; }
+
+# --- whisrs setup, step by step
+
+screen backend
+keys Space
+await 10 "type to filter"
+type_in local
+await 10 "▌ local-whisper"
+screen backend-list
+keys Enter
+await 10 "◂ local-whisper ▸"
+keys Enter
+
+await 10 "setup 2/12"
+screen model
+keys Space
+await 10 "type to filter"
+type_in tiny.en
+await 10 "▌ tiny.en"
+screen model-list
+keys Enter
+# On disk already, picking it says "using"; else it downloads and says "downloaded".
+await 300 "using $model" "downloaded ~/.local/share/whisrs/models/$model"
+screen model-picked
+keys Enter
+
+await 10 "setup 3/12"
+screen language
+keys Enter
+await 10 "setup 4/12"
+screen microphone
+keys Enter
+await 10 "setup 5/12"
+screen extras
+keys Enter
+
+await 10 "setup 6/12"
+screen typing
+if [ "$backend" = uinput ]; then
+  for _ in 1 2 3 4; do
+    shows "◂ uinput ▸" && break
+    keys l
+    "$D" tty "$T" wait --timeout 2 -- "◂ uinput ▸" > /dev/null 2>&1
+  done
+  await 1 "◂ uinput ▸"
+  screen typing-uinput
+fi
+keys Enter
+
+for step in 7:recording 8:command-mode 9:read-aloud 10:jarvis; do
+  await 10 "setup ${step%%:*}/12"
+  screen "${step#*:}"
+  keys s
+done
+
+await 10 "setup 11/12"
+screen review
+keys Enter
+
+await 20 "setup 12/12"
+screen checks
+if shows "permission denied: space installs"; then
+  keys Space
+  await_sudo 60 "the rule is in" "/dev/uinput can be written"
+  screen uinput-row
+fi
+keys j
+await 10 "▌ ○ service" "▌ ● service"
+if [ "$got" = "▌ ○ service" ]; then
+  keys Space
+  await 60 "● service"
+fi
+screen service-row
+keys Enter
+await 120 "Installation complete!"
+screen finished
+"$D" tty "$T" screen --all > "$A/setup-scrollback.txt" 2>/dev/null
+dh tty "$T" stop
+
+# --- relogin
+
+if [ "$relogin" = true ]; then
+  # Stop and start again on the same disk: a cold boot, as a user logs out and back in. A
+  # reboot from inside (a warm reset) can leave a GNOME guest's screen dark.
+  say "relogin: restarting the guest"
+  dh shot "$T" "$A/relogin-0-before.png"
+  dh stop "$T" || fail "relogin: the guest did not stop"
+  dh run "$T" || fail "relogin: the guest did not come back to its desktop"
+  dh shot "$T" "$A/relogin-1-after.png"
+fi
+
+status() { gs whisrs status 2>&1 | tail -1; }
+st=
+for _ in $(seq 1 60); do
+  st=$(status)
+  [ "$st" = idle ] && break
+  sleep 1
+done
+[ "$st" = idle ] || fail "whisrsd is not up: whisrs status says \"$st\""
+
+# --- dictation
+
+dh mic "$T" setup || fail "the fake microphone did not come up"
+dh window "$T" --title dictation -- 'stty -icanon min 1; exec cat > ~/dictated.txt' ||
+  fail "the terminal window did not open"
+sleep 1
+dh shot "$T" "$A/dictation-0-before.png"
+
+say "dictating speech.wav"
+gs whisrs toggle >&2
+dh mic "$T" play "$here/speech.wav" || fail "playing into the fake microphone failed"
+for _ in $(seq 1 20); do
+  st=$(status)
+  [ "$st" = recording ] || break
+  sleep 0.25
+done
+if [ "$st" = recording ]; then
+  say "still recording after the speech: toggling it off"
+  gs whisrs toggle >&2
+fi
+for _ in $(seq 1 240); do
+  st=$(status)
+  [ "$st" = idle ] && break
+  sleep 0.25
+done
+say "whisrs status: $st"
+
+# The text is typed key by key: wait until the file stops growing.
+size=-1
+for _ in $(seq 1 20); do
+  now=$(g 'stat -c %s ~/dictated.txt 2>/dev/null || echo 0')
+  [ "$now" = "$size" ] && break
+  size=$now
+  sleep 1
+done
+g 'cat ~/dictated.txt' > "$A/typed.txt" 2>/dev/null
+dh shot "$T" "$A/dictation-1-after.png"
+
+collect
+"$here/verdict" "$A/typed.txt" "$A/whisrsd-journal.txt"

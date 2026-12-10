@@ -2,9 +2,12 @@
 
 mod backend;
 mod desktop;
+mod guest;
 mod image;
 mod libvirt;
 mod paths;
+mod runner;
+mod scenario;
 mod ssh;
 mod targets;
 
@@ -27,7 +30,7 @@ const DESKTOP_TIMEOUT: Duration = Duration::from_secs(300);
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
-    /// targets.toml to use instead of the built-in one (its recipes/ next to it)
+    /// targets.toml to use instead of the built-in one (recipes/, images/ and scenarios/ next to it)
     #[arg(long, global = true, env = "DISTROHOP_TARGETS", value_name = "FILE")]
     targets: Option<PathBuf>,
 
@@ -59,6 +62,102 @@ enum Cmd {
     },
     /// Save a screenshot of a running target as PNG
     Shot { target: String, file: PathBuf },
+    /// Run a scenario on each target in turn: reset, run, judge, stop
+    Test {
+        /// A scenario under scenarios/
+        scenario: String,
+        /// The targets, in order, comma-separated
+        #[arg(long, required = true, value_delimiter = ',', value_name = "TARGETS")]
+        on: Vec<String>,
+        /// A scenario param (repeatable)
+        #[arg(long = "param", value_name = "NAME=VALUE")]
+        params: Vec<String>,
+        /// Leave the last target's VM running
+        #[arg(long)]
+        keep: bool,
+    },
+    /// Run a command in the test user's graphical session of a running target
+    Session {
+        target: String,
+        /// The command line, as `ssh` takes one
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// An interactive terminal into a running target, in a private tmux server
+    Tty {
+        target: String,
+        #[command(subcommand)]
+        action: TtyAction,
+    },
+    /// Open a terminal window on a running target's screen, running a command
+    Window {
+        target: String,
+        /// The window's title: letters, digits, '-' and '_'
+        #[arg(long, default_value = "distrohop")]
+        title: String,
+        /// The command line the window runs with `sh -c`
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// A fake microphone in a running target, with no sound card
+    Mic {
+        target: String,
+        #[command(subcommand)]
+        action: MicAction,
+    },
+    /// Press keys together in a running target, by Linux key name (KEY_LEFTCTRL KEY_S)
+    Key {
+        target: String,
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TtyAction {
+    /// Start it: a shell in the session, as a terminal window there has it
+    Start {
+        /// Columns x rows
+        #[arg(long, default_value = "80x24")]
+        size: String,
+        /// Save everything it shows, escapes included, to this file
+        #[arg(long)]
+        log: Option<PathBuf>,
+    },
+    /// Type text as it is
+    Type { text: String },
+    /// Press keys by tmux name: Enter, Space, Escape, BSpace, Up, Down, C-c, a letter
+    Keys {
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
+    /// Wait until the screen shows one of the texts; prints the one it found
+    Wait {
+        /// Give up after this many seconds (exit 1)
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+        /// Look at the cursor's line only: a prompt waiting now, not an old one on screen
+        #[arg(long)]
+        cursor: bool,
+        #[arg(required = true)]
+        texts: Vec<String>,
+    },
+    /// Print the screen
+    Screen {
+        /// With the scrollback
+        #[arg(long)]
+        all: bool,
+    },
+    /// Close it
+    Stop,
+}
+
+#[derive(Subcommand)]
+enum MicAction {
+    /// Set it up as the default input
+    Setup,
+    /// Play a WAV file into it, inside the guest
+    Play { wav: PathBuf },
 }
 
 fn main() {
@@ -71,6 +170,12 @@ fn main() {
 
 fn run(cli: Cli) -> Result<()> {
     let catalog = Catalog::load(cli.targets.as_deref())?;
+    // The commands a scenario drives a running target with.
+    let running = |name: &str| -> Result<(&Target, ssh::Ssh)> {
+        let t = catalog.get(name)?;
+        require_running(t)?;
+        Ok((t, for_target(t, &catalog)?.ssh()?))
+    };
     match cli.command {
         Cmd::Ls => ls(&catalog),
         Cmd::Build { target } => for_target(catalog.get(&target)?, &catalog)?.build(),
@@ -90,6 +195,101 @@ fn run(cli: Cli) -> Result<()> {
             fs::create_dir_all(&dirs.run)?;
             image::shot(&t.domain(), &dirs.run.join("shot.img"), &file)?;
             println!("{}", file.display());
+            Ok(())
+        }
+        Cmd::Test {
+            scenario,
+            on,
+            params,
+            keep,
+        } => {
+            let args = runner::TestArgs {
+                scenario: &scenario,
+                on: &on,
+                params: &params,
+                keep,
+                targets_file: cli.targets.as_deref(),
+            };
+            if !runner::test(&catalog, &args)? {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        Cmd::Session { target, command } => {
+            let (t, ssh) = running(&target)?;
+            Err(guest::session(t, &ssh, &command))
+        }
+        Cmd::Tty { target, action } => tty(&catalog, &target, action),
+        Cmd::Window {
+            target,
+            title,
+            command,
+        } => {
+            let (t, ssh) = running(&target)?;
+            guest::window(t, &ssh, &title, &command.join(" "))
+        }
+        Cmd::Mic { target, action } => {
+            let (_, ssh) = running(&target)?;
+            match action {
+                MicAction::Setup => guest::mic_setup(&ssh),
+                MicAction::Play { wav } => guest::mic_play(&ssh, &wav),
+            }
+        }
+        Cmd::Key { target, keys } => {
+            let (t, _) = running(&target)?;
+            guest::key(t, &keys)
+        }
+    }
+}
+
+fn tty(catalog: &Catalog, target: &str, action: TtyAction) -> Result<()> {
+    let t = catalog.get(target)?;
+    let tty = guest::Tty::new(t);
+    match action {
+        TtyAction::Start { size, log } => {
+            require_running(t)?;
+            let (cols, rows) = size
+                .split_once('x')
+                .and_then(|(c, r)| Some((c.parse().ok()?, r.parse().ok()?)))
+                .filter(|&(c, r): &(u16, u16)| c >= 20 && r >= 5)
+                .with_context(|| format!("--size takes COLSxROWS, like 80x24, not {size:?}"))?;
+            tty.start(
+                t,
+                &for_target(t, catalog)?.ssh()?,
+                cols,
+                rows,
+                log.as_deref(),
+            )
+        }
+        TtyAction::Type { text } => tty.type_text(&text),
+        TtyAction::Keys { keys } => tty.keys(&keys),
+        TtyAction::Wait {
+            timeout,
+            cursor,
+            texts,
+        } => match tty.wait(&texts, cursor, Duration::from_secs(timeout))? {
+            Some(i) => {
+                println!("{}", texts[i]);
+                Ok(())
+            }
+            None => bail!(
+                "none of {} on {}'s terminal after {timeout} s",
+                texts
+                    .iter()
+                    .map(|t| format!("{t:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                t.name
+            ),
+        },
+        TtyAction::Screen { all } => {
+            print!("{}", tty.screen(all)?);
+            Ok(())
+        }
+        TtyAction::Stop => {
+            if !tty.stop()? {
+                println!("{} has no terminal running", t.name);
+            }
             Ok(())
         }
     }
@@ -224,6 +424,9 @@ fn stop(catalog: &Catalog, name: Option<&str>) -> Result<()> {
     for t in chosen {
         let dirs = TargetDirs::new(&t.name)?;
         let _ = fs::remove_file(dirs.console_marker());
+        if guest::Tty::new(t).stop().unwrap_or(false) {
+            println!("{}: closed its terminal", t.name);
+        }
         if !libvirt::is_running(&t.domain())? {
             if name.is_some() {
                 println!("{} is not running", t.name);

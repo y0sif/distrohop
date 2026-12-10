@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# verdict TYPED JOURNAL: prints one line and exits 0 for PASS, 1 for FAIL.
+#
+# TYPED is what the terminal received, JOURNAL whisrsd's journal. PASS when the text holds
+# the sentence as whisper tiny.en hears espeak's "The quick brown fox jumps over the lazy
+# dog.": "quick" and "lazy dog", in any case, line breaks counting as spaces. tiny.en
+# mishears the middle ("The quick roundfark stump so we're the lazy dog."), so only those
+# two are required; a text that lost its start ("k round-foc-stump, so the lazy dog.")
+# fails. The reason comes from the daemon's last start in the journal: the injector on PASS;
+# on FAIL its last failed typing, else its last failed keyboard start, else its last ERROR,
+# else what it transcribed.
+set -u
+
+typed=$(tr '\r\n\t' '   ' < "$1" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//')
+lower=$(printf '%s' "$typed" | tr '[:upper:]' '[:lower:]')
+
+# The lines of the daemon's last start, without colour codes.
+run=$(sed 's/\x1b\[[0-9;]*m//g' "$2" 2>/dev/null |
+  awk '/whisrsd v[0-9][0-9.]* starting/ { buf = "" } { buf = buf $0 "\n" } END { printf "%s", buf }')
+
+# A journal line without its journal and log prefixes.
+message() { sed -E 's/^.*[0-9]Z +(TRACE|DEBUG|INFO|WARN|ERROR) +[A-Za-z0-9_:]+: //'; }
+
+if [[ $lower == *quick* && $lower == *"lazy dog"* ]]; then
+  if grep -q 'using wayland virtual-keyboard injection backend' <<<"$run"; then
+    via='the Wayland virtual keyboard'
+  elif grep -q 'using X11 XTEST injection backend' <<<"$run"; then
+    via='XTEST'
+  elif grep -q 'virtual keyboard initialized' <<<"$run"; then
+    via='uinput'
+  else
+    via="an injector whisrsd's journal does not name"
+  fi
+  echo "typed \"$typed\" via $via"
+  exit 0
+fi
+
+why=$(grep 'failed to type text' <<<"$run" | tail -1)
+[ -n "$why" ] || why=$(grep 'failed to initialize virtual keyboard' <<<"$run" | tail -1)
+[ -n "$why" ] || why=$(grep -E ' ERROR ' <<<"$run" | tail -1)
+[ -n "$why" ] || why=$(grep 'transcription complete' <<<"$run" | tail -1)
+if [ -n "$why" ]; then
+  why="whisrsd: $(message <<<"$why")"
+else
+  why="no whisrsd error in its journal"
+fi
+if [ -z "$typed" ]; then
+  echo "nothing typed; $why"
+else
+  echo "typed \"$typed\", not the sentence; $why"
+fi
+exit 1

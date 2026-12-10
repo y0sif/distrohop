@@ -1,0 +1,559 @@
+//! Scenarios: what `distrohop test` runs on each target, and how a run is judged.
+//!
+//! A scenario is a directory `scenarios/<name>/` (built in, or next to a
+//! `--targets` file; see [`crate::targets::Catalog`]):
+//! - `run`, a host-side executable. It drives the booted guest with distrohop's own
+//!   subcommands (`ssh`, `session`, `tty`, `window`, `mic`, `key`, `shot`, and `stop`
+//!   then `run` to restart it on the same disk),
+//!   exits 0 for PASS and anything else for FAIL, and prints its reason as the last
+//!   line of its stdout.
+//! - `params`, optional: the params it takes, one per line: name, default, what it
+//!   does. `--param name=value` sets one; a name not listed is refused before any VM
+//!   starts.
+//! - the data files it uses, next to `run`.
+//!
+//! The runner copies the directory into the run's artifacts and runs `run` from the
+//! target's artifacts directory, its stdin empty, its output saved in
+//! `scenario.log`, with this environment:
+//! `DISTROHOP` (this binary), `DISTROHOP_TARGETS` (when `--targets` was given),
+//! `DISTROHOP_TARGET`, `DISTROHOP_DISTRO`, `DISTROHOP_VERSION`, `DISTROHOP_DESKTOP`,
+//! `DISTROHOP_SESSION`, `DISTROHOP_USER`, `DISTROHOP_PASSWORD`,
+//! `DISTROHOP_ARTIFACTS` (where its evidence goes), `DISTROHOP_CACHE` (a host cache
+//! of its own, kept across runs) and `DISTROHOP_PARAM_<NAME>` for every param, given
+//! or default (name upper-cased, `-` as `_`).
+//!
+//! Whatever the script says, a run fails when the host's input devices changed
+//! while it ran: a guest's virtual keyboard must never reach the host.
+
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, sleep};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+
+/// A param a scenario takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Param {
+    pub name: String,
+    pub default: String,
+}
+
+fn is_param_name(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    matches!(bytes.next(), Some(b'a'..=b'z'))
+        && bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
+}
+
+/// Parses a scenario's `params` file: `name default what it does`, `#` comments.
+pub fn parse_params(text: &str) -> Result<Vec<Param>> {
+    let mut params: Vec<Param> = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut words = line.split_whitespace();
+        let (Some(name), Some(default)) = (words.next(), words.next()) else {
+            bail!("params line {}: give a name and a default", i + 1);
+        };
+        if !is_param_name(name) {
+            bail!(
+                "params line {}: {name:?} is not a param name ([a-z][a-z0-9_-]*)",
+                i + 1
+            );
+        }
+        if params.iter().any(|p| p.name == name) {
+            bail!("params line {}: {name} is listed twice", i + 1);
+        }
+        params.push(Param {
+            name: name.to_string(),
+            default: default.to_string(),
+        });
+    }
+    Ok(params)
+}
+
+/// The value of every declared param: `given` (`name=value`, from `--param`) over
+/// the defaults, in the declared order.
+pub fn resolve_params(declared: &[Param], given: &[String]) -> Result<Vec<(String, String)>> {
+    let mut values: Vec<(String, String)> = declared
+        .iter()
+        .map(|p| (p.name.clone(), p.default.clone()))
+        .collect();
+    let mut seen: Vec<&str> = Vec::new();
+    for g in given {
+        let Some((name, value)) = g.split_once('=') else {
+            bail!("--param takes name=value, not {g:?}");
+        };
+        let Some(slot) = values.iter_mut().find(|(n, _)| n == name) else {
+            let names: Vec<&str> = declared.iter().map(|p| p.name.as_str()).collect();
+            if names.is_empty() {
+                bail!("this scenario takes no params, not {name:?}");
+            }
+            bail!(
+                "this scenario takes no param {name:?}; its params: {}",
+                names.join(", ")
+            );
+        };
+        if seen.contains(&name) {
+            bail!("--param {name} is given twice");
+        }
+        seen.push(name);
+        slot.1 = value.to_string();
+    }
+    Ok(values)
+}
+
+/// The environment variable a param reaches the script in.
+pub fn param_var(name: &str) -> String {
+    format!(
+        "DISTROHOP_PARAM_{}",
+        name.to_ascii_uppercase().replace('-', "_")
+    )
+}
+
+/// What changed between two snapshots of `/proc/bus/input/devices`, one entry per
+/// device: `+"name"` added, `-"name"` gone, `~"name"` changed.
+pub fn input_changes(before: &str, after: &str) -> Vec<String> {
+    fn blocks(s: &str) -> Vec<&str> {
+        s.split("\n\n")
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .collect()
+    }
+    fn name(block: &str) -> String {
+        block
+            .lines()
+            .find_map(|l| l.strip_prefix("N: Name="))
+            .unwrap_or("\"(no name)\"")
+            .to_string()
+    }
+    let mut gone = blocks(before);
+    let mut added = Vec::new();
+    for b in blocks(after) {
+        match gone.iter().position(|g| *g == b) {
+            Some(i) => {
+                gone.remove(i);
+            }
+            None => added.push(b),
+        }
+    }
+    let added: Vec<String> = added.into_iter().map(name).collect();
+    let gone: Vec<String> = gone.into_iter().map(name).collect();
+    let mut changes = Vec::new();
+    for n in &added {
+        if gone.contains(n) {
+            changes.push(format!("~{n}"));
+        } else {
+            changes.push(format!("+{n}"));
+        }
+    }
+    for n in &gone {
+        if !added.contains(n) {
+            changes.push(format!("-{n}"));
+        }
+    }
+    if changes.is_empty() && before != after {
+        changes.push("the devices' order".to_string());
+    }
+    changes
+}
+
+/// How a scenario script ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ended {
+    Exited(i32),
+    /// Ended by a signal.
+    Killed,
+    /// Ran past the time limit and was killed.
+    TimedOut(Duration),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub ended: Ended,
+    /// The last non-empty line of its stdout.
+    pub reason: String,
+}
+
+/// PASS or FAIL, and the one-line reason. `ran` is the scenario's outcome, or why
+/// it did not run; `changes` is [`input_changes`] around the run.
+pub fn verdict(ran: Result<&Outcome, &str>, changes: &[String]) -> (bool, String) {
+    if !changes.is_empty() {
+        return (
+            false,
+            format!("the host's input devices changed: {}", changes.join(", ")),
+        );
+    }
+    let o = match ran {
+        Ok(o) => o,
+        Err(why) => return (false, why.to_string()),
+    };
+    let said = |fallback: String| {
+        if o.reason.is_empty() {
+            fallback
+        } else {
+            o.reason.clone()
+        }
+    };
+    match o.ended {
+        Ended::Exited(0) => (true, said("passed".to_string())),
+        Ended::Exited(code) => (false, said(format!("exited with code {code}"))),
+        Ended::Killed => (false, said("killed by a signal".to_string())),
+        Ended::TimedOut(limit) => (
+            false,
+            format!(
+                "ran past its {} min limit; last said: {}",
+                limit.as_secs() / 60,
+                said("nothing".to_string())
+            ),
+        ),
+    }
+}
+
+/// Runs a scenario script: `env` added to its environment, stdin empty, cwd `cwd`.
+/// Its stdout and stderr go to `log` and, line by line after `prefix`, to this
+/// process's stderr. Killed after `limit`.
+pub fn run_script(
+    script: &Path,
+    cwd: &Path,
+    env: &[(String, String)],
+    log: &Path,
+    prefix: &str,
+    limit: Duration,
+) -> Result<Outcome> {
+    let mut child = Command::new(script)
+        .current_dir(cwd)
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("running {}", script.display()))?;
+    let log = Arc::new(Mutex::new(
+        File::create(log).with_context(|| format!("creating {}", log.display()))?,
+    ));
+    let (done_tx, done_rx) = mpsc::channel::<Option<String>>();
+    let pipes: [(Box<dyn Read + Send>, bool); 2] = [
+        (Box::new(child.stdout.take().context("stdout")?), true),
+        (Box::new(child.stderr.take().context("stderr")?), false),
+    ];
+    for (pipe, is_stdout) in pipes {
+        let log = Arc::clone(&log);
+        let done = done_tx.clone();
+        let prefix = prefix.to_string();
+        thread::spawn(move || {
+            let mut last = None;
+            let mut reader = BufReader::new(pipe);
+            let mut buf = Vec::new();
+            while reader.read_until(b'\n', &mut buf).unwrap_or(0) > 0 {
+                let line = String::from_utf8_lossy(&buf).trim_end().to_string();
+                buf.clear();
+                if let Ok(mut f) = log.lock() {
+                    let _ = writeln!(f, "{line}");
+                }
+                eprintln!("{prefix}{line}");
+                if is_stdout && !line.trim().is_empty() {
+                    last = Some(line.trim().to_string());
+                }
+            }
+            let _ = done.send(if is_stdout { last } else { None });
+        });
+    }
+    drop(done_tx);
+    let t0 = Instant::now();
+    let ended = loop {
+        if let Some(status) = child.try_wait()? {
+            break match status.code() {
+                Some(code) => Ended::Exited(code),
+                None => Ended::Killed,
+            };
+        }
+        if t0.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            break Ended::TimedOut(limit);
+        }
+        sleep(Duration::from_millis(200));
+    };
+    // A process the script left behind can hold its pipes open: wait a little only.
+    let mut reason = String::new();
+    for _ in 0..2 {
+        match done_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Some(last)) => reason = last,
+            Ok(None) => {}
+            Err(_) => break,
+        }
+    }
+    Ok(Outcome { ended, reason })
+}
+
+/// `YYYYMMDD-HHMMSSZ` for a time in seconds since the Unix epoch (UTC).
+pub fn utc_stamp(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}{month:02}{day:02}-{:02}{:02}{:02}Z",
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scenario's params: the `params` file, then `--param` over its defaults.
+    /// Each row: the file, the given params, and the env it must give or the error.
+    #[test]
+    fn scenario_params() {
+        let file = "# name default what\nbackend auto  the typing backend\nre-login false reboot\n";
+        type Env<'a> = Result<Vec<(&'a str, &'a str)>, &'a str>;
+        let rows: Vec<(&str, &str, Vec<&str>, Env)> = vec![
+            (
+                "defaults",
+                file,
+                vec![],
+                Ok(vec![
+                    ("DISTROHOP_PARAM_BACKEND", "auto"),
+                    ("DISTROHOP_PARAM_RE_LOGIN", "false"),
+                ]),
+            ),
+            (
+                "one given, value with '='",
+                file,
+                vec!["backend=a=b"],
+                Ok(vec![
+                    ("DISTROHOP_PARAM_BACKEND", "a=b"),
+                    ("DISTROHOP_PARAM_RE_LOGIN", "false"),
+                ]),
+            ),
+            (
+                "empty value",
+                file,
+                vec!["re-login="],
+                Ok(vec![
+                    ("DISTROHOP_PARAM_BACKEND", "auto"),
+                    ("DISTROHOP_PARAM_RE_LOGIN", ""),
+                ]),
+            ),
+            ("no '='", file, vec!["backend"], Err("name=value")),
+            (
+                "unknown",
+                file,
+                vec!["mode=x"],
+                Err("its params: backend, re-login"),
+            ),
+            (
+                "given twice",
+                file,
+                vec!["backend=a", "backend=b"],
+                Err("given twice"),
+            ),
+            ("no params file", "", vec!["x=1"], Err("takes no params")),
+            (
+                "no default",
+                "backend\n",
+                vec![],
+                Err("a name and a default"),
+            ),
+            (
+                "bad name",
+                "Backend auto\n",
+                vec![],
+                Err("not a param name"),
+            ),
+            ("listed twice", "a 1\na 2\n", vec![], Err("listed twice")),
+        ];
+        for (row, text, given, want) in rows {
+            let given: Vec<String> = given.into_iter().map(String::from).collect();
+            let got = parse_params(text).and_then(|d| resolve_params(&d, &given));
+            match (want, got) {
+                (Ok(want), Ok(got)) => {
+                    let got: Vec<(String, String)> =
+                        got.into_iter().map(|(n, v)| (param_var(&n), v)).collect();
+                    let want: Vec<(String, String)> = want
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect();
+                    assert_eq!(got, want, "{row}");
+                }
+                (Ok(_), Err(e)) => panic!("{row}: want Ok, got {e:#}"),
+                (Err(frag), Ok(got)) => panic!("{row}: want an error with {frag:?}, got {got:?}"),
+                (Err(frag), Err(e)) => {
+                    let msg = format!("{e:#}");
+                    assert!(msg.contains(frag), "{row}: error {msg:?} lacks {frag:?}");
+                }
+            }
+        }
+    }
+
+    const KBD: &str = "I: Bus=0011 Vendor=0001 Product=0001 Version=ab41\n\
+                       N: Name=\"AT Translated Set 2 keyboard\"\n\
+                       H: Handlers=sysrq kbd event0 leds";
+    const MOUSE: &str = "I: Bus=0011 Vendor=0002 Product=0013 Version=0006\n\
+                         N: Name=\"ImPS/2 Logitech Wheel Mouse\"\n\
+                         H: Handlers=mouse0 event1";
+    const WHISRS: &str = "I: Bus=0006 Vendor=1234 Product=5678 Version=0001\n\
+                          N: Name=\"whisrs virtual keyboard\"\n\
+                          H: Handlers=sysrq kbd event9";
+
+    /// The verdict of a target's run: the scenario's exit and reason, overruled by
+    /// any change in the host's input devices. Each row: the snapshots before and
+    /// after, how the scenario ran, and the verdict.
+    #[test]
+    fn run_verdict() {
+        let two = format!("{KBD}\n\n{MOUSE}\n\n");
+        let three = format!("{KBD}\n\n{MOUSE}\n\n{WHISRS}\n\n");
+        let mouse_moved = format!("{KBD}\n\n{}\n\n", MOUSE.replace("event1", "event1 js0"));
+        let swapped = format!("{MOUSE}\n\n{KBD}\n\n");
+        let ran = |code: i32, reason: &str| Outcome {
+            ended: Ended::Exited(code),
+            reason: reason.to_string(),
+        };
+        let pass = ran(0, "typed \"The quick\"");
+        type Ran<'a> = Result<Outcome, &'a str>;
+        let rows: Vec<(&str, &str, &str, Ran, bool, &str)> = vec![
+            (
+                "pass",
+                &two,
+                &two,
+                Ok(pass.clone()),
+                true,
+                "typed \"The quick\"",
+            ),
+            (
+                "pass without a reason",
+                &two,
+                &two,
+                Ok(ran(0, "")),
+                true,
+                "passed",
+            ),
+            (
+                "fail with its reason",
+                &two,
+                &two,
+                Ok(ran(1, "nothing typed")),
+                false,
+                "nothing typed",
+            ),
+            (
+                "fail without a reason",
+                &two,
+                &two,
+                Ok(ran(3, "")),
+                false,
+                "exited with code 3",
+            ),
+            (
+                "killed",
+                &two,
+                &two,
+                Ok(Outcome {
+                    ended: Ended::Killed,
+                    reason: String::new(),
+                }),
+                false,
+                "killed by a signal",
+            ),
+            (
+                "timed out",
+                &two,
+                &two,
+                Ok(Outcome {
+                    ended: Ended::TimedOut(Duration::from_secs(1800)),
+                    reason: "dictating".to_string(),
+                }),
+                false,
+                "past its 30 min limit; last said: dictating",
+            ),
+            (
+                "did not run",
+                &two,
+                &two,
+                Err("reset failed: no desktop"),
+                false,
+                "reset failed",
+            ),
+            (
+                "pass, but a device appeared on the host",
+                &two,
+                &three,
+                Ok(pass.clone()),
+                false,
+                "changed: +\"whisrs virtual keyboard\"",
+            ),
+            (
+                "a device went away",
+                &three,
+                &two,
+                Ok(pass.clone()),
+                false,
+                "changed: -\"whisrs virtual keyboard\"",
+            ),
+            (
+                "a device changed",
+                &two,
+                &mouse_moved,
+                Ok(pass.clone()),
+                false,
+                "changed: ~\"ImPS/2 Logitech Wheel Mouse\"",
+            ),
+            (
+                "the same devices in another order",
+                &two,
+                &swapped,
+                Ok(pass.clone()),
+                false,
+                "changed: the devices' order",
+            ),
+            (
+                "fail and a device appeared: the device wins",
+                &two,
+                &three,
+                Ok(ran(1, "nothing typed")),
+                false,
+                "+\"whisrs virtual keyboard\"",
+            ),
+        ];
+        for (row, before, after, ran, want_pass, want) in rows {
+            let (pass, reason) =
+                verdict(ran.as_ref().map_err(|e| *e), &input_changes(before, after));
+            assert_eq!(pass, want_pass, "{row}: {reason}");
+            assert!(
+                reason.contains(want),
+                "{row}: reason {reason:?} lacks {want:?}"
+            );
+        }
+    }
+
+    /// Run directories are named by the UTC time the run started.
+    #[test]
+    fn utc_stamp_names_runs() {
+        for (secs, want) in [
+            (0, "19700101-000000Z"),
+            (1_709_208_000, "20240229-120000Z"),
+            (1_796_908_657, "20261210-131737Z"),
+            (1_798_761_599, "20261231-235959Z"),
+        ] {
+            assert_eq!(utc_stamp(secs), want, "{secs}");
+        }
+    }
+}

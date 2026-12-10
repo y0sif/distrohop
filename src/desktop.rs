@@ -29,6 +29,13 @@ pub struct Desktop {
     pub frame_check: bool,
     /// Run in the session after every boot: changes that live in the run's disk only.
     pub per_run: &'static str,
+    /// Shell that opens a terminal window titled `$title` running `sh -c "$cmd"`,
+    /// detached; run with the session's environment.
+    pub terminal: &'static str,
+    /// Shell that exits 0 once the window titled `$title` has the keyboard focus,
+    /// giving it the focus if it can. Empty when the desktop lets no client do
+    /// that; a window opened from the session gets the focus there.
+    pub focus: &'static str,
 }
 
 const DESKTOPS: &[Desktop] = &[
@@ -42,6 +49,10 @@ const DESKTOPS: &[Desktop] = &[
         // GNOME blanks and locks after 5 min idle; a test run must not.
         per_run: "gsettings set org.gnome.desktop.session idle-delay 0 && \
                   gsettings set org.gnome.desktop.screensaver lock-enabled false",
+        terminal: "gnome-terminal --title=\"$title\" -- sh -c \"$cmd\"",
+        // GNOME Shell takes no focus requests from clients (Shell.Eval is locked
+        // since GNOME 41); a window launched from the session gets the focus.
+        focus: "",
     },
     Desktop {
         name: "sway",
@@ -55,6 +66,8 @@ const DESKTOPS: &[Desktop] = &[
         frame_check: true,
         // Sway has no idle blanking or lock unless configured.
         per_run: "",
+        terminal: "foot --title=\"$title\" -- sh -c \"$cmd\"",
+        focus: "swaymsg \"[title=\\\"^$title\\$\\\"] focus\" >/dev/null 2>&1",
     },
 ];
 
@@ -63,6 +76,33 @@ pub fn lookup(name: &str) -> Result<&'static Desktop> {
         .iter()
         .find(|d| d.name == name)
         .with_context(|| format!("no readiness check for desktop {name:?} yet"))
+}
+
+/// Shell that gives what follows it the test user's graphical session, as a
+/// terminal opened in that session has it: the environment the session's user
+/// manager holds (WAYLAND_DISPLAY or DISPLAY, D-Bus, XDG_CURRENT_DESKTOP, SWAYSOCK on
+/// Sway; desktops put it there for the apps and services they start), the
+/// session type, and no trace of ssh. Fails when there is no graphical session.
+pub fn session_prelude(t: &Target) -> String {
+    format!(
+        r#"while IFS= read -r l; do
+  case ${{l%%=*}} in
+    HOME|PATH|SHELL|USER|LOGNAME|PWD|OLDPWD|SHLVL|MAIL|TERM|_) ;;
+    *[!A-Za-z0-9_]*|'') ;;
+    *) eval "export $l" ;;
+  esac
+done <<DISTROHOP_ENV
+$(systemctl --user show-environment 2>/dev/null)
+DISTROHOP_ENV
+unset SSH_CLIENT SSH_CONNECTION SSH_TTY
+export XDG_SESSION_TYPE={session}
+if [ -z "${{WAYLAND_DISPLAY:-}}${{DISPLAY:-}}" ]; then
+  echo "distrohop: $(id -un) has no graphical session (no WAYLAND_DISPLAY or DISPLAY in systemctl --user show-environment)" >&2
+  exit 1
+fi
+"#,
+        session = t.session,
+    )
 }
 
 fn probe_script(d: &Desktop, t: &Target) -> String {

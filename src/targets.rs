@@ -1,9 +1,10 @@
 //! The target catalog: `targets.toml` and the recipe files it points at.
 //!
-//! The binary embeds the repo's `targets.toml`, recipes and image layers.
-//! `--targets FILE` (or `DISTROHOP_TARGETS`) loads another file instead; its
-//! recipes and layers are then read from `recipes/` and `images/` next to it. Every target is validated on load, so a bad file fails
-//! before any VM work starts.
+//! The binary embeds the repo's `targets.toml`, recipes, image layers and
+//! scenarios. `--targets FILE` (or `DISTROHOP_TARGETS`) loads another file
+//! instead; its recipes, layers and scenarios are then read from `recipes/`,
+//! `images/` and `scenarios/` next to it. Every target is validated on load, so a
+//! bad file fails before any VM work starts.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -35,6 +36,26 @@ const EMBEDDED_FILES: &[(&str, &str)] = &[
     (
         "images/testkit/Containerfile",
         include_str!("../images/testkit/Containerfile"),
+    ),
+];
+
+/// Scenario files built into the binary: `scenarios/<name>/<file>`, any bytes.
+const EMBEDDED_SCENARIOS: &[(&str, &[u8])] = &[
+    (
+        "scenarios/whisrs-dictation/run",
+        include_bytes!("../scenarios/whisrs-dictation/run"),
+    ),
+    (
+        "scenarios/whisrs-dictation/params",
+        include_bytes!("../scenarios/whisrs-dictation/params"),
+    ),
+    (
+        "scenarios/whisrs-dictation/verdict",
+        include_bytes!("../scenarios/whisrs-dictation/verdict"),
+    ),
+    (
+        "scenarios/whisrs-dictation/speech.wav",
+        include_bytes!("../scenarios/whisrs-dictation/speech.wav"),
     ),
 ];
 
@@ -220,6 +241,74 @@ impl Catalog {
                 .map(|(_, text)| (*text).to_string())
                 .with_context(|| format!("{rel} is not built into this binary")),
         }
+    }
+}
+
+impl Catalog {
+    /// The scenarios there are, by name.
+    pub fn scenario_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = match &self.root {
+            Some(root) => std::fs::read_dir(root.join("scenarios"))
+                .map(|dir| {
+                    dir.filter_map(|e| e.ok())
+                        .filter(|e| e.path().is_dir())
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            None => EMBEDDED_SCENARIOS
+                .iter()
+                .filter_map(|(p, _)| p.split('/').nth(1).map(String::from))
+                .collect(),
+        };
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// The files of scenario `name` (`scenarios/<name>/`, files at its top level),
+    /// by file name. Fails when it has no `run`.
+    pub fn scenario_files(&self, name: &str) -> Result<Vec<(String, Vec<u8>)>> {
+        let unknown = || {
+            anyhow::anyhow!(
+                "no scenario named {name:?}; scenarios: {}",
+                self.scenario_names().join(", ")
+            )
+        };
+        if !is_id(name) {
+            return Err(unknown());
+        }
+        let mut files = Vec::new();
+        match &self.root {
+            Some(root) => {
+                let dir = root.join("scenarios").join(name);
+                let entries = std::fs::read_dir(&dir).map_err(|_| unknown())?;
+                for e in entries {
+                    let e = e?;
+                    if e.file_type()?.is_file() {
+                        let bytes = std::fs::read(e.path())
+                            .with_context(|| format!("reading {}", e.path().display()))?;
+                        files.push((e.file_name().to_string_lossy().into_owned(), bytes));
+                    }
+                }
+            }
+            None => {
+                let prefix = format!("scenarios/{name}/");
+                for (path, bytes) in EMBEDDED_SCENARIOS {
+                    if let Some(file) = path.strip_prefix(&prefix) {
+                        files.push((file.to_string(), bytes.to_vec()));
+                    }
+                }
+            }
+        }
+        if files.is_empty() {
+            return Err(unknown());
+        }
+        if !files.iter().any(|(f, _)| f == "run") {
+            bail!("scenario {name:?} has no `run` script");
+        }
+        files.sort();
+        Ok(files)
     }
 }
 

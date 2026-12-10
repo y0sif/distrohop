@@ -3,7 +3,7 @@
 
 use std::io::Write;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context, Result, bail};
@@ -24,35 +24,40 @@ pub enum Reply {
 }
 
 impl Ssh {
+    /// The ssh arguments up to the destination; `tty` forces a terminal (`-tt`).
+    pub fn args(&self, tty: bool) -> Vec<String> {
+        let mut args: Vec<String> = vec![
+            "-F".into(),
+            "/dev/null".into(),
+            "-i".into(),
+            self.key.to_string_lossy().into_owned(),
+        ];
+        for opt in [
+            "IdentitiesOnly=yes",
+            "IdentityAgent=none",
+            "StrictHostKeyChecking=no",
+            "UserKnownHostsFile=/dev/null",
+            "LogLevel=ERROR",
+            "ConnectTimeout=3",
+            "BatchMode=yes",
+            "ServerAliveInterval=15",
+            "ServerAliveCountMax=4",
+        ] {
+            args.push("-o".into());
+            args.push(opt.into());
+        }
+        if tty {
+            args.push("-tt".into());
+        }
+        args.push("-p".into());
+        args.push(self.port.to_string());
+        args.push(format!("{}@127.0.0.1", self.user));
+        args
+    }
+
     fn command(&self) -> Command {
         let mut cmd = Command::new("ssh");
-        cmd.arg("-F")
-            .arg("/dev/null")
-            .arg("-i")
-            .arg(&self.key)
-            .args([
-                "-o",
-                "IdentitiesOnly=yes",
-                "-o",
-                "IdentityAgent=none",
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "UserKnownHostsFile=/dev/null",
-                "-o",
-                "LogLevel=ERROR",
-                "-o",
-                "ConnectTimeout=3",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ServerAliveInterval=15",
-                "-o",
-                "ServerAliveCountMax=4",
-                "-p",
-            ])
-            .arg(self.port.to_string())
-            .arg(format!("{}@127.0.0.1", self.user));
+        cmd.args(self.args(false));
         cmd
     }
 
@@ -98,6 +103,26 @@ impl Ssh {
             bail!("ssh to 127.0.0.1:{} failed: {}", self.port, text.trim());
         }
         Ok(text)
+    }
+
+    /// Copies a host file to `remote` (a path the guest shell expands) through ssh's stdin.
+    pub fn put(&self, local: &Path, remote: &str) -> Result<()> {
+        let file =
+            std::fs::File::open(local).with_context(|| format!("opening {}", local.display()))?;
+        let out = self
+            .command()
+            .arg(format!("cat > {remote}"))
+            .stdin(file)
+            .output()
+            .context("running ssh")?;
+        if !out.status.success() {
+            bail!(
+                "copying {} to the guest failed: {}",
+                local.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
     }
 
     /// Replaces this process with ssh: an interactive login, or `args` run remotely
