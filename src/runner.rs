@@ -36,6 +36,8 @@ pub struct TestArgs<'a> {
     pub keep: bool,
     /// The `--targets` file, passed on to the scenario's own distrohop calls.
     pub targets_file: Option<&'a Path>,
+    /// `--local`: the checkout the scenario installs instead of the release.
+    pub local: Option<&'a Path>,
 }
 
 struct Row {
@@ -55,6 +57,7 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
         None => Vec::new(),
     };
     let params = scenario::resolve_params(&declared, a.params)?;
+    let local = a.local.map(scenario::local_var).transpose()?;
 
     let mut targets: Vec<&Target> = Vec::new();
     for name in a.on {
@@ -114,10 +117,11 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
     for (name, value) in &params {
         env.push((scenario::param_var(name), value.clone()));
     }
+    env.extend(local.clone());
 
     let names: Vec<&str> = targets.iter().map(|t| t.name.as_str()).collect();
     println!(
-        "test {} on {}{}; artifacts in {}",
+        "test {} on {}{}{}; artifacts in {}",
         a.scenario,
         names.join(", "),
         if params.is_empty() {
@@ -125,6 +129,10 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
         } else {
             let p: Vec<String> = params.iter().map(|(n, v)| format!("{n}={v}")).collect();
             format!(" ({})", p.join(", "))
+        },
+        match &local {
+            Some((_, path)) => format!(" from {path}"),
+            None => String::new(),
         },
         root.display()
     );

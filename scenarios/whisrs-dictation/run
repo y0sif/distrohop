@@ -13,6 +13,12 @@
 #    wait for idle: setup's default stops by itself after 2 s of silence, so a second
 #    toggle only when it still records.
 # 4. `verdict` judges the text, with whisrsd's journal for the reason.
+#
+# With `--local` (DISTROHOP_LOCAL, a whisrs checkout), the test's first target builds it once
+# for all of them (`local-build`, the guest stopped meanwhile: RAM is the limit) into local/ in
+# the run's directory. Step 1 then types the same one-liner with `local-curl` first on PATH: it
+# serves the checkout's install.sh and the local tarball. The installed binaries are checked
+# against the build, and every reason ends with the build's tag (commit, dirty or not).
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -21,6 +27,13 @@ T=$DISTROHOP_TARGET
 A=$DISTROHOP_ARTIFACTS
 backend=$DISTROHOP_PARAM_BACKEND
 relogin=$DISTROHOP_PARAM_RELOGIN
+checkout=${DISTROHOP_LOCAL-}
+# The run's directory holds every target's; local/ there is the build they share.
+build=$(dirname "$A")/local
+# Where the build goes in the guest, under the test user's home.
+guest_local=.cache/distrohop-local
+# The build's tag, after every reason of a --local run.
+note=
 
 model=ggml-tiny.en.bin
 model_sha1=c78c86eb1a8faa21b369bcd33207cc90d64ae9df
@@ -48,9 +61,11 @@ collect() {
      else cat \"\${XDG_STATE_HOME:-\$HOME/.local/state}/whisrs/whisrsd.log\"; fi" \
     2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' > "$A/whisrsd-journal.txt"
   g 'cat ~/.config/whisrs/config.toml' > "$A/whisrs-config.toml" 2>/dev/null
-  g 'whisrs --version; id; ls -l /dev/uinput; getfacl -p /dev/uinput 2>/dev/null; echo; cat /proc/bus/input/devices; loginctl
+  g 'whisrs --version; sha256sum /usr/local/bin/whisrs /usr/local/bin/whisrsd; id
+     ls -l /dev/uinput /etc/udev/rules.d; getfacl -p /dev/uinput 2>/dev/null; echo; cat /proc/bus/input/devices; loginctl
      [ -d /run/systemd/system ] || { rc-status --user; ls -l ~/.config/rc/init.d ~/.config/rc/conf.d; }' \
     > "$A/guest-state.txt" 2>&1
+  [ -z "$checkout" ] || g "cat ~/$guest_local/curl.log" > "$A/local-curl.log" 2>/dev/null
   g "if [ -d /run/systemd/system ]; then
        echo $pw | sudo -S -p '' journalctl -b -o short-precise --no-pager
      else echo $pw | sudo -S -p '' sh -c 'dmesg; cat /var/log/rc.log /var/log/messages'; fi" \
@@ -61,7 +76,7 @@ collect() {
 # The reason is the last line on stdout.
 fail() {
   collect
-  printf '%s\n' "$*"
+  printf '%s%s\n' "$*" "$note"
   exit 1
 }
 
@@ -122,6 +137,21 @@ await_sudo() {
 keys() { dh tty "$T" keys "$@"; }
 type_in() { dh tty "$T" type "$1"; }
 
+# --- with --local: the checkout's build, once for the test's targets
+
+if [ -n "$checkout" ]; then
+  if [ ! -f "$build/status" ]; then
+    mkdir -p "$build"
+    say "building $checkout for this test; $T is stopped meanwhile"
+    dh stop "$T" || fail "the guest did not stop for the local build"
+    "$here/local-build" "$checkout" "$build" >&2
+    echo $? > "$build/status"
+    dh run "$T" || fail "the guest did not come back to its desktop after the local build"
+  fi
+  [ "$(cat "$build/status")" = 0 ] || fail "the local build of $checkout failed: $build/build.log"
+  note=" [$(cat "$build/tag")]"
+fi
+
 # --- the model, from the host cache
 
 mkdir -p "$DISTROHOP_CACHE"
@@ -138,9 +168,20 @@ say "copied $model into the guest's model folder"
 
 # --- install: the README one-liner
 
+oneliner='curl -sSf https://y0sif.github.io/whisrs/install.sh | bash'
+if [ -n "$checkout" ]; then
+  g "rm -rf ~/$guest_local && mkdir -p ~/$guest_local/bin" || fail "making ~/$guest_local in the guest failed"
+  for f in install.sh whisrs-linux-x86_64.tar.gz tag; do
+    g "cat > ~/$guest_local/$f" < "$build/$f" || fail "copying $f into the guest failed"
+  done
+  g "cat > ~/$guest_local/bin/curl && chmod 755 ~/$guest_local/bin/curl" < "$here/local-curl" ||
+    fail "copying local-curl into the guest failed"
+  # PATH in a subshell: the shim is curl for this one command only.
+  oneliner="(PATH=\$HOME/$guest_local/bin:\$PATH; $oneliner)"
+fi
 say "installing whisrs with the README one-liner"
 dh tty "$T" start --log "$A/tty-raw.log" || fail "the interactive terminal did not start"
-type_in 'curl -sSf https://y0sif.github.io/whisrs/install.sh | bash'
+type_in "$oneliner"
 keys Enter
 await_sudo 300 "setup 1/12" "Download failed" "Could not" "Unsupported"
 [ "$got" = "setup 1/12" ] || { screen installer; fail "installer: \"$got\" (the screen is in $last_screen)"; }
@@ -223,6 +264,11 @@ screen finished
 "$D" tty "$T" screen --all > "$A/setup-scrollback.txt" 2>/dev/null
 dh tty "$T" stop
 
+if [ -n "$checkout" ]; then
+  g 'cd /usr/local/bin && sha256sum -c' < "$build/binaries.sha256" > "$A/local-installed.txt" 2>&1 ||
+    fail "the installed whisrs is not the local build: $A/local-installed.txt"
+fi
+
 # --- relogin
 
 if [ "$relogin" = true ]; then
@@ -282,4 +328,7 @@ g 'cat ~/dictated.txt' > "$A/typed.txt" 2>/dev/null
 dh shot "$T" "$A/dictation-1-after.png"
 
 collect
-"$here/verdict" "$A/typed.txt" "$A/whisrsd-journal.txt"
+reason=$("$here/verdict" "$A/typed.txt" "$A/whisrsd-journal.txt")
+verdict=$?
+printf '%s%s\n' "$reason" "$note"
+exit "$verdict"

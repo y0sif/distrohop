@@ -19,9 +19,12 @@
 //! `DISTROHOP` (this binary), `DISTROHOP_TARGETS` (when `--targets` was given),
 //! `DISTROHOP_TARGET`, `DISTROHOP_DISTRO`, `DISTROHOP_VERSION`, `DISTROHOP_DESKTOP`,
 //! `DISTROHOP_SESSION`, `DISTROHOP_USER`, `DISTROHOP_PASSWORD`,
-//! `DISTROHOP_ARTIFACTS` (where its evidence goes), `DISTROHOP_CACHE` (a host cache
-//! of its own, kept across runs) and `DISTROHOP_PARAM_<NAME>` for every param, given
-//! or default (name upper-cased, `-` as `_`). Nothing in it reaches the user's
+//! `DISTROHOP_ARTIFACTS` (where its evidence goes: the target's directory in the
+//! run's), `DISTROHOP_CACHE` (a host cache of its own, kept across runs),
+//! `DISTROHOP_PARAM_<NAME>` for every param, given or default (name upper-cased, `-`
+//! as `_`), and with `--local`, `DISTROHOP_LOCAL`: the checkout to install instead
+//! of the release, an absolute path ([`local_var`]). How to build and install it is
+//! the scenario's; one that cannot should fail. Nothing in it reaches the user's
 //! desktop: no X or Wayland display, sound server, session bus or tmux ([`isolate`]).
 //! It runs in its own process group, stopped as a whole when it ends, times out or
 //! the test is interrupted.
@@ -146,6 +149,20 @@ pub fn param_var(name: &str) -> String {
         "DISTROHOP_PARAM_{}",
         name.to_ascii_uppercase().replace('-', "_")
     )
+}
+
+/// `DISTROHOP_LOCAL` and its value for `--local`: the checkout as an absolute path
+/// (the script runs elsewhere), refused before any VM starts unless it is a directory.
+pub fn local_var(checkout: &Path) -> Result<(String, String)> {
+    let abs = std::fs::canonicalize(checkout)
+        .with_context(|| format!("--local {}", checkout.display()))?;
+    if !abs.is_dir() {
+        bail!("--local {}: not a directory", checkout.display());
+    }
+    Ok((
+        "DISTROHOP_LOCAL".to_string(),
+        abs.to_string_lossy().into_owned(),
+    ))
 }
 
 /// What changed between two snapshots of `/proc/bus/input/devices`, one entry per
@@ -641,8 +658,9 @@ mod tests {
 
     /// The scenario contract, through a real script: its exit code makes the verdict,
     /// its last non-empty stdout line the reason; past its limit its whole process
-    /// group is stopped; nothing of the user's desktop reaches it. Each row: the
-    /// script, its limit, PASS or not, and a fragment of the reason.
+    /// group is stopped; nothing of the user's desktop reaches it; `--local`'s
+    /// checkout reaches it as a path it can use. Each row: the script, its limit,
+    /// PASS or not, and a fragment of the reason.
     #[test]
     fn scenario_script_contract() {
         let dir = std::env::current_exe()
@@ -651,8 +669,9 @@ mod tests {
             .unwrap()
             .join("scenario-contract");
         std::fs::create_dir_all(&dir).unwrap();
-        // The host's desktop, as the test runs from a terminal in it.
-        let desktop: Vec<(String, String)> = [
+        // The host's desktop, as the test runs from a terminal in it, and `--local`
+        // relative to the test's working directory, the package root.
+        let mut env: Vec<(String, String)> = [
             ("DISPLAY", ":0"),
             ("WAYLAND_DISPLAY", "wayland-1"),
             ("PULSE_SERVER", "unix:/run/user/1000/pulse/native"),
@@ -663,6 +682,7 @@ mod tests {
         ]
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .to_vec();
+        env.push(local_var(Path::new("scenarios")).unwrap());
         let second = Duration::from_secs(1);
         let rows = [
             (
@@ -702,6 +722,17 @@ echo "$r"
                 true,
                 "isolated",
             ),
+            (
+                "the --local checkout, absolute: the script runs in another directory",
+                r#"case $DISTROHOP_LOCAL in
+/*) [ -f "$DISTROHOP_LOCAL/whisrs-dictation/run" ] && echo "checkout at $DISTROHOP_LOCAL" ;;
+*) echo "relative: $DISTROHOP_LOCAL" ;;
+esac
+"#,
+                Duration::from_secs(60),
+                true,
+                "/scenarios",
+            ),
         ];
         for (i, (row, body, limit, want_pass, want)) in rows.into_iter().enumerate() {
             let script = dir.join(format!("{i}.sh"));
@@ -712,7 +743,7 @@ echo "$r"
             let outcome = run_script(
                 &script,
                 &dir,
-                &desktop,
+                &env,
                 &dir.join(format!("{i}.log")),
                 "",
                 limit,

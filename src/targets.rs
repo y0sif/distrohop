@@ -81,6 +81,18 @@ const EMBEDDED_SCENARIOS: &[(&str, &[u8])] = &[
         "scenarios/whisrs-dictation/speech.wav",
         include_bytes!("../scenarios/whisrs-dictation/speech.wav"),
     ),
+    (
+        "scenarios/whisrs-dictation/local-build",
+        include_bytes!("../scenarios/whisrs-dictation/local-build"),
+    ),
+    (
+        "scenarios/whisrs-dictation/builder.Containerfile",
+        include_bytes!("../scenarios/whisrs-dictation/builder.Containerfile"),
+    ),
+    (
+        "scenarios/whisrs-dictation/local-curl",
+        include_bytes!("../scenarios/whisrs-dictation/local-curl"),
+    ),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

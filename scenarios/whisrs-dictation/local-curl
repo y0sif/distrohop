@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# curl in the guest, first on PATH for the one install command of a `--local` run (see `run`).
+# It answers the README one-liner's request for install.sh and install.sh's two release
+# requests (the latest tag, the tarball) from the files copied in next to it, so the checkout's
+# own install.sh runs unchanged and installs the local build. Any other request goes to the
+# real curl. Each one is logged in curl.log there.
+dir=$(cd "$(dirname "$0")/.." && pwd)
+tag=$(cat "$dir/tag")
+repo=https://github.com/y0sif/whisrs
+out=-
+format=
+url=
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  case ${args[i]} in
+    -o | --output) out=${args[i + 1]-} ;;
+    -w | --write-out) format=${args[i + 1]-} ;;
+    http://* | https://*) url=${args[i]} ;;
+  esac
+done
+log() { printf '%s: %s\n' "$url" "$1" >> "$dir/curl.log"; }
+serve() {
+  log "served $dir/$1"
+  if [ "$out" = - ]; then cat "$dir/$1"; else cat "$dir/$1" > "$out"; fi
+}
+
+case $url in
+  https://y0sif.github.io/whisrs/install.sh | https://raw.githubusercontent.com/y0sif/whisrs/main/install.sh)
+    serve install.sh
+    ;;
+  "$repo/releases/latest")
+    # What install.sh reads from it: where the redirect ends, the tag's page.
+    log "redirected to the tag $tag"
+    printf '%s' "${format//'%{url_effective}'/$repo/releases/tag/$tag}"
+    ;;
+  "$repo/releases/download/$tag/"*)
+    if [ -f "$dir/${url##*/}" ]; then
+      serve "${url##*/}"
+    else
+      log "404: only $(cd "$dir" && echo *.tar.gz) is here"
+      echo "curl: (22) The requested URL returned error: 404" >&2
+      exit 22
+    fi
+    ;;
+  *)
+    log "passed to /usr/bin/curl"
+    exec /usr/bin/curl "$@"
+    ;;
+esac

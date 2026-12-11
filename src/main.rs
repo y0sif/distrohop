@@ -80,6 +80,9 @@ enum Cmd {
         /// Leave the last target's VM running
         #[arg(long)]
         keep: bool,
+        /// Install the app from this checkout instead of its release; the scenario builds it
+        #[arg(long, value_name = "CHECKOUT")]
+        local: Option<PathBuf>,
     },
     /// Run a command in the test user's graphical session of a running target
     Session {
@@ -211,6 +214,7 @@ fn run(cli: Cli) -> Result<()> {
             on,
             params,
             keep,
+            local,
         } => {
             let args = runner::TestArgs {
                 scenario: &scenario,
@@ -218,6 +222,7 @@ fn run(cli: Cli) -> Result<()> {
                 params: &params,
                 keep,
                 targets_file: cli.targets.as_deref(),
+                local: local.as_deref(),
             };
             if !runner::test(&catalog, &args)? {
                 std::process::exit(1);

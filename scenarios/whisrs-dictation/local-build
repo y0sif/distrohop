@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# local-build CHECKOUT OUT: builds a whisrs checkout as its release does, for `distrohop test
+# whisrs-dictation --local`, and packs the tarball install.sh downloads.
+#
+# The build runs in rootless podman on builder.Containerfile (ubuntu:24.04, release.yml's
+# runner): release.yml's `cargo build --release` (default features, GGML_NATIVE=OFF) with -j 4,
+# RAM being the limit, then its scripts/check-cpu-baseline.sh. The checkout is mounted
+# read-only; cargo's registry and target dir stay in $DISTROHOP_CACHE/build, so the next build
+# of the same checkout only redoes what changed, and another checkout's rebuilds whisrs's own
+# packages, not its dependencies. The tarball has release.yml's layout (whisrs, whisrsd, README.md,
+# LICENSE, contrib/), contrib/ as a clone of the tree would have it: tracked and untracked
+# files, no ignored ones. OUT gets the tarball, the checkout's install.sh, `tag` (the release
+# tag `local-curl` answers), binaries.sha256, build.log, and build.txt: the commit, dirty or
+# not, the toolchain, the build times.
+set -euo pipefail
+
+src=$1
+out=$2
+here=$(cd "$(dirname "$0")" && pwd)
+cache=$DISTROHOP_CACHE/build
+artifact=whisrs-linux-x86_64.tar.gz
+name=distrohop-whisrs-build
+log=$out/build.log
+mkdir -p "$out" "$cache/registry" "$cache/git" "$cache/target" "$cache/context"
+: > "$log"
+
+say() { printf '%s\n' "$*" >&2; }
+die() {
+  say "local build: $*; the end of $log:"
+  tail -n 20 "$log" >&2
+  exit 1
+}
+# A scenario has no session bus (`isolate`), so no systemd cgroups either.
+pm() { podman --cgroup-manager=cgroupfs "$@"; }
+# The build container goes with this script, however it ends.
+trap 'pm rm -f -t 0 "$name" >/dev/null 2>&1 || true' EXIT
+pm rm -f -t 0 "$name" >/dev/null 2>&1 || true
+
+git -C "$src" rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "$src is not a git checkout"
+commit=$(git -C "$src" rev-parse HEAD)
+# No optional locks: nothing is written to the checkout, not even its index.
+changes=$(git -C "$src" --no-optional-locks status --porcelain)
+tag=local-${commit:0:12}
+[ -z "$changes" ] || tag=$tag-dirty
+
+image=localhost/distrohop-whisrs-builder:$(sha256sum < "$here/builder.Containerfile" | cut -c1-12)
+if ! pm image exists "$image"; then
+  say "building the builder image $image (once)"
+  pm build -t "$image" -f "$here/builder.Containerfile" "$cache/context" >> "$log" 2>&1 ||
+    die "building the builder image failed"
+fi
+
+in_builder() {
+  pm run --rm --init --name "$name" \
+    -v "$src:/src:ro" \
+    -v "$cache/registry:/usr/local/cargo/registry" \
+    -v "$cache/git:/usr/local/cargo/git" \
+    -v "$cache/target:/target" \
+    -e CARGO_TARGET_DIR=/target -e GGML_NATIVE=OFF -e CARGO_TERM_COLOR=never \
+    -w /src "$image" "$@"
+}
+
+# Cargo calls a workspace package fresh when its files are older than its last build, wherever
+# the checkout is: after another checkout's build, this one's edits could look built. So the
+# workspace's own packages are cleaned when the cache last built another checkout.
+last=$cache/target/checkout
+cleaned=no
+if [ "$(cat "$last" 2>/dev/null)" != "$src" ]; then
+  in_builder cargo clean --release --workspace >> "$log" 2>&1 || die "cargo clean failed"
+  cleaned="yes, the cache last built $(cat "$last" 2>/dev/null || echo nothing)"
+fi
+say "cargo build --release -j 4 of $src at ${commit:0:12}${changes:+ (dirty)}"
+t0=$SECONDS
+in_builder cargo build --release -j 4 >> "$log" 2>&1 || die "cargo build failed"
+cargo_secs=$((SECONDS - t0))
+printf '%s\n' "$src" > "$last"
+if [ -f "$src/scripts/check-cpu-baseline.sh" ]; then
+  in_builder bash scripts/check-cpu-baseline.sh /target/release/whisrsd /target/release/whisrs \
+    >> "$log" 2>&1 || die "the CPU baseline check failed"
+fi
+versions=$(in_builder sh -c 'rustc -V; /target/release/whisrs -V') || die "whisrs -V failed"
+
+stage=$out/stage
+rm -rf "$stage"
+mkdir -p "$stage"
+cp "$cache/target/release/whisrs" "$cache/target/release/whisrsd" "$src/README.md" "$src/LICENSE" "$stage/"
+git -C "$src" ls-files -z -co --exclude-standard -- contrib |
+  while IFS= read -r -d '' f; do
+    [ -e "$src/$f" ] || [ -L "$src/$f" ] || continue # deleted from the tree
+    mkdir -p "$stage/$(dirname "$f")"
+    cp -P "$src/$f" "$stage/$f"
+  done
+(cd "$stage" && tar czf "$out/$artifact" -- *)
+(cd "$stage" && sha256sum whisrs whisrsd) > "$out/binaries.sha256"
+rm -rf "$stage"
+cp "$src/install.sh" "$out/install.sh"
+printf '%s\n' "$tag" > "$out/tag"
+
+{
+  echo "checkout  $src"
+  echo "commit    $commit"
+  if [ -z "$changes" ]; then echo "dirty     no"; else echo "dirty     yes:"; printf '%s\n' "$changes" | sed 's/^/          /'; fi
+  echo "tag       $tag"
+  echo "builder   $image, $(head -1 <<<"$versions")"
+  echo "version   $(tail -1 <<<"$versions") (whisrs -V)"
+  echo "cleaned   $cleaned"
+  echo "cargo     ${cargo_secs} s (cargo build --release -j 4)"
+  echo "total     $((SECONDS)) s"
+  echo "tarball   $(cd "$out" && sha256sum "$artifact")"
+  sed 's/^/binary    /' "$out/binaries.sha256"
+} > "$out/build.txt"
+say "built $tag (whisrs -V: $(tail -1 <<<"$versions")) in ${cargo_secs} s of cargo, $SECONDS s in all"
