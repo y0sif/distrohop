@@ -134,6 +134,14 @@ fn reply(out: Output) -> Reply {
     }
 }
 
+/// Shell that defines `S`, which runs a command as root with the test user's sudo.
+pub fn sudo_prelude(password: &str) -> String {
+    format!(
+        "S() {{ echo {} | sudo -S -p '' \"$@\"; }}\n",
+        sh_quote(password)
+    )
+}
+
 /// Quotes `s` for a POSIX shell.
 pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))

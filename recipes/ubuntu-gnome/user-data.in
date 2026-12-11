@@ -100,6 +100,29 @@ autoinstall:
       install -d -o @USER@ -g @USER@ -m 0755 /home/@USER@/.config
       echo yes > /home/@USER@/.config/gnome-initial-setup-done
       chown @USER@:@USER@ /home/@USER@/.config/gnome-initial-setup-done
+      # A base boots the same on day 30 as on day 1: no updater runs at boot. The apt
+      # timers are Persistent, so once a base is a day old every boot would catch up:
+      # apt-daily-upgrade (unattended-upgrades) about 3 min in.
+      systemctl disable apt-daily.timer apt-daily-upgrade.timer
+      printf 'APT::Periodic::Update-Package-Lists "0";\nAPT::Periodic::Unattended-Upgrade "0";\n' > /etc/apt/apt.conf.d/20auto-upgrades
+      # Snap refreshes held with no end. snapd runs from the first boot on, so a unit
+      # holds them there (retrying while cloud-init installs the snaps) and disables itself.
+      cat > /etc/systemd/system/distrohop-snap-hold.service <<'UNIT'
+      [Unit]
+      Description=Hold snap refreshes (distrohop base)
+      Wants=snapd.seeded.service
+      After=snapd.seeded.service
+      [Service]
+      Type=oneshot
+      ExecStart=/bin/sh -c 'for i in $$(seq 60); do snap refresh --hold && exec systemctl disable distrohop-snap-hold.service; sleep 10; done; exit 1'
+      [Install]
+      WantedBy=multi-user.target
+      UNIT
+      systemctl enable distrohop-snap-hold.service
+      # No update-notifier popups (updates, a new Ubuntu release) in the test session.
+      install -d -o @USER@ -g @USER@ -m 0755 /home/@USER@/.config/autostart
+      printf '[Desktop Entry]\nHidden=true\n' > /home/@USER@/.config/autostart/update-notifier.desktop
+      chown @USER@:@USER@ /home/@USER@/.config/autostart/update-notifier.desktop
       for p in ubuntu-desktop-minimal gdm3 gnome-shell openssh-server network-manager cloud-init; do
         [ "$(dpkg-query -W -f '${db:Status-Status}' "$p")" = installed ]
       done

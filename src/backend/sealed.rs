@@ -24,7 +24,7 @@ use crate::interrupt;
 use crate::libvirt::{self, DomainSpec};
 use crate::onevm;
 use crate::paths::TargetDirs;
-use crate::ssh::{Reply, Ssh, sh_quote};
+use crate::ssh::{Reply, Ssh};
 use crate::targets::Target;
 
 /// The qemu-img first on PATH can be another one (an Android SDK's): use the system's.
@@ -138,10 +138,7 @@ impl<'a> Sealed<'a> {
 
     /// Shell that defines `S`, which runs a command as root with the test user's sudo.
     pub fn sudo_prelude(&self) -> String {
-        format!(
-            "S() {{ echo {} | sudo -S -p '' \"$@\"; }}\n",
-            sh_quote(&self.target.password)
-        )
+        crate::ssh::sudo_prelude(&self.target.password)
     }
 
     /// Boots the unsealed base itself, read-write, in the `-firstboot` domain and

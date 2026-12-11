@@ -15,3 +15,4 @@ echo "== sessions"; loginctl list-sessions; for s in $(loginctl list-sessions --
 echo "== failed units"; systemctl --failed --no-legend
 echo "== df"; df -h /
 echo "== systemd-analyze"; systemd-analyze
+echo "== updaters (off in the base)"; systemctl is-enabled apt-daily.timer apt-daily-upgrade.timer distrohop-snap-hold.service; cat /etc/apt/apt.conf.d/20auto-upgrades; snap refresh --time; cat ~/.config/autostart/update-notifier.desktop

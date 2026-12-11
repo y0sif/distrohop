@@ -217,8 +217,7 @@ dh tty "$T" stop
 # --- relogin
 
 if [ "$relogin" = true ]; then
-  # Stop and start again on the same disk: a cold boot, as a user logs out and back in. A
-  # reboot from inside (a warm reset) can leave a GNOME guest's screen dark.
+  # Stop and start again on the same disk, as a user logs out and back in.
   say "relogin: restarting the guest"
   dh shot "$T" "$A/relogin-0-before.png"
   dh stop "$T" || fail "relogin: the guest did not stop"

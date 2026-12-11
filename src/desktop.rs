@@ -5,7 +5,8 @@
 //! and the desktop's own check answers (GNOME: Shell's version on D-Bus; Sway: an
 //! active output on its IPC socket). A desktop answers before it draws (GNOME by
 //! about 2 s), so for desktops with `frame_check` the wait goes on until a
-//! screenshot is no longer the dark boot screen.
+//! screenshot is no longer the dark boot screen. A desktop that stays dark gets
+//! its `wake` once, then the same wait again.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use crate::image;
 use crate::interrupt;
 use crate::libvirt;
-use crate::ssh::{Reply, Ssh, sh_quote};
+use crate::ssh::{Reply, Ssh, sh_quote, sudo_prelude};
 use crate::targets::Target;
 
 pub struct Desktop {
@@ -27,6 +28,9 @@ pub struct Desktop {
     pub answers: &'static str,
     /// Also wait for a frame that is not the boot splash.
     pub frame_check: bool,
+    /// Shell run, with `S` (sudo) defined, when the screen is still dark after the
+    /// frame wait: makes the desktop draw. Empty: nothing to try.
+    pub wake: &'static str,
     /// Run in the session after every boot: changes that live in the run's disk only.
     pub per_run: &'static str,
     /// Shell that opens a terminal window titled `$title` running `sh -c "$cmd"`,
@@ -46,6 +50,11 @@ const DESKTOPS: &[Desktop] = &[
                   --method org.freedesktop.DBus.Properties.Get org.gnome.Shell ShellVersion 2>/dev/null) || exit 1\n\
                   detail=\"GNOME Shell $(printf '%s' \"$v\" | tr -dc '0-9.')\"",
         frame_check: true,
+        // GNOME Shell 46 can stall before its first frame when a keyboard appears
+        // while it starts (an app's uinput keyboard at login): the output is on but
+        // empty, and input goes nowhere, until that keyboard is gone. Leaving its VT
+        // and coming back makes it set the mode again and draw.
+        wake: "vt=$(S fgconsole) && S chvt $((vt == 3 ? 4 : 3)) && sleep 1 && S chvt \"$vt\"",
         // GNOME blanks and locks after 5 min idle; a test run must not.
         per_run: "gsettings set org.gnome.desktop.session idle-delay 0 && \
                   gsettings set org.gnome.desktop.screensaver lock-enabled false",
@@ -64,6 +73,7 @@ const DESKTOPS: &[Desktop] = &[
                   detail=\"Sway $(swaymsg -s \"$sock\" -r -t get_version | \
                   sed -n 's/.*\"human_readable\": *\"\\([^\"]*\\)\".*/\\1/p')\"",
         frame_check: true,
+        wake: "",
         // Sway has no idle blanking or lock unless configured.
         per_run: "",
         terminal: "foot --title=\"$title\" -- sh -c \"$cmd\"",
@@ -128,6 +138,8 @@ pub struct Ready {
     pub ssh: Duration,
     pub answered: Duration,
     pub on_screen: Option<Duration>,
+    /// It drew only after its `wake`.
+    pub woken: bool,
     pub detail: String,
 }
 
@@ -146,6 +158,9 @@ impl Ready {
         );
         if let Some(t) = self.on_screen {
             s.push_str(&format!(", on screen at {}", secs(t)));
+            if self.woken {
+                s.push_str(" after a wake (dark until then)");
+            }
         }
         s
     }
@@ -198,11 +213,26 @@ pub fn wait_ready(
         }
         interrupt::sleep(Duration::from_secs(2))?;
     };
-    let on_screen = if d.frame_check {
-        wait_frame(&domain, scratch, started)?
-    } else {
-        None
-    };
+    let mut on_screen = None;
+    let mut woken = false;
+    if d.frame_check {
+        on_screen = wait_frame(&domain, scratch, started)?;
+        if on_screen.is_none() && !d.wake.is_empty() {
+            let wake = format!("{}{}", sudo_prelude(&t.password), d.wake);
+            match ssh.script(&wake) {
+                Ok(_) => {
+                    on_screen = wait_frame(&domain, scratch, started)?;
+                    woken = on_screen.is_some();
+                }
+                Err(e) => eprintln!("warning: waking the dark screen failed: {e:#}"),
+            }
+        }
+        if on_screen.is_none() {
+            eprintln!(
+                "warning: the desktop answered but the screen still looks like the boot splash"
+            );
+        }
+    }
     if !d.per_run.is_empty()
         && let Err(e) = ssh.output(d.per_run)
     {
@@ -212,6 +242,7 @@ pub fn wait_ready(
         ssh: ssh_at.unwrap_or(answered),
         answered,
         on_screen,
+        woken,
         detail,
     })
 }
@@ -230,6 +261,5 @@ fn wait_frame(domain: &str, scratch: &Path, started: Instant) -> Result<Option<D
         interrupt::sleep(Duration::from_millis(500))?;
     }
     let _ = std::fs::remove_file(&file);
-    eprintln!("warning: the desktop answered but the screen still looks like the boot splash");
     Ok(None)
 }
