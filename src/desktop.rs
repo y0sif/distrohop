@@ -110,28 +110,53 @@ pub fn lookup(name: &str) -> Result<&'static Desktop> {
 }
 
 /// Shell that gives what follows it the test user's graphical session, as a
-/// terminal opened in that session has it: the environment the session's user
-/// manager holds (WAYLAND_DISPLAY or DISPLAY, D-Bus, XDG_CURRENT_DESKTOP, SWAYSOCK on
-/// Sway; desktops put it there for the apps and services they start), the
-/// session type, and no trace of ssh. Fails when there is no graphical session.
+/// terminal opened in that session has it: the environment the session's systemd
+/// user manager holds (WAYLAND_DISPLAY or DISPLAY, D-Bus, XDG_CURRENT_DESKTOP,
+/// SWAYSOCK on Sway; desktops put it there for the apps and services they start),
+/// or with no user manager (OpenRC) the environment of the oldest process the
+/// desktop's main process started; the session type, and no trace of ssh. Fails
+/// when there is no graphical session.
 pub fn session_prelude(t: &Target) -> String {
+    let process = lookup(&t.desktop).map(|d| d.process).unwrap_or("");
     format!(
-        r#"while IFS= read -r l; do
-  case ${{l%%=*}} in
-    HOME|PATH|SHELL|USER|LOGNAME|PWD|OLDPWD|SHLVL|MAIL|TERM|_) ;;
-    *[!A-Za-z0-9_]*|'') ;;
-    *) eval "export $l" ;;
+        r#"distrohop_keep() {{
+  case ${{1%%=*}} in
+    HOME|PATH|SHELL|USER|LOGNAME|PWD|OLDPWD|SHLVL|MAIL|TERM|_) return 1 ;;
+    # One process's own: a connected socket (Sway gives swaybar one), launch tokens.
+    WAYLAND_SOCKET|XDG_ACTIVATION_TOKEN|DESKTOP_STARTUP_ID) return 1 ;;
+    *[!A-Za-z0-9_]*|'') return 1 ;;
   esac
-done <<DISTROHOP_ENV
-$(systemctl --user show-environment 2>/dev/null)
+}}
+if distrohop_env=$(systemctl --user show-environment 2>/dev/null); then
+  distrohop_from='systemctl --user show-environment'
+  # Values come shell-escaped.
+  while IFS= read -r l; do
+    distrohop_keep "$l" && eval "export $l"
+  done <<DISTROHOP_ENV
+$distrohop_env
 DISTROHOP_ENV
-unset SSH_CLIENT SSH_CONNECTION SSH_TTY
+else
+  distrohop_pid=$(pgrep -u "$(id -u)" -xo {process})
+  distrohop_pid=$(pgrep -u "$(id -u)" -o -P "${{distrohop_pid:-0}}" || echo "$distrohop_pid")
+  distrohop_from="the environment of the first process {name} started (no systemd user manager)"
+  # Values come raw, one per NUL-ended line.
+  while IFS= read -r l; do
+    distrohop_keep "$l" && export "$l"
+  done <<DISTROHOP_ENV
+$(tr '\0' '\n' < "/proc/${{distrohop_pid:-0}}/environ" 2>/dev/null)
+DISTROHOP_ENV
+fi
+unset SSH_CLIENT SSH_CONNECTION SSH_TTY distrohop_env distrohop_pid
+unset -f distrohop_keep
 export XDG_SESSION_TYPE={session}
 if [ -z "${{WAYLAND_DISPLAY:-}}${{DISPLAY:-}}" ]; then
-  echo "distrohop: $(id -un) has no graphical session (no WAYLAND_DISPLAY or DISPLAY in systemctl --user show-environment)" >&2
+  echo "distrohop: $(id -un) has no graphical session (no WAYLAND_DISPLAY or DISPLAY in $distrohop_from)" >&2
   exit 1
 fi
+unset distrohop_from
 "#,
+        process = sh_quote(process),
+        name = process,
         session = t.session,
     )
 }

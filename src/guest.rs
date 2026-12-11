@@ -98,10 +98,17 @@ pub const MIC_FEED: &str = "distrohop-mic-feed";
 /// package): a null sink to play into, a source remapping its monitor as the
 /// default input, and a second null sink as the default output, so an app's own
 /// sounds do not reach the microphone. Kept in the user's PipeWire config, so it
-/// survives a restart of the same run.
+/// survives a restart of the same run. pipewire-pulse restarts to load it, as a
+/// systemd user unit or an OpenRC user service.
 pub fn mic_setup(ssh: &Ssh) -> Result<()> {
     let script = format!(
-        r#"systemctl --user cat pipewire-pulse.service >/dev/null 2>&1 || {{ echo "no pipewire-pulse in the guest" >&2; exit 1; }}
+        r#"if systemctl --user cat pipewire-pulse.service >/dev/null 2>&1; then
+  restart='systemctl --user restart pipewire-pulse.service'
+elif rc-service --user -e pipewire-pulse 2>/dev/null; then
+  restart='rc-service --user pipewire-pulse restart'
+else
+  echo "no pipewire-pulse in the guest (no systemd or OpenRC user service)" >&2; exit 1
+fi
 mkdir -p ~/.config/pipewire/pipewire-pulse.conf.d
 cat > ~/.config/pipewire/pipewire-pulse.conf.d/90-distrohop-mic.conf <<'EOF'
 # distrohop's fake microphone (no sound card): play into {feed}; the default input
@@ -112,7 +119,7 @@ pulse.cmd = [
   {{ cmd = "load-module" args = "module-remap-source master={feed}.monitor source_name=distrohop-mic source_properties=device.description=distrohop-mic" }}
 ]
 EOF
-systemctl --user restart pipewire-pulse.service
+$restart >/dev/null
 i=0
 until pw-cli ls Node 2>/dev/null | grep -q 'node.name = "distrohop-mic"'; do
   i=$((i+1)); [ $i -lt 50 ] || {{ echo "the fake microphone did not appear in PipeWire" >&2; exit 1; }}
@@ -135,13 +142,16 @@ echo "fake microphone ready: default input distrohop-mic hears {feed}"
 }
 
 /// Plays a WAV into the fake microphone, inside the guest; returns when it ends.
+/// With pw-play, or paplay where PipeWire is built without it (Gentoo without
+/// USE=extra).
 pub fn mic_play(ssh: &Ssh, wav: &Path) -> Result<()> {
     if !wav.is_file() {
         bail!("{} is not a file", wav.display());
     }
     ssh.put(wav, "/tmp/distrohop-play.wav")?;
     ssh.output(&format!(
-        "pw-play --target {MIC_FEED} /tmp/distrohop-play.wav"
+        "if command -v pw-play >/dev/null; then pw-play --target {MIC_FEED} /tmp/distrohop-play.wav; \
+         else paplay --device={MIC_FEED} /tmp/distrohop-play.wav; fi"
     ))
     .context("playing into the fake microphone (has `distrohop mic TARGET setup` run?)")?;
     Ok(())

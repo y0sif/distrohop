@@ -1,0 +1,229 @@
+#!/bin/bash
+# distrohop's unattended Gentoo install, run as root in the minimal ISO's live system
+# (started by distrohop.start.in), output on the serial console. The steps are the AMD64
+# Handbook's for OpenRC and UEFI: GPT with a 1 GiB EFI system partition, the
+# desktop-openrc stage 3 (its signature checked), the official binary package host,
+# the distribution kernel with dracut, GRUB. Then the test kit, the Gentoo wiki's way:
+# Sway started from tty1 with dbus-run-session, elogind, PipeWire as OpenRC user
+# services, plus sshd, sudo and the test user. `distrohop build` fills the @...@
+# placeholders. Prints DISTROHOP-LATE-END and powers off when it all went through.
+#
+# No updater runs at boot: Gentoo has none (no cron in the stage 3, no sync job).
+set -Eeuo pipefail
+trap 'echo "DISTROHOP-GENTOO-""FAILED at line $LINENO"; exit 1' ERR
+export PS4='+ $(date -u +%T) '
+set -x
+echo "DISTROHOP-LATE-START $(date -u +%FT%TZ)"
+cat /proc/net/dev > /root/netdev-start.txt
+disk=/dev/vda
+ab=https://distfiles.gentoo.org/releases/amd64/autobuilds
+
+# The live system's DHCP (passt answers it), then DNS.
+for _ in $(seq 1 90); do
+  getent hosts distfiles.gentoo.org >/dev/null && break
+  sleep 2
+done
+getent hosts distfiles.gentoo.org
+
+# Disks: GPT, the EFI system partition, the root partition.
+sfdisk --wipe always --label gpt "$disk" <<EOF
+size=1GiB, type=uefi, name=efi
+type=linux, name=root
+EOF
+udevadm settle
+mkfs.vfat -F 32 -n EFI "${disk}1"
+mkfs.ext4 -q -F -L gentoo "${disk}2"
+mount "${disk}2" /mnt/gentoo
+mkdir -p /mnt/gentoo/efi
+# Swap for the install only: a package built from source needs more than 4 GiB.
+fallocate -l 2G /mnt/gentoo/install-swap
+chmod 600 /mnt/gentoo/install-swap
+mkswap /mnt/gentoo/install-swap
+swapon /mnt/gentoo/install-swap
+
+# The stage 3: the latest desktop-openrc, its pointer and tarball checked against the
+# Gentoo release key the live system carries.
+cd /mnt/gentoo
+gpg --batch --import /usr/share/openpgp-keys/gentoo-release.asc
+wget -nv "$ab/latest-stage3-amd64-desktop-openrc.txt"
+gpg --batch --verify latest-stage3-amd64-desktop-openrc.txt
+stage=$(gpg --batch --decrypt latest-stage3-amd64-desktop-openrc.txt 2>/dev/null |
+  awk '$1 ~ /stage3-amd64-desktop-openrc-.*\.tar\.xz$/ { print $1; exit }')
+test -n "$stage"
+echo "stage 3: $stage"
+wget -nv "$ab/$stage" "$ab/$stage.asc"
+gpg --batch --verify "${stage##*/}.asc" "${stage##*/}"
+tar xpf "${stage##*/}" --xattrs-include='*.*' --numeric-owner -C /mnt/gentoo
+rm -f "${stage##*/}" "${stage##*/}.asc" latest-stage3-amd64-desktop-openrc.txt
+echo "$stage" > /mnt/gentoo/root/distrohop-stage3.txt
+
+cat >> /mnt/gentoo/etc/portage/make.conf <<'EOF'
+
+# distrohop: binary packages from the official host (checked), built ones otherwise.
+MAKEOPTS="-j4 -l4"
+FEATURES="${FEATURES} getbinpkg binpkg-request-signature"
+USE="dist-kernel"
+GRUB_PLATFORMS="efi-64"
+EOF
+mkdir -p /mnt/gentoo/etc/portage/package.use
+cat > /mnt/gentoo/etc/portage/package.use/distrohop <<'EOF'
+sys-kernel/installkernel dracut grub
+# PipeWire as the sound server, ALSA apps routed into it.
+media-video/pipewire sound-server pipewire-alsa
+# The wallpaper Sway's default config names (without it Sway reports a config error).
+gui-wm/sway wallpapers
+EOF
+# The stage 3 names the official binary host already; older ones did not.
+if ! grep -qs '^sync-uri' /mnt/gentoo/etc/portage/binrepos.conf/*.conf; then
+  mkdir -p /mnt/gentoo/etc/portage/binrepos.conf
+  printf '[gentoobinhost]\npriority = 1\nsync-uri = https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64/\n' \
+    > /mnt/gentoo/etc/portage/binrepos.conf/gentoobinhost.conf
+fi
+cat /mnt/gentoo/etc/portage/binrepos.conf/*.conf
+
+# Into the new system.
+cp --dereference /etc/resolv.conf /mnt/gentoo/etc/
+mount --types proc /proc /mnt/gentoo/proc
+mount --rbind /sys /mnt/gentoo/sys
+mount --make-rslave /mnt/gentoo/sys
+mount --rbind /dev /mnt/gentoo/dev
+mount --make-rslave /mnt/gentoo/dev
+mount --bind /run /mnt/gentoo/run
+mount --make-slave /mnt/gentoo/run
+mount "${disk}1" /mnt/gentoo/efi
+cp /root/netdev-start.txt /mnt/gentoo/root/distrohop-netdev-start.txt
+
+chroot /mnt/gentoo /bin/bash -s <<'CHROOT'
+source /etc/profile
+# No terminal: getuto's own messages, not gentoo-functions' (which fail here).
+export TERM=dumb
+set -Eeuo pipefail
+trap 'echo "DISTROHOP-GENTOO-""FAILED in the chroot at line $LINENO"; exit 1' ERR
+export PS4='+ chroot $(date -u +%T) '
+set -x
+emerge-webrsync --quiet
+eselect profile show
+getuto
+ln -sf ../usr/share/zoneinfo/UTC /etc/localtime
+echo 'en_US.UTF-8 UTF-8' >> /etc/locale.gen
+locale-gen
+eselect locale set en_US.utf8
+env-update
+{ set +xu; } 2>/dev/null
+source /etc/profile
+set -xu
+
+# The test user (the Handbook's groups), its password and distrohop's key, untraced.
+# Everything that needs no new package comes before the long emerge, so a mistake here
+# fails in minutes.
+useradd -m -G users,wheel,audio -s /bin/bash @USER@
+{ set +x; } 2>/dev/null
+usermod -p '@PASSWORD_HASH@' @USER@
+install -d -m 0700 -o @USER@ -g "$(id -gn @USER@)" /home/@USER@/.ssh
+echo '@SSH_PUBKEY@' > /home/@USER@/.ssh/authorized_keys
+set -x
+chown @USER@: /home/@USER@/.ssh/authorized_keys
+chmod 0600 /home/@USER@/.ssh/authorized_keys
+# sudo for wheel (sudo's package makes no /etc/sudoers.d).
+install -d -m 0750 /etc/sudoers.d
+printf '%%wheel ALL=(ALL:ALL) ALL\n' > /etc/sudoers.d/10-wheel
+chmod 0440 /etc/sudoers.d/10-wheel
+
+# Autologin on tty1 (agetty), and Sway started there from ~/.bashrc as the Gentoo
+# wiki does it; the VM's GPU has no 3D, so pixman renders, with a software cursor.
+sed -i 's|^c1:.*|c1:12345:respawn:/sbin/agetty --autologin @USER@ --noclear 38400 tty1 linux|' /etc/inittab
+grep '^c1:' /etc/inittab | grep -q -- '--autologin @USER@'
+cat >> /home/@USER@/.bashrc <<'BASHRC'
+
+# Sway on tty1 (distrohop).
+if [ "$(tty)" = /dev/tty1 ]; then
+  export WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1
+  exec dbus-run-session sway
+fi
+BASHRC
+chown @USER@: /home/@USER@/.bashrc
+mkdir -p /etc/sway/config.d
+echo 'exec foot' > /etc/sway/config.d/90-distrohop.conf
+
+root_uuid=$(blkid -s UUID -o value /dev/vda2)
+efi_uuid=$(blkid -s UUID -o value /dev/vda1)
+cat > /etc/fstab <<FSTAB
+UUID=$efi_uuid  /efi  vfat  umask=0077  0 2
+UUID=$root_uuid  /  ext4  defaults,noatime  0 1
+FSTAB
+echo '@HOSTNAME@' > /etc/hostname
+echo 'hostname="@HOSTNAME@"' > /etc/conf.d/hostname
+
+# The packages: binary where the host has one for these USE flags, built otherwise.
+# No @world update (the Handbook's optional step): the stage 3 is days old, and the
+# update builds glibc. Any USE change a package needs is taken, as a user takes
+# autounmask's proposal.
+emerge --quiet-build=y --autounmask-continue=y --keep-going=y --noreplace \
+  sys-kernel/installkernel sys-kernel/gentoo-kernel-bin sys-boot/grub \
+  app-admin/sudo app-admin/sysklogd net-misc/dhcpcd net-misc/openssh \
+  sys-auth/elogind sys-apps/dbus \
+  gui-wm/sway gui-apps/swaybg gui-terms/foot x11-base/xwayland media-fonts/dejavu \
+  media-video/pipewire media-video/wireplumber
+
+grep -q '^[@#]includedir /etc/sudoers.d' /etc/sudoers || echo '@includedir /etc/sudoers.d' >> /etc/sudoers
+visudo -c
+
+# GRUB on the removable-media path (no boot entry needed in the UEFI variables), no
+# menu wait, the kernel's messages on the serial console too.
+cat >> /etc/default/grub <<'GRUB'
+GRUB_TIMEOUT=0
+GRUB_CMDLINE_LINUX="console=tty1 console=ttyS0,115200n8"
+GRUB
+grub-install --efi-directory=/efi --removable
+grub-mkconfig -o /boot/grub/grub.cfg
+
+rc-update add dhcpcd default
+rc-update add sshd default
+rc-update add dbus default
+rc-update add sysklogd default
+rc-update add elogind boot
+
+# PipeWire, its PulseAudio server and WirePlumber in the user's default runlevel, as
+# `rc-update --user add` puts them (they pull in the user's D-Bus); pam_openrc starts
+# that runlevel at login. A missing one is reported, and shows at the first boot.
+ls /etc/user/init.d/
+install -d -o @USER@ -g "$(id -gn @USER@)" /home/@USER@/.config /home/@USER@/.config/rc \
+  /home/@USER@/.config/rc/runlevels /home/@USER@/.config/rc/runlevels/default
+for s in pipewire pipewire-pulse wireplumber; do
+  if [ -e "/etc/user/init.d/$s" ]; then
+    ln -s "/etc/user/init.d/$s" "/home/@USER@/.config/rc/runlevels/default/$s"
+    chown -h @USER@: "/home/@USER@/.config/rc/runlevels/default/$s"
+  else
+    echo "distrohop: no OpenRC user service $s"
+  fi
+done
+
+for p in sys-apps/openrc sys-auth/elogind gui-wm/sway gui-libs/wlroots gui-terms/foot \
+  media-video/pipewire media-video/wireplumber sys-apps/dbus sys-kernel/gentoo-kernel-bin \
+  sys-libs/glibc net-misc/openssh sys-boot/grub; do
+  echo "$p: $(portageq best_version / "$p" || true)"
+done > /root/distrohop-versions.txt
+cat /root/distrohop-versions.txt
+echo "emerge: binary $(grep -c 'Merging Binary (' /var/log/emerge.log || true), built $(grep -c 'Compiling/Merging (' /var/log/emerge.log || true)" \
+  | tee /root/distrohop-emerge.txt
+grep 'Compiling/Merging (' /var/log/emerge.log | sed 's/.*Compiling\/Merging (//; s/::.*//' | tee -a /root/distrohop-emerge.txt || true
+# Downloaded packages and sources: not part of the system.
+rm -rf /var/cache/binhost/* /var/cache/binpkgs/* /var/cache/distfiles/*
+CHROOT
+
+# Whatever the chroot left running (gpg-agent) holds the mount.
+{ set +x; } 2>/dev/null
+for p in /proc/[0-9]*; do
+  [ "$(readlink "$p/root" 2>/dev/null)" = /mnt/gentoo ] && echo "stopping ${p#/proc/}" && kill "${p#/proc/}" 2>/dev/null || true
+done
+set -x
+sleep 2
+swapoff /mnt/gentoo/install-swap
+rm -f /mnt/gentoo/install-swap
+cat /proc/net/dev > /mnt/gentoo/root/distrohop-netdev-end.txt
+cd /
+umount -l /mnt/gentoo/dev/shm /mnt/gentoo/dev/pts /mnt/gentoo/dev || true
+umount -R /mnt/gentoo || { sleep 5; umount -R /mnt/gentoo; }
+echo "DISTROHOP-LATE-END $(date -u +%FT%TZ)"
+sync
+poweroff

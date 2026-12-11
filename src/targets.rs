@@ -38,6 +38,18 @@ const EMBEDDED_FILES: &[(&str, &str)] = &[
         include_str!("../recipes/mint-cinnamon/firstboot-info.sh"),
     ),
     (
+        "recipes/gentoo-sway/distrohop.start.in",
+        include_str!("../recipes/gentoo-sway/distrohop.start.in"),
+    ),
+    (
+        "recipes/gentoo-sway/install.sh.in",
+        include_str!("../recipes/gentoo-sway/install.sh.in"),
+    ),
+    (
+        "recipes/gentoo-sway/firstboot-info.sh",
+        include_str!("../recipes/gentoo-sway/firstboot-info.sh"),
+    ),
+    (
         "images/arch/Containerfile",
         include_str!("../images/arch/Containerfile"),
     ),
@@ -104,6 +116,10 @@ pub enum Installer {
     /// Linux Mint live ISO: casper kernel boot with `automatic-ubiquity`, a debconf
     /// preseed in the initrd.
     MintUbiquity,
+    /// Gentoo minimal install ISO: dracut live kernel boot, the recipe's install script
+    /// (the Handbook's steps) copied into the live root from the initrd's `/updates`
+    /// and started by OpenRC's `local` service.
+    GentooLivecd,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -10,7 +10,8 @@
 #   user, password   the test user: autologin, sudo inside the guest
 #
 # backend = "disk" takes a [target.disk] table:
-#   installer        how the unattended install runs: "ubuntu-autoinstall" or "mint-ubiquity"
+#   installer        how the unattended install runs: "ubuntu-autoinstall", "mint-ubiquity"
+#                    or "gentoo-livecd"
 #   iso_url          installer ISO, cached under $XDG_CACHE_HOME/distrohop
 #   iso_sha256       its sha256
 #   recipe           directory under recipes/ with the install config
@@ -57,6 +58,23 @@ installer = "mint-ubiquity"
 iso_url = "https://mirrors.edge.kernel.org/linuxmint/stable/22.3/linuxmint-22.3-cinnamon-64bit.iso"
 iso_sha256 = "a081ab202cfda17f6924128dbd2de8b63518ac0531bcfe3f1a1b88097c459bd4"
 recipe = "mint-cinnamon"
+
+[[target]]
+name = "gentoo-sway"
+distro = "gentoo"
+version = "rolling"
+desktop = "sway"
+session = "wayland"
+backend = "disk"
+ssh_port = 2300
+user = "tester"
+password = "tester"
+
+[target.disk]
+installer = "gentoo-livecd"
+iso_url = "https://distfiles.gentoo.org/releases/amd64/autobuilds/20261206T170153Z/install-amd64-minimal-20261206T170153Z.iso"
+iso_sha256 = "24259e1f329bdd9d6d2efd0dd342bbedfc7b0810c793887196910f7c16ed4322"
+recipe = "gentoo-sway"
 
 [[target]]
 name = "arch-sway"

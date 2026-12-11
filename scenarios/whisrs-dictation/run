@@ -41,13 +41,20 @@ collect() {
   collected=1
   local pw
   pw=$(printf '%q' "$DISTROHOP_PASSWORD")
-  # As root, `--user-unit` matches root's own units only: match the unit field instead.
-  g "echo $pw | sudo -S -p '' journalctl _SYSTEMD_USER_UNIT=whisrs.service -o short-precise --no-pager" \
+  # systemd: whisrsd's journal (as root, `--user-unit` matches root's own units only:
+  # match the unit field instead). OpenRC has no journal: the log its init script writes.
+  g "if [ -d /run/systemd/system ]; then
+       echo $pw | sudo -S -p '' journalctl _SYSTEMD_USER_UNIT=whisrs.service -o short-precise --no-pager
+     else cat \"\${XDG_STATE_HOME:-\$HOME/.local/state}/whisrs/whisrsd.log\"; fi" \
     2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' > "$A/whisrsd-journal.txt"
   g 'cat ~/.config/whisrs/config.toml' > "$A/whisrs-config.toml" 2>/dev/null
-  g 'whisrs --version; id; ls -l /dev/uinput; getfacl -p /dev/uinput 2>/dev/null; echo; cat /proc/bus/input/devices; loginctl' \
+  g 'whisrs --version; id; ls -l /dev/uinput; getfacl -p /dev/uinput 2>/dev/null; echo; cat /proc/bus/input/devices; loginctl
+     [ -d /run/systemd/system ] || { rc-status --user; ls -l ~/.config/rc/init.d ~/.config/rc/conf.d; }' \
     > "$A/guest-state.txt" 2>&1
-  g "echo $pw | sudo -S -p '' journalctl -b -o short-precise --no-pager" > "$A/guest-journal.txt" 2>/dev/null
+  g "if [ -d /run/systemd/system ]; then
+       echo $pw | sudo -S -p '' journalctl -b -o short-precise --no-pager
+     else echo $pw | sudo -S -p '' sh -c 'dmesg; cat /var/log/rc.log /var/log/messages'; fi" \
+    > "$A/guest-journal.txt" 2>/dev/null
   "$D" shot "$T" "$A/scenario-end.png" >/dev/null 2>&1
 }
 
@@ -83,13 +90,15 @@ await() {
   fail "setup: no \"$1\" on screen after $secs s (the screen is in $last_screen)"
 }
 shows() { "$D" tty "$T" wait --timeout 0 -- "$@" >/dev/null 2>&1; }
-# await_sudo SECONDS TEXT...: as await, and types the password when sudo asks for it. The
-# prompt counts only at the cursor: an old one stays on the screen under the setup screens.
+# sudo_asks: sudo's password prompt is at the cursor: its own, or PAM's plain one (Gentoo).
+# Only at the cursor: an old prompt stays on the screen under the setup screens.
+sudo_asks() { "$D" tty "$T" wait --cursor --timeout 0 -- "[sudo] password for" "Password:" >/dev/null 2>&1; }
+# await_sudo SECONDS TEXT...: as await, and types the password when sudo asks for it.
 await_sudo() {
   local secs=$1 asked=0 t0=$SECONDS
   shift
   while [ $((SECONDS - t0)) -le "$secs" ]; do
-    if "$D" tty "$T" wait --cursor --timeout 0 -- "[sudo] password for" >/dev/null 2>&1; then
+    if sudo_asks; then
       asked=$((asked + 1))
       [ "$asked" -le 2 ] || fail "sudo refused the test user's password"
       screen sudo
@@ -97,7 +106,7 @@ await_sudo() {
       keys Enter
       # Until the prompt has taken the line, so it is not answered twice.
       for _ in $(seq 1 50); do
-        "$D" tty "$T" wait --cursor --timeout 0 -- "[sudo] password for" >/dev/null 2>&1 || break
+        sudo_asks || break
         sleep 0.2
       done
       continue

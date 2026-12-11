@@ -86,6 +86,27 @@ fn installer(kind: Installer) -> InstallerKind {
             first_boot_wait: "s=$(timeout 600 systemctl is-system-running --wait); echo \"system $s\"; \
                               [ \"$s\" = running ] || [ \"$s\" = degraded ]",
         },
+        Installer::GentooLivecd => InstallerKind {
+            kernel: "/boot/gentoo",
+            initrd: "/boot/gentoo.igz",
+            // As the ISO's own boot entry, without `dokeymap` (it asks for a keymap), and
+            // the ISO by device (the only CD), not by its dated label. dracut's
+            // live-updates hook copies the initrd's /updates into the live root.
+            cmdline: "nodhcp root=live:/dev/sr0 rd.live.dir=/ \
+                      rd.live.squashimg=image.squashfs cdroot console=tty1 console=ttyS0,115200n8",
+            files: &[
+                ("install.sh.in", "updates/root/distrohop-install.sh"),
+                ("distrohop.start.in", "updates/etc/local.d/distrohop.start"),
+            ],
+            seed: Seed::Initrd,
+            failed_marker: "DISTROHOP-GENTOO-FAILED",
+            done_marker: "DISTROHOP-LATE-END",
+            // Nothing is left to the first boot: wait until OpenRC has started the
+            // default runlevel and no service is still starting.
+            first_boot_wait: "timeout 600 sh -c 'until [ \"$(rc-status --runlevel)\" = default ] && \
+                              ! rc-status --all 2>/dev/null | grep -q starting; do sleep 2; done'; s=$?; \
+                              rc-status default; [ $s = 0 ]",
+        },
     }
 }
 
@@ -176,7 +197,11 @@ impl<'a> Disk<'a> {
                     ("@HOSTNAME@", &hostname),
                 ],
             )?;
-            fs::write(b.join(dst), &text)?;
+            let local = b.join(dst);
+            if let Some(dir) = local.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            fs::write(local, &text)?;
             files.push((*dst, text));
         }
         match kind.seed {
@@ -505,8 +530,9 @@ fn render(template: &str, vars: &[(&str, &str)]) -> Result<String> {
     Ok(out)
 }
 
-/// A newc cpio archive of `files` at its root, root-owned and mode 0644, as the
-/// kernel unpacks an initrd.
+/// A newc cpio archive of `files`, root-owned, as the kernel unpacks an initrd: a
+/// file is mode 0755 when it starts with `#!`, else 0644; a name with slashes gets
+/// an entry (0755) for each directory above it first.
 fn cpio(files: &[(&str, &[u8])]) -> Vec<u8> {
     fn entry(out: &mut Vec<u8>, ino: u32, mode: u32, name: &str, data: &[u8]) {
         let nlink = 1;
@@ -538,8 +564,24 @@ fn cpio(files: &[(&str, &[u8])]) -> Vec<u8> {
         out.resize(out.len().next_multiple_of(4), 0);
     }
     let mut out = Vec::new();
-    for (i, (name, data)) in files.iter().enumerate() {
-        entry(&mut out, i as u32 + 1, 0o100644, name, data);
+    let mut dirs: Vec<&str> = Vec::new();
+    let mut ino = 0;
+    for (name, data) in files {
+        for (at, _) in name.match_indices('/') {
+            let dir = &name[..at];
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+                ino += 1;
+                entry(&mut out, ino, 0o040755, dir, &[]);
+            }
+        }
+        let mode = if data.starts_with(b"#!") {
+            0o100755
+        } else {
+            0o100644
+        };
+        ino += 1;
+        entry(&mut out, ino, mode, name, data);
     }
     entry(&mut out, 0, 0, "TRAILER!!!", &[]);
     out
@@ -587,7 +629,8 @@ mod tests {
 
     /// The seed cpio reads back as newc: every header and every file's data start
     /// 4-aligned, namesize counts the NUL, each file comes back byte for byte, root
-    /// owned and 0644, and TRAILER!!! ends the archive.
+    /// owned, 0755 with a `#!` and 0644 without, each directory above a file comes
+    /// once and before it, and TRAILER!!! ends the archive.
     #[test]
     fn seed_cpio_is_newc() {
         // (row, files). A header is 110 bytes, so names of 1 to 4 bytes put the
@@ -599,6 +642,14 @@ mod tests {
                 vec![
                     ("preseed.cfg", "d-i x\n"),
                     ("distrohop-late.sh", "#!/bin/sh\n"),
+                ],
+            ),
+            (
+                "the Gentoo seed, in a directory",
+                vec![
+                    ("mnt/cdrom/cdupdate.sh", "#!/bin/sh\n"),
+                    ("mnt/cdrom/distrohop-install.sh", "#!/bin/bash\n"),
+                    ("mnt/x", "x"),
                 ],
             ),
             ("empty file", vec![("e", "")]),
@@ -620,6 +671,7 @@ mod tests {
             let files: Vec<(&str, &[u8])> = files.iter().map(|(n, d)| (*n, d.as_bytes())).collect();
             let a = cpio(&files);
             let mut got: Vec<(&str, &[u8])> = Vec::new();
+            let mut dirs: Vec<&str> = Vec::new();
             let mut at = 0;
             loop {
                 assert_eq!(at % 4, 0, "{row}: header at {at} not 4-aligned");
@@ -659,12 +711,27 @@ mod tests {
                     assert_eq!(size, 0, "{row}: trailer with data");
                     break;
                 }
-                assert_eq!(
-                    (mode, uid, gid),
-                    (0o100644, 0, 0),
-                    "{row}: {name:?} mode and owner"
-                );
-                got.push((name, &a[data..data + size]));
+                assert_eq!((uid, gid), (0, 0), "{row}: {name:?} owner");
+                if mode == 0o040755 {
+                    assert_eq!(size, 0, "{row}: directory {name:?} with data");
+                    assert!(!dirs.contains(&name), "{row}: directory {name:?} twice");
+                    dirs.push(name);
+                    continue;
+                }
+                let body = &a[data..data + size];
+                let want = if body.starts_with(b"#!") {
+                    0o100755
+                } else {
+                    0o100644
+                };
+                assert_eq!(mode, want, "{row}: {name:?} mode");
+                for (slash, _) in name.match_indices('/') {
+                    assert!(
+                        dirs.contains(&&name[..slash]),
+                        "{row}: {name:?} before its directory"
+                    );
+                }
+                got.push((name, body));
             }
             assert_eq!(at, a.len(), "{row}: bytes after the trailer");
             assert_eq!(got, files, "{row}: files round trip");

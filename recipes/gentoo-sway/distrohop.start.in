@@ -1,0 +1,5 @@
+#!/bin/sh
+# Started by the live system's OpenRC `local` service: distrohop's install, in the
+# background, on the serial console. dracut's live-updates hook copies it from the
+# initramfs's /updates (where `distrohop build` puts it) into the live root.
+setsid /root/distrohop-install.sh </dev/null >/dev/ttyS0 2>&1 &
