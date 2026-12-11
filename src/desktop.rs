@@ -31,7 +31,8 @@ pub struct Desktop {
     /// Shell run, with `S` (sudo) defined, when the screen is still dark after the
     /// frame wait: makes the desktop draw. Empty: nothing to try.
     pub wake: &'static str,
-    /// Run in the session after every boot: changes that live in the run's disk only.
+    /// Run in the session (its environment, as [`session_prelude`] gives it) after
+    /// every boot: changes that live in the run, or its disk, only.
     pub per_run: &'static str,
     /// Shell that opens a terminal window titled `$title` running `sh -c "$cmd"`,
     /// detached; run with the session's environment.
@@ -78,6 +79,26 @@ const DESKTOPS: &[Desktop] = &[
         per_run: "",
         terminal: "foot --title=\"$title\" -- sh -c \"$cmd\"",
         focus: "swaymsg \"[title=\\\"^$title\\$\\\"] focus\" >/dev/null 2>&1",
+    },
+    Desktop {
+        name: "cinnamon",
+        process: "cinnamon",
+        answers: "v=$(gdbus call --session --dest org.Cinnamon --object-path /org/Cinnamon \
+                  --method org.freedesktop.DBus.Properties.Get org.Cinnamon CinnamonVersion 2>/dev/null) || exit 1\n\
+                  detail=\"Cinnamon $(printf '%s' \"$v\" | tr -dc '0-9.')\"",
+        frame_check: true,
+        wake: "",
+        // Cinnamon starts its screensaver (blank, then lock) after 5 min idle, its
+        // power plugin puts the display to sleep after 30 min, and the X server's own
+        // screensaver, left on, blanks it after 10 min. The power button (`distrohop
+        // stop`) asks what to do, and nobody answers: it shuts down instead.
+        per_run: "gsettings set org.cinnamon.desktop.session idle-delay 0 && \
+                  gsettings set org.cinnamon.desktop.screensaver lock-enabled false && \
+                  gsettings set org.cinnamon.settings-daemon.plugins.power sleep-display-ac 0 && \
+                  gsettings set org.cinnamon.settings-daemon.plugins.power button-power shutdown && \
+                  xset s off",
+        terminal: "gnome-terminal --title=\"$title\" -- sh -c \"$cmd\"",
+        focus: "",
     },
 ];
 
@@ -237,7 +258,7 @@ pub fn wait_ready(
         }
     }
     if !d.per_run.is_empty()
-        && let Err(e) = ssh.output(d.per_run)
+        && let Err(e) = ssh.output(&format!("{}{}", session_prelude(t), d.per_run))
     {
         interrupt::check()?;
         eprintln!("warning: per-run desktop settings failed: {e:#}");

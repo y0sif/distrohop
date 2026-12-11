@@ -26,6 +26,18 @@ const EMBEDDED_FILES: &[(&str, &str)] = &[
         include_str!("../recipes/ubuntu-gnome/firstboot-info.sh"),
     ),
     (
+        "recipes/mint-cinnamon/preseed.cfg.in",
+        include_str!("../recipes/mint-cinnamon/preseed.cfg.in"),
+    ),
+    (
+        "recipes/mint-cinnamon/late.sh.in",
+        include_str!("../recipes/mint-cinnamon/late.sh.in"),
+    ),
+    (
+        "recipes/mint-cinnamon/firstboot-info.sh",
+        include_str!("../recipes/mint-cinnamon/firstboot-info.sh"),
+    ),
+    (
         "images/arch/Containerfile",
         include_str!("../images/arch/Containerfile"),
     ),
@@ -89,6 +101,9 @@ pub enum Installer {
     /// Ubuntu live-server ISO: casper kernel boot with `autoinstall`, a CIDATA seed,
     /// cloud-init finishing the install on the first boot.
     UbuntuAutoinstall,
+    /// Linux Mint live ISO: casper kernel boot with `automatic-ubiquity`, a debconf
+    /// preseed in the initrd.
+    MintUbiquity,
 }
 
 #[derive(Debug, Clone, Deserialize)]

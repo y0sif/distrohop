@@ -33,12 +33,25 @@ struct InstallerKind {
     kernel: &'static str,
     initrd: &'static str,
     cmdline: &'static str,
+    /// The recipe's files the installer gets, placeholders filled: (file in the
+    /// recipe, name the installer sees).
+    files: &'static [(&'static str, &'static str)],
+    seed: Seed,
     /// Printed on the serial console when the install fails.
     failed_marker: &'static str,
     /// Printed on the serial console as the install's last step.
     done_marker: &'static str,
     /// Waits, in the guest, for the work the installer left to the first boot.
     first_boot_wait: &'static str,
+}
+
+/// How the installer gets the recipe's files.
+#[derive(Clone, Copy)]
+enum Seed {
+    /// On a CIDATA (NoCloud) ISO, a second CD, with a `meta-data`.
+    Cidata,
+    /// At the root of the installer's initrd: a cpio appended to it.
+    Initrd,
 }
 
 fn installer(kind: Installer) -> InstallerKind {
@@ -48,10 +61,31 @@ fn installer(kind: Installer) -> InstallerKind {
             initrd: "/casper/initrd",
             // noprompt: no "remove the installation medium" prompt at poweroff.
             cmdline: "autoinstall ds=nocloud noprompt console=tty1 console=ttyS0,115200n8",
+            files: &[("user-data.in", "user-data")],
+            seed: Seed::Cidata,
             failed_marker: "DISTROHOP-AUTOINSTALL-FAILED",
             done_marker: "DISTROHOP-LATE-END",
             // Exit 2: done, with recoverable errors (warnings); 1 is an error.
             first_boot_wait: "timeout 2400 cloud-init status --wait --long; rc=$?; [ $rc = 0 ] || [ $rc = 2 ]",
+        },
+        Installer::MintUbiquity => InstallerKind {
+            kernel: "/casper/vmlinuz",
+            initrd: "/casper/initrd.lz",
+            // As the ISO's own boot entry, plus automatic-ubiquity: the installer
+            // instead of the live desktop, every page whose questions are all
+            // preseeded skipped. casper loads /preseed.cfg from the initrd's root.
+            cmdline: "boot=casper username=mint hostname=mint automatic-ubiquity noprompt \
+                      console=tty1 console=ttyS0,115200n8",
+            files: &[
+                ("preseed.cfg.in", "preseed.cfg"),
+                ("late.sh.in", "distrohop-late.sh"),
+            ],
+            seed: Seed::Initrd,
+            failed_marker: "DISTROHOP-UBIQUITY-FAILED",
+            done_marker: "DISTROHOP-LATE-END",
+            // Nothing is left to the first boot: wait for the boot to settle.
+            first_boot_wait: "s=$(timeout 600 systemctl is-system-running --wait); echo \"system $s\"; \
+                              [ \"$s\" = running ] || [ \"$s\" = degraded ]",
         },
     }
 }
@@ -123,40 +157,55 @@ impl<'a> Disk<'a> {
         Ok(iso)
     }
 
-    /// The autoinstall seed: the recipe's user-data with its placeholders filled,
-    /// on a CIDATA (NoCloud) ISO.
-    fn make_seed(&self, public_key: &str) -> Result<PathBuf> {
+    /// The install seed: the recipe's files with their placeholders filled, on a
+    /// CIDATA ISO ([`Seed::Cidata`]) or in a cpio for the initrd ([`Seed::Initrd`]).
+    fn make_seed(&self, public_key: &str, kind: &InstallerKind) -> Result<PathBuf> {
         let b = &self.base.dirs.build;
         let hash = password_hash(&self.target().password)?;
         let hostname = self.target().domain();
-        let template = self
-            .catalog
-            .read_file(&format!("recipes/{}/user-data.in", self.spec.recipe))?;
-        let user_data = render(
-            &template,
-            &[
-                ("@SSH_PUBKEY@", public_key),
-                ("@PASSWORD_HASH@", &hash),
-                ("@USER@", &self.target().user),
-                ("@HOSTNAME@", &hostname),
-            ],
-        )?;
-        fs::write(b.join("user-data"), user_data)?;
-        fs::write(
-            b.join("meta-data"),
-            format!("instance-id: {hostname}-install\nlocal-hostname: {hostname}\n"),
-        )?;
-        let seed = b.join("seed.iso");
-        let _ = fs::remove_file(&seed);
-        run_tool(
-            Command::new("xorriso")
-                .args(["-as", "mkisofs", "-quiet", "-o"])
-                .arg(&seed)
-                .args(["-V", "CIDATA", "-J", "-r"])
-                .arg(b.join("user-data"))
-                .arg(b.join("meta-data")),
-        )?;
-        Ok(seed)
+        let mut files = Vec::new();
+        for (src, dst) in kind.files {
+            let template = self
+                .catalog
+                .read_file(&format!("recipes/{}/{src}", self.spec.recipe))?;
+            let text = render(
+                &template,
+                &[
+                    ("@SSH_PUBKEY@", public_key),
+                    ("@PASSWORD_HASH@", &hash),
+                    ("@USER@", &self.target().user),
+                    ("@HOSTNAME@", &hostname),
+                ],
+            )?;
+            fs::write(b.join(dst), &text)?;
+            files.push((*dst, text));
+        }
+        match kind.seed {
+            Seed::Cidata => {
+                fs::write(
+                    b.join("meta-data"),
+                    format!("instance-id: {hostname}-install\nlocal-hostname: {hostname}\n"),
+                )?;
+                let seed = b.join("seed.iso");
+                let _ = fs::remove_file(&seed);
+                let mut cmd = Command::new("xorriso");
+                cmd.args(["-as", "mkisofs", "-quiet", "-o"])
+                    .arg(&seed)
+                    .args(["-V", "CIDATA", "-J", "-r"]);
+                for (dst, _) in &files {
+                    cmd.arg(b.join(dst));
+                }
+                run_tool(cmd.arg(b.join("meta-data")))?;
+                Ok(seed)
+            }
+            Seed::Initrd => {
+                let seed = b.join("seed.cpio");
+                let entries: Vec<(&str, &[u8])> =
+                    files.iter().map(|(n, t)| (*n, t.as_bytes())).collect();
+                fs::write(&seed, cpio(&entries))?;
+                Ok(seed)
+            }
+        }
     }
 
     /// The installer's kernel and initrd, out of the ISO (rootless, no mount).
@@ -181,12 +230,28 @@ impl<'a> Disk<'a> {
         Ok((kernel, initrd))
     }
 
+    /// Appends a cpio to the extracted initrd. The kernel unpacks concatenated
+    /// archives in order; an uncompressed one starts on a 4-byte boundary.
+    fn append_to_initrd(initrd: &Path, cpio: &Path) -> Result<()> {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().append(true).open(initrd)?;
+        let len = f.metadata()?.len();
+        f.write_all(&vec![0u8; ((4 - len % 4) % 4) as usize])?;
+        f.write_all(&fs::read(cpio)?)?;
+        Ok(())
+    }
+
     fn install_domain(&self) -> String {
         format!("{}-install", self.target().domain())
     }
 
     fn install(&self, iso: &Path, seed: &Path, kind: &InstallerKind) -> Result<Duration> {
         let (kernel, initrd) = self.extract_boot(iso, kind)?;
+        let mut cdroms = vec![iso];
+        match kind.seed {
+            Seed::Cidata => cdroms.push(seed),
+            Seed::Initrd => Self::append_to_initrd(&initrd, seed)?,
+        }
         let base = self.base.base_disk();
         let vars = self.base.base_vars();
         fs::create_dir_all(&self.base.dirs.base)?;
@@ -217,7 +282,7 @@ impl<'a> Disk<'a> {
                 initrd: &initrd,
                 cmdline: kind.cmdline,
             }),
-            cdroms: vec![iso, seed],
+            cdroms,
             console: false,
         };
         libvirt::define(
@@ -357,7 +422,7 @@ impl Backend for Disk<'_> {
         let mut first_boot_took = None;
         if !(installed.exists() && self.base.base_disk().exists()) {
             let _ = fs::remove_file(&first_booted);
-            let seed = self.make_seed(&public_key)?;
+            let seed = self.make_seed(&public_key, &kind)?;
             let took = self.install(&iso, &seed, &kind)?;
             self.base.log(&format!(
                 "install done in {:.1} min",
@@ -439,6 +504,46 @@ fn render(template: &str, vars: &[(&str, &str)]) -> Result<String> {
         bail!("the recipe has placeholders distrohop does not fill: {left:?}");
     }
     Ok(out)
+}
+
+/// A newc cpio archive of `files` at its root, root-owned and mode 0644, as the
+/// kernel unpacks an initrd.
+fn cpio(files: &[(&str, &[u8])]) -> Vec<u8> {
+    fn entry(out: &mut Vec<u8>, ino: u32, mode: u32, name: &str, data: &[u8]) {
+        let nlink = 1;
+        let namesize = name.len() as u32 + 1;
+        // ino mode uid gid nlink mtime filesize devmajor devminor rdevmajor rdevminor namesize check
+        let fields = [
+            ino,
+            mode,
+            0,
+            0,
+            nlink,
+            0,
+            data.len() as u32,
+            0,
+            0,
+            0,
+            0,
+            namesize,
+            0,
+        ];
+        out.extend_from_slice(b"070701");
+        for f in fields {
+            out.extend_from_slice(format!("{f:08X}").as_bytes());
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out.extend_from_slice(data);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    let mut out = Vec::new();
+    for (i, (name, data)) in files.iter().enumerate() {
+        entry(&mut out, i as u32 + 1, 0o100644, name, data);
+    }
+    entry(&mut out, 0, 0, "TRAILER!!!", &[]);
+    out
 }
 
 /// A SHA-512 crypt hash, as the autoinstall identity wants it.

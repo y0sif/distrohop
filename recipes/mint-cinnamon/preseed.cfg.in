@@ -1,0 +1,63 @@
+# Linux Mint 22.3 Cinnamon: an unattended Ubiquity install from the live ISO.
+# casper loads this file from the initrd's root into the live system's debconf
+# database; with `automatic-ubiquity` on the kernel command line Ubiquity skips
+# every page whose questions are all answered here. `distrohop build` fills the
+# @...@ placeholders and puts distrohop-late.sh next to this file.
+
+# Language, keyboard, time zone.
+d-i debian-installer/locale string en_US.UTF-8
+d-i debian-installer/language string en
+d-i debian-installer/country string US
+d-i localechooser/supported-locales multiselect en_US.UTF-8
+ubiquity languagechooser/language-name select English
+ubiquity countrychooser/shortlist select US
+d-i keyboard-configuration/layoutcode string us
+d-i keyboard-configuration/xkb-keymap select us
+d-i keyboard-configuration/variantcode string
+d-i console-setup/ask_detect boolean false
+d-i time/zone string Etc/UTC
+d-i clock-setup/utc boolean true
+d-i clock-setup/ntp boolean false
+
+# The "Install multimedia codecs" and "download updates" boxes left unticked.
+ubiquity ubiquity/use_nonfree boolean false
+ubiquity ubiquity/download_updates boolean false
+
+# The whole disk, one ext4 partition plus the EFI partition.
+d-i partman-auto/disk string /dev/vda
+d-i partman-auto/method string regular
+d-i partman-auto/choose_recipe select atomic
+d-i partman-lvm/device_remove_lvm boolean true
+d-i partman-md/device_remove_md boolean true
+d-i partman-partitioning/confirm_write_new_label boolean true
+d-i partman/choose_partition select finish
+d-i partman/confirm boolean true
+d-i partman/confirm_nooverwrite boolean true
+d-i partman/default_filesystem string ext4
+d-i grub-installer/only_debian boolean true
+d-i grub-installer/bootdev string /dev/vda
+
+# The test user, logged in automatically.
+d-i passwd/user-fullname string Tester
+d-i passwd/username string @USER@
+d-i passwd/user-password-crypted password @PASSWORD_HASH@
+d-i passwd/auto-login boolean true
+d-i user-setup/allow-password-weak boolean true
+d-i user-setup/encrypt-home boolean false
+d-i netcfg/get_hostname string @HOSTNAME@
+d-i netcfg/get_domain string
+
+# No summary page; power off at the end (noprompt on the command line skips the
+# "remove the installation medium" prompt).
+ubiquity ubiquity/summary note
+ubiquity ubiquity/poweroff boolean true
+
+# casper runs this in the initramfs, before the live system starts: the late
+# script goes from the initrd into the live system (/root there).
+d-i preseed/early_command string cp /distrohop-late.sh /root/distrohop-late.sh
+
+# Markers on the serial console: the install's last step, a page that still asks
+# something, a failed install.
+ubiquity ubiquity/success_command string sh /distrohop-late.sh > /dev/ttyS0 2>&1
+ubiquity ubiquity/automation_failure_command string echo "DISTROHOP-UBIQUITY-FAILED a page asks for input $(date -u +%FT%TZ)" > /dev/ttyS0
+ubiquity ubiquity/failure_command string sh -c 'echo "DISTROHOP-UBIQUITY-FAILED $(date -u +%FT%TZ)"; tail -n 150 /var/log/syslog; tail -n 80 /var/log/installer/debug' > /dev/ttyS0 2>&1

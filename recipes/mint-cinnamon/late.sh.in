@@ -1,0 +1,80 @@
+#!/bin/sh
+# The install's last step: Ubiquity's success_command. Runs in the live system as
+# root, with the installed system mounted on /target. `distrohop build` fills the
+# @...@ placeholders. Prints DISTROHOP-LATE-END when it all went through.
+set -eux
+echo "DISTROHOP-LATE-START $(date -u +%FT%TZ)"
+# Network the installer received so far.
+cat /proc/net/dev > /target/root/distrohop-netdev-late-start.txt
+in_target() { chroot /target "$@"; }
+
+# apt in the target: its kernel filesystems, the live system's resolver (the
+# target's resolv.conf points into a /run it does not have), and no service
+# started by a package (it would start in the live system).
+mounted=""
+for d in dev dev/pts proc sys; do
+  if ! mountpoint -q "/target/$d"; then
+    mount --bind "/$d" "/target/$d"
+    mounted="/target/$d $mounted"
+  fi
+done
+mv /target/etc/resolv.conf /target/etc/resolv.conf.distrohop
+cp -L /etc/resolv.conf /target/etc/resolv.conf
+printf '#!/bin/sh\nexit 101\n' > /target/usr/sbin/policy-rc.d
+chmod 755 /target/usr/sbin/policy-rc.d
+export DEBIAN_FRONTEND=noninteractive
+
+# ssh for distrohop: Mint installs no ssh server.
+in_target apt-get update
+in_target apt-get install -y openssh-server
+install -d -m 0700 /target/home/@USER@/.ssh
+echo '@SSH_PUBKEY@' > /target/home/@USER@/.ssh/authorized_keys
+chmod 600 /target/home/@USER@/.ssh/authorized_keys
+in_target chown -R @USER@:@USER@ /home/@USER@/.ssh
+
+# The password, whatever the user page made of the preseeded one.
+in_target usermod -p '@PASSWORD_HASH@' @USER@
+
+# LightDM logs the test user in. Ubiquity writes this for passwd/auto-login; written
+# here only when it did not.
+if ! grep -rqs '^autologin-user=@USER@$' /target/etc/lightdm/; then
+  install -d /target/etc/lightdm/lightdm.conf.d
+  printf '[Seat:*]\nautologin-user=@USER@\nautologin-user-timeout=0\n' \
+    > /target/etc/lightdm/lightdm.conf.d/90-distrohop-autologin.conf
+  echo "autologin: written by distrohop" > /target/root/distrohop-autologin.txt
+else
+  echo "autologin: Ubiquity's: $(grep -rs '^autologin-user=' /target/etc/lightdm/)" \
+    > /target/root/distrohop-autologin.txt
+fi
+
+# No updater runs at boot.
+# The apt timers are Persistent: once the base is a day old every boot would catch up.
+for t in apt-daily.timer apt-daily-upgrade.timer mintupdate-automation-upgrade.timer \
+  mintupdate-automation-autoremove.timer fwupd-refresh.timer; do
+  if [ -e "/target/usr/lib/systemd/system/$t" ] || [ -e "/target/lib/systemd/system/$t" ]; then
+    in_target systemctl disable "$t"
+  fi
+done
+printf 'APT::Periodic::Update-Package-Lists "0";\nAPT::Periodic::Unattended-Upgrade "0";\n' \
+  > /target/etc/apt/apt.conf.d/20auto-upgrades
+# Update Manager starts with the session: it refreshes the package lists and
+# shows its icon and notifications. Off for the test user, as Startup
+# Applications turns it off (cinnamon-session skips a user copy that is not a
+# whole entry, so a bare Hidden=true does nothing).
+install -d /target/home/@USER@/.config/autostart
+grep -v '^X-GNOME-Autostart-enabled=' /target/etc/xdg/autostart/mintupdate.desktop \
+  > /target/home/@USER@/.config/autostart/mintupdate.desktop
+echo 'X-GNOME-Autostart-enabled=false' >> /target/home/@USER@/.config/autostart/mintupdate.desktop
+# The Welcome Screen opens at every login until it is told not to.
+install -d /target/home/@USER@/.linuxmint/mintwelcome
+touch /target/home/@USER@/.linuxmint/mintwelcome/norun.flag
+in_target chown -R @USER@:@USER@ /home/@USER@/.config /home/@USER@/.linuxmint
+
+in_target dpkg-query -W -f '${Package} ${Version}\n' cinnamon lightdm ubiquity-casper \
+  openssh-server libc6 mintupdate mint-meta-cinnamon > /target/root/distrohop-versions.txt 2>&1 || true
+
+rm -f /target/usr/sbin/policy-rc.d
+mv /target/etc/resolv.conf.distrohop /target/etc/resolv.conf
+for m in $mounted; do umount "$m"; done
+cat /proc/net/dev > /target/root/distrohop-netdev-late-end.txt
+echo "DISTROHOP-LATE-END $(date -u +%FT%TZ)"
