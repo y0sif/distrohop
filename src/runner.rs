@@ -1,7 +1,7 @@
 //! `distrohop test`: a scenario on each target in turn, one VM at a time.
 //!
-//! Per target: reset to a fresh overlay and wait for the desktop, snapshot the
-//! host's `/proc/bus/input/devices`, run the scenario ([`crate::scenario`]),
+//! Per target: snapshot the host's `/proc/bus/input/devices`, reset to a fresh
+//! overlay and wait for the desktop, run the scenario ([`crate::scenario`]),
 //! snapshot again, stop the VM. The artifacts of a run go to
 //! `$XDG_STATE_HOME/distrohop/runs/<UTC time>/`: the scenario as it ran, then one
 //! directory per target with the snapshots, screenshots, `scenario.log`, the
@@ -15,13 +15,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 
-use crate::backend::{BaseState, for_target};
+use crate::backend::{for_target, require_base};
 use crate::guest::Tty;
 use crate::image;
 use crate::libvirt;
-use crate::paths;
 use crate::scenario::{self, Outcome};
 use crate::targets::{Catalog, Target};
+use crate::{interrupt, onevm, paths};
 
 /// How long a scenario may run on one target.
 const SCENARIO_LIMIT: Duration = Duration::from_secs(30 * 60);
@@ -68,29 +68,12 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
         bail!("--on names no target");
     }
     for t in &targets {
-        if !matches!(
-            for_target(t, catalog)?.base_state()?,
-            BaseState::Sealed { .. }
-        ) {
-            bail!(
-                "{0} has no base yet; build it first with `distrohop build {0}`",
-                t.name
-            );
-        }
+        require_base(t, for_target(t, catalog)?.as_ref())?;
     }
+    let _lock = onevm::lock(&format!("distrohop test {}", a.scenario))?;
     // One VM at a time: the listed targets are reset anyway, anything else is the user's.
     let ours: Vec<String> = targets.iter().map(|t| t.domain()).collect();
-    let others: Vec<String> = libvirt::running()?
-        .into_iter()
-        .filter(|d| !ours.contains(d))
-        .collect();
-    if !others.is_empty() {
-        bail!(
-            "another VM is running in {}: {}. distrohop runs one VM at a time; stop it first",
-            libvirt::URI,
-            others.join(", ")
-        );
-    }
+    onevm::ensure_alone(&ours)?;
     let root = run_dir()?;
     let scenario_dir = root.join("scenario");
     fs::create_dir_all(&scenario_dir)?;
@@ -114,6 +97,11 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
         (
             "DISTROHOP_CACHE".to_string(),
             cache.to_string_lossy().into_owned(),
+        ),
+        // The scenario's own `distrohop run` goes ahead under this test's lock.
+        (
+            onevm::HOLDER_VAR.to_string(),
+            std::process::id().to_string(),
         ),
     ];
     if let Some(file) = a.targets_file {
@@ -147,6 +135,9 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
     }
     let mut rows = Vec::new();
     for (i, t) in targets.iter().enumerate() {
+        if interrupt::interrupted() {
+            break;
+        }
         let keep = a.keep && i + 1 == targets.len();
         let row = one_target(catalog, t, &scenario_dir, &env, &root, keep)?;
         println!(
@@ -162,6 +153,7 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
     let table = summary(&rows);
     print!("\n{table}");
     fs::write(root.join("summary.txt"), &table)?;
+    interrupt::check()?;
     if a.keep {
         let last = targets.last().map(|t| t.name.as_str()).unwrap_or("");
         println!("{last} is still running (--keep); `distrohop stop {last}` when done");
@@ -215,7 +207,7 @@ fn one_target(
         let _ = image::shot(&domain, &dir.join("shot.img"), &dir.join(name));
     };
 
-    let ran: Result<Outcome, String> = match crate::boot(catalog, t, true) {
+    let ran: Result<Outcome, String> = match crate::boot(catalog, t, true, false) {
         Err(e) => Err(format!("reset failed: {e:#}")),
         Ok(()) => {
             shot("desktop.png");
@@ -242,7 +234,13 @@ fn one_target(
                 &format!("  {} | ", t.name),
                 SCENARIO_LIMIT,
             )
-            .map_err(|e| format!("the scenario did not run: {e:#}"))
+            .map_err(|e| {
+                if interrupt::interrupted() {
+                    "interrupted".to_string()
+                } else {
+                    format!("the scenario did not run: {e:#}")
+                }
+            })
         }
     };
     let _ = tty.stop();

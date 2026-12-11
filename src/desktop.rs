@@ -8,12 +8,12 @@
 //! screenshot is no longer the dark boot screen.
 
 use std::path::Path;
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
 use crate::image;
+use crate::interrupt;
 use crate::libvirt;
 use crate::ssh::{Reply, Ssh, sh_quote};
 use crate::targets::Target;
@@ -196,7 +196,7 @@ pub fn wait_ready(
                 t.name
             );
         }
-        sleep(Duration::from_secs(2));
+        interrupt::sleep(Duration::from_secs(2))?;
     };
     let on_screen = if d.frame_check {
         wait_frame(&domain, scratch, started)?
@@ -227,7 +227,7 @@ fn wait_frame(domain: &str, scratch: &Path, started: Instant) -> Result<Option<D
             let _ = std::fs::remove_file(&file);
             return Ok(Some(started.elapsed()));
         }
-        sleep(Duration::from_millis(500));
+        interrupt::sleep(Duration::from_millis(500))?;
     }
     let _ = std::fs::remove_file(&file);
     eprintln!("warning: the desktop answered but the screen still looks like the boot splash");

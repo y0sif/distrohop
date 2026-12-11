@@ -29,10 +29,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use super::sealed::{Sealed, need};
+use super::sealed::{Sealed, need, run_tool};
 use super::{Backend, BaseState, Booted, human_bytes};
 use crate::desktop::secs;
-use crate::libvirt::{self, MEMORY_MIB, OVMF_VARS, VCPUS};
+use crate::interrupt;
+use crate::libvirt::{MEMORY_MIB, OVMF_VARS, VCPUS};
+use crate::onevm;
 use crate::ssh::{Ssh, sh_quote};
 use crate::targets::{BootcSpec, Catalog, Target};
 
@@ -134,7 +136,14 @@ impl<'a> Bootc<'a> {
             .args(["--karg=console=tty0", "--karg=console=ttyS0,115200n8"])
             .arg(image)
             .arg(&disk);
-        run_logged(&mut cmd, &log_path).context("bcvk to-disk")?;
+        if let Err(e) = run_logged(&mut cmd, &log_path) {
+            // bcvk's install VM runs in a detached container, which bcvk removes
+            // only when it is not stopped itself.
+            if interrupt::interrupted() {
+                let _ = self.stop_install_vm();
+            }
+            return Err(e.context("bcvk to-disk"));
+        }
         if !disk.exists() {
             bail!("bcvk to-disk made no {}", disk.display());
         }
@@ -147,11 +156,36 @@ impl<'a> Bootc<'a> {
         Ok(())
     }
 
+    /// Removes the containers bcvk runs this target's install VM in (bcvk's
+    /// ephemeral label, this target's image); `true` when there was one.
+    fn stop_install_vm(&self) -> Result<bool> {
+        let out = Command::new("podman")
+            .args(["ps", "-q", "--filter", "label=bcvk.ephemeral=1", "--filter"])
+            .arg(format!("ancestor={}", self.image("latest")))
+            .stdin(Stdio::null())
+            .output()
+            .context("running podman")?;
+        let ids: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        if ids.is_empty() {
+            return Ok(false);
+        }
+        run_tool(
+            Command::new("podman")
+                .args(["rm", "--force", "--time", "5"])
+                .args(&ids),
+        )?;
+        Ok(true)
+    }
+
     /// Boots the installed base once: hostname, facts for the build log, poweroff.
     fn first_boot(&self) -> Result<Duration> {
         let fb = self.base.first_boot(SSH_TIMEOUT)?;
         let script = format!(
-            "{}S true 2>/dev/null # sudo's first-use lecture
+            "{}set -e
+S true 2>/dev/null # sudo's first-use lecture
 S hostnamectl set-hostname {}
 . /etc/os-release; echo \"$PRETTY_NAME, kernel $(uname -r)\"
 df -h /sysroot | tail -n 1
@@ -179,7 +213,7 @@ impl Backend for Bootc<'_> {
         let public_key = self.base.ensure_key()?;
         let image = self.build_images(&public_key)?;
         let images_took = t0.elapsed();
-        libvirt::ensure_alone(None)?;
+        onevm::ensure_alone(&[])?;
         self.base.drop_run();
         let t_install = Instant::now();
         self.install(&image)?;
@@ -211,6 +245,10 @@ impl Backend for Bootc<'_> {
         self.base.stop()
     }
 
+    fn stop_build(&self) -> Result<bool> {
+        self.stop_install_vm()
+    }
+
     fn ssh(&self) -> Result<Ssh> {
         self.base.ssh()
     }
@@ -222,12 +260,11 @@ fn run_logged(cmd: &mut Command, log: &std::path::Path) -> Result<()> {
         .append(true)
         .open(log)
         .with_context(|| format!("opening {}", log.display()))?;
-    let status = cmd
-        .stdin(Stdio::null())
-        .stdout(out.try_clone()?)
-        .stderr(out)
-        .status()
-        .with_context(|| format!("running {}", cmd.get_program().to_string_lossy()))?;
+    let status = interrupt::wait(&mut interrupt::spawn(
+        cmd.stdin(Stdio::null())
+            .stdout(out.try_clone()?)
+            .stderr(out),
+    )?)?;
     if !status.success() {
         bail!(
             "{} failed ({status}); see {}",

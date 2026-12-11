@@ -12,7 +12,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -20,10 +19,11 @@ use anyhow::{Context, Result, bail};
 use super::sealed::{BuildDomain, QEMU_IMG, Sealed, need, run_tool};
 use super::{Backend, BaseState, Booted, human_bytes};
 use crate::desktop::{self, secs};
+use crate::interrupt;
 use crate::libvirt::{self, DomainSpec, KernelBoot};
-use crate::paths;
 use crate::ssh::{Reply, Ssh, sh_quote};
 use crate::targets::{Catalog, DiskSpec, Installer, Target};
+use crate::{onevm, paths};
 
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(120 * 60);
 const SSH_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -50,7 +50,8 @@ fn installer(kind: Installer) -> InstallerKind {
             cmdline: "autoinstall ds=nocloud noprompt console=tty1 console=ttyS0,115200n8",
             failed_marker: "DISTROHOP-AUTOINSTALL-FAILED",
             done_marker: "DISTROHOP-LATE-END",
-            first_boot_wait: "timeout 2400 cloud-init status --wait --long",
+            // Exit 2: done, with recoverable errors (warnings); 1 is an error.
+            first_boot_wait: "timeout 2400 cloud-init status --wait --long; rc=$?; [ $rc = 0 ] || [ $rc = 2 ]",
         },
     }
 }
@@ -90,12 +91,12 @@ impl<'a> Disk<'a> {
             need(&["curl"])?;
             let part = dir.join(format!("{name}.part"));
             self.base.log(&format!("downloading {}", self.spec.iso_url));
-            let status = Command::new("curl")
-                .args(["-fL", "--retry", "3", "-C", "-", "-o"])
-                .arg(&part)
-                .arg(&self.spec.iso_url)
-                .status()
-                .context("running curl")?;
+            let status = interrupt::wait(&mut interrupt::spawn(
+                Command::new("curl")
+                    .args(["-fL", "--retry", "3", "-C", "-", "-o"])
+                    .arg(&part)
+                    .arg(&self.spec.iso_url),
+            )?)?;
             if !status.success() {
                 bail!("downloading {} failed", self.spec.iso_url);
             }
@@ -202,6 +203,7 @@ impl<'a> Disk<'a> {
         let console_log = self.base.dirs.logs.join("install-console.log");
         fs::write(&console_log, "")?;
         let uuid = libvirt::uuid(&name)?;
+        let net_socket = libvirt::net_socket(&name)?;
         let spec = DomainSpec {
             name: &name,
             uuid: uuid.as_deref(),
@@ -209,6 +211,7 @@ impl<'a> Disk<'a> {
             nvram: &vars,
             serial_log: &console_log,
             ssh_port: None,
+            net_socket: &net_socket,
             kernel_boot: Some(KernelBoot {
                 kernel: &kernel,
                 initrd: &initrd,
@@ -224,7 +227,7 @@ impl<'a> Disk<'a> {
             false,
         )?;
         let t0 = Instant::now();
-        libvirt::start(&name)?;
+        onevm::start(&spec)?;
         let mut guard = BuildDomain::new(name.clone());
         self.base.log(&format!(
             "install started (domain {name}); serial console: {}",
@@ -232,7 +235,7 @@ impl<'a> Disk<'a> {
         ));
         let mut rounds = 0u32;
         loop {
-            sleep(Duration::from_secs(10));
+            interrupt::sleep(Duration::from_secs(10))?;
             if !libvirt::is_running(&name)? {
                 break;
             }
@@ -297,26 +300,30 @@ impl<'a> Disk<'a> {
             {
                 break;
             }
+            if !libvirt::is_running(&name)? {
+                bail!("first boot: the VM stopped before {} came up", d.process);
+            }
             if t_desktop.elapsed() > SSH_TIMEOUT {
                 self.base.shot(&name, "firstboot-nodesktop.png");
                 bail!("first boot: no {} after {}", d.process, secs(SSH_TIMEOUT));
             }
-            sleep(Duration::from_secs(3));
+            interrupt::sleep(Duration::from_secs(3))?;
         }
         self.base.log(&format!(
             "first boot: {} up after {}",
             d.process,
             secs(t0.elapsed())
         ));
-        sleep(Duration::from_secs(20));
+        interrupt::sleep(Duration::from_secs(20))?;
         self.base.shot(&name, "firstboot-desktop.png");
         let sudo = self.base.sudo_prelude();
         let info_script = self
             .catalog
             .read_file(&format!("recipes/{}/firstboot-info.sh", self.spec.recipe))?;
-        let mut info = ssh.script(&format!("{sudo}{info_script}"))?;
+        // Facts for the log: a command among them failing does not fail the build.
+        let mut info = ssh.script_status(&format!("{sudo}{info_script}"))?.1;
         info.push_str("== fstrim\n");
-        info.push_str(&ssh.script(&format!("{sudo}S fstrim -av"))?);
+        info.push_str(&ssh.script_status(&format!("{sudo}S fstrim -av"))?.1);
         fs::write(self.base.dirs.logs.join("firstboot-info.txt"), &info)?;
         self.base.finish_first_boot(fb)
     }
@@ -342,7 +349,7 @@ impl Backend for Disk<'_> {
         self.base.log("build started");
         let iso = self.fetch_iso()?;
         let public_key = self.base.ensure_key()?;
-        libvirt::ensure_alone(None)?;
+        onevm::ensure_alone(&[])?;
         self.base.drop_run();
         let installed = dirs.build.join("installed");
         let first_booted = dirs.build.join("first-booted");

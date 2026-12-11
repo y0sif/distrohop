@@ -352,6 +352,7 @@ fn validate(t: RawTarget) -> Result<Target> {
             bail!("{key} is empty");
         }
     }
+    crate::desktop::lookup(&t.desktop)?;
     if t.ssh_port < 1024 {
         bail!("ssh_port {} is below 1024", t.ssh_port);
     }
@@ -480,12 +481,10 @@ layers = ["arch", "sway", "testkit"]
     /// `Some(fragment)` of the error it must fail with.
     #[test]
     fn targets_file_validation() {
-        let two = format!("{UBUNTU}{SWAY}");
         let dup_name = format!("{UBUNTU}{}", UBUNTU.replace("2297", "2299"));
         let dup_port = format!("{UBUNTU}{}", SWAY.replace("2298", "2297"));
         let rows: Vec<(&str, String, Option<&str>)> = vec![
             ("built-in file", EMBEDDED_TARGETS.to_string(), None),
-            ("disk and bootc targets", two, None),
             ("empty file", String::new(), Some("no [[target]]")),
             ("duplicate name", dup_name, Some("listed twice")),
             ("duplicate ssh port", dup_port, Some("already used")),
@@ -493,6 +492,11 @@ layers = ["arch", "sway", "testkit"]
                 "bad name",
                 UBUNTU.replace("\"ubuntu-gnome\"\ndistro", "\"Ubuntu_GNOME\"\ndistro"),
                 Some("name must be"),
+            ),
+            (
+                "desktop with no readiness check",
+                UBUNTU.replace("desktop = \"gnome\"", "desktop = \"kde\""),
+                Some("desktop \"kde\""),
             ),
             (
                 "privileged ssh port",

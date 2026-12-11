@@ -1,12 +1,13 @@
 //! ssh into a guest as its test user, with the target's own key only: no
 //! `~/.ssh` config, keys, agent or known_hosts.
 
-use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 use anyhow::{Context, Result, bail};
+
+use crate::interrupt;
 
 #[derive(Debug, Clone)]
 pub struct Ssh {
@@ -63,13 +64,7 @@ impl Ssh {
 
     /// Runs `remote` (a shell command line) with no stdin.
     pub fn run(&self, remote: &str) -> Result<Reply> {
-        let out = self
-            .command()
-            .arg(remote)
-            .stdin(Stdio::null())
-            .output()
-            .context("running ssh")?;
-        Ok(reply(out))
+        Ok(reply(interrupt::output(self.command().arg(remote), None)?))
     }
 
     /// Runs `remote` and returns its stdout; fails when it fails.
@@ -81,28 +76,24 @@ impl Ssh {
         }
     }
 
-    /// Runs a script with `bash -s`, fed on stdin; returns stdout and stderr together.
-    pub fn script(&self, script: &str) -> Result<String> {
-        let mut child = self
-            .command()
-            .arg("bash -s")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("running ssh")?;
-        child
-            .stdin
-            .take()
-            .context("ssh stdin")?
-            .write_all(script.as_bytes())?;
-        let out = child.wait_with_output()?;
+    /// Runs a script with `bash -s`, fed on stdin: whether it exited 0, and its
+    /// stdout and stderr together. Fails when ssh fails.
+    pub fn script_status(&self, script: &str) -> Result<(bool, String)> {
+        let out = interrupt::output(self.command().arg("bash -s"), Some(script.as_bytes()))?;
         let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&out.stderr));
         if out.status.code() == Some(255) {
             bail!("ssh to 127.0.0.1:{} failed: {}", self.port, text.trim());
         }
-        Ok(text)
+        Ok((out.status.success(), text))
+    }
+
+    /// As [`Ssh::script_status`], and fails when the script fails.
+    pub fn script(&self, script: &str) -> Result<String> {
+        match self.script_status(script)? {
+            (true, text) => Ok(text),
+            (false, text) => bail!("a script in the guest failed:\n{}", text.trim_end()),
+        }
     }
 
     /// Copies a host file to `remote` (a path the guest shell expands) through ssh's stdin.

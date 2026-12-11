@@ -6,14 +6,17 @@
 //! - no `<sound>` device, and every `<audio>` backend is `type='none'`;
 //! - no `<graphics>` unless a console was asked for (`distrohop view`), and then only
 //!   SPICE or VNC listening on 127.0.0.1;
-//! - every forwarded port binds 127.0.0.1;
+//! - the network is distrohop's own passt only (qemu's `user` network and libvirt's
+//!   `<interface>` both map the host's 127.0.0.1 into the guest); see [`Passt`];
 //! - no host devices: no `<hostdev>`, `<redirdev>`, evdev or passthrough input;
 //! - at most 4 GiB of memory.
 //!
 //! `virsh define` refuses to replace a domain of the same name with a different
 //! `<uuid>`, so a redefine reuses the uuid libvirt already has.
 
-use std::path::Path;
+use std::fs;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -30,6 +33,9 @@ const EMULATOR: &str = "/usr/bin/qemu-system-x86_64";
 fn virsh(args: &[&str]) -> Command {
     let mut cmd = Command::new("virsh");
     cmd.env("LC_ALL", "C").args(["-q", "-c", URI]).args(args);
+    // Its own process group: a Ctrl+C on the terminal reaches distrohop only, so
+    // the cleanup after it can still use virsh.
+    cmd.process_group(0);
     cmd
 }
 
@@ -153,22 +159,6 @@ pub fn shutdown(name: &str, timeout: Duration) -> Result<bool> {
     Ok(false)
 }
 
-/// Fails when any session domain other than `except` runs: one VM at a time.
-pub fn ensure_alone(except: Option<&str>) -> Result<()> {
-    let others: Vec<String> = running()?
-        .into_iter()
-        .filter(|n| Some(n.as_str()) != except)
-        .collect();
-    if !others.is_empty() {
-        bail!(
-            "another VM is running in {URI}: {}. distrohop runs one VM at a time; \
-             stop it first (`distrohop stop`, or `virsh -c {URI} shutdown NAME` for others)",
-            others.join(", ")
-        );
-    }
-    Ok(())
-}
-
 /// Direct kernel boot, used by installers.
 pub struct KernelBoot<'a> {
     pub kernel: &'a Path,
@@ -187,6 +177,8 @@ pub struct DomainSpec<'a> {
     pub serial_log: &'a Path,
     /// Host port on 127.0.0.1 forwarded to the guest's port 22.
     pub ssh_port: Option<u16>,
+    /// The socket of the domain's passt ([`net_socket`]).
+    pub net_socket: &'a Path,
     pub kernel_boot: Option<KernelBoot<'a>>,
     pub cdroms: Vec<&'a Path>,
     /// A SPICE console on 127.0.0.1, for `distrohop view`.
@@ -244,10 +236,8 @@ impl DomainSpec<'_> {
         } else {
             ""
         };
-        let fwd = self
-            .ssh_port
-            .map(|port| format!(",hostfwd=tcp:127.0.0.1:{port}-:22"))
-            .unwrap_or_default();
+        // qemu's option syntax doubles a comma inside a value.
+        let net_socket = self.net_socket.to_string_lossy().replace(',', ",,");
         format!(
             "<domain type='kvm' xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'>
   <name>{name}</name>{uuid}
@@ -291,7 +281,7 @@ impl DomainSpec<'_> {
   </devices>
   <qemu:commandline>
     <qemu:arg value='-netdev'/>
-    <qemu:arg value='user,id=net0{fwd}'/>
+    <qemu:arg value='stream,id=net0,server=off,addr.type=unix,addr.path={net_socket}'/>
     <qemu:arg value='-device'/>
     <qemu:arg value='virtio-net-pci,netdev=net0,addr=0x3'/>
   </qemu:commandline>
@@ -301,8 +291,118 @@ impl DomainSpec<'_> {
             nvram = p(self.nvram),
             disk = p(self.disk),
             serial_log = p(self.serial_log),
+            net_socket = esc(&net_socket),
         )
     }
+
+    /// passt's arguments: the ssh forward on 127.0.0.1 only, and the gateway not
+    /// mapped to the host's loopback. A host resolver on loopback (127.0.0.53) is
+    /// given to the guest as [`GUEST_DNS`], which passt forwards to it (port 53 only).
+    pub fn passt_args(&self, pidfile: &Path) -> Vec<String> {
+        let mut args: Vec<String> = [
+            "--one-off",
+            "--quiet",
+            "--no-map-gw",
+            "--dns-forward",
+            GUEST_DNS,
+        ]
+        .map(String::from)
+        .to_vec();
+        if let Some(port) = self.ssh_port {
+            args.extend(["-t".to_string(), format!("127.0.0.1/{port}:22")]);
+        }
+        args.extend(["-u".to_string(), "none".to_string()]);
+        args.extend([
+            "--socket".to_string(),
+            self.net_socket.to_string_lossy().into_owned(),
+        ]);
+        args.extend(["--pid".to_string(), pidfile.to_string_lossy().into_owned()]);
+        args
+    }
+}
+
+/// The nameserver a guest is given in place of a host resolver on loopback.
+const GUEST_DNS: &str = "10.0.2.3";
+const PASST: &str = "/usr/bin/passt";
+
+/// Where a domain's passt listens for qemu.
+pub fn net_socket(domain: &str) -> Result<PathBuf> {
+    Ok(crate::paths::runtime_dir()?.join(format!("{domain}.passt.sock")))
+}
+
+/// A domain's network: a passt process distrohop starts right before the domain,
+/// with the domain's own arguments ([`DomainSpec::passt_args`]); qemu connects to
+/// its socket as it starts. With `--one-off` passt ends when qemu does. Dropped
+/// before [`Passt::started`] (the domain did not start), it is killed.
+pub struct Passt {
+    pidfile: PathBuf,
+    armed: bool,
+}
+
+impl Passt {
+    pub fn start(spec: &DomainSpec) -> Result<Passt> {
+        if !Path::new(PASST).exists() {
+            bail!("{PASST} is missing (passt, the guests' network)");
+        }
+        let pidfile = spec.net_socket.with_extension("pid");
+        // One left from an earlier start of this domain would hold the ssh port.
+        kill_passt(&pidfile);
+        let _ = fs::remove_file(spec.net_socket);
+        let out = Command::new(PASST)
+            .args(spec.passt_args(&pidfile))
+            .stdin(Stdio::null())
+            .output()
+            .context("running passt")?;
+        if !out.status.success() {
+            bail!(
+                "passt failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(Passt {
+            pidfile,
+            armed: true,
+        })
+    }
+
+    /// The domain started: passt now ends with its qemu.
+    pub fn started(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Passt {
+    fn drop(&mut self) {
+        if self.armed {
+            kill_passt(&self.pidfile);
+        }
+    }
+}
+
+/// Stops the passt `pidfile` names, if it still runs, and waits until it is gone.
+fn kill_passt(pidfile: &Path) {
+    let Some(pid) = fs::read_to_string(pidfile)
+        .ok()
+        .and_then(|s| s.trim().parse::<libc::pid_t>().ok())
+    else {
+        return;
+    };
+    // This domain's passt: its command line names the pidfile (a stale pid may be reused).
+    let mine = pidfile.to_string_lossy().into_owned();
+    let alive = || {
+        fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.starts_with("passt"))
+            && fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|c| String::from_utf8_lossy(&c).contains(mine.as_str()))
+    };
+    if alive() {
+        // SAFETY: kill(2) on a pid just checked to be a passt.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        let t0 = Instant::now();
+        while alive() && t0.elapsed() < Duration::from_secs(5) {
+            sleep(Duration::from_millis(50));
+        }
+    }
+    let _ = fs::remove_file(pidfile);
 }
 
 /// Each element `<tag ...>` in `xml`: from its `<` to the end of the element.
@@ -396,45 +496,51 @@ pub fn check_domain(xml: &str, console: bool) -> Result<()> {
             bad.push(format!("passes a host input device: {input}"));
         }
     }
-    for fwd in xml.split("hostfwd=").skip(1) {
-        let proto_end = fwd.find(':').map_or(0, |i| i + 1);
-        if !fwd[proto_end..].starts_with("127.0.0.1:") {
-            let shown = fwd.split(['\'', '"', ',']).next().unwrap_or(fwd);
+    if !elements(xml, "interface").is_empty() {
+        bad.push("has a libvirt <interface> network, not distrohop's passt".to_string());
+    }
+    let args: Vec<&str> = elements(xml, "qemu:arg")
+        .into_iter()
+        .flat_map(|arg| attrs(arg, "value"))
+        .collect();
+    for pair in args.windows(2) {
+        if pair[0] == "-netdev" && !pair[1].starts_with("stream,") {
             bad.push(format!(
-                "port forward not bound to 127.0.0.1: hostfwd={shown}"
+                "a network other than distrohop's passt: -netdev {}",
+                pair[1]
             ));
         }
     }
-    for pf in elements(xml, "portForward") {
-        if attrs(head(pf), "address") != ["127.0.0.1"] {
-            bad.push(format!("port forward not bound to 127.0.0.1: {pf}"));
+    for (i, &v) in args.iter().enumerate() {
+        // A -netdev value is checked above; it holds a path, with the target's name.
+        if i > 0 && args[i - 1] == "-netdev" {
+            continue;
         }
-    }
-    for arg in elements(xml, "qemu:arg") {
-        for v in attrs(arg, "value") {
-            let forbidden_flag = [
-                "-display",
-                "-spice",
-                "-vnc",
-                "-audiodev",
-                "-audio",
-                "-soundhw",
-            ]
-            .contains(&v);
-            let forbidden_dev = [
-                "hda",
-                "ac97",
-                "sb16",
-                "es1370",
-                "usb-host",
-                "input-host",
-                "vfio",
-            ]
-            .iter()
-            .any(|d| v.contains(d));
-            if forbidden_flag || forbidden_dev {
-                bad.push(format!("qemu argument not allowed: {v}"));
-            }
+        let forbidden_flag = [
+            "-display",
+            "-spice",
+            "-vnc",
+            "-audiodev",
+            "-audio",
+            "-soundhw",
+            // Shorthands for networks other than passt's.
+            "-nic",
+            "-net",
+        ]
+        .contains(&v);
+        let forbidden_dev = [
+            "hda",
+            "ac97",
+            "sb16",
+            "es1370",
+            "usb-host",
+            "input-linux",
+            "vfio",
+        ]
+        .iter()
+        .any(|d| v.contains(d));
+        if forbidden_flag || forbidden_dev {
+            bad.push(format!("qemu argument not allowed: {v}"));
         }
     }
     match memory_kib(xml) {
@@ -482,15 +588,17 @@ mod tests {
             nvram: Path::new("/d/VARS.fd"),
             serial_log: Path::new("/d/console.log"),
             ssh_port: None,
+            net_socket: Path::new("/r/d.passt.sock"),
             kernel_boot: None,
             cdroms: Vec::new(),
             console: false,
         }
     }
 
-    /// Every kind of domain distrohop defines keeps the safety rules: no sound,
-    /// audio none, graphics only with a console and then on 127.0.0.1, the ssh
-    /// forward on 127.0.0.1, and the uuid kept on a redefine.
+    /// Every kind of domain distrohop defines passes [`check_domain`], has graphics
+    /// only with a console, its network through its passt (the ssh forward on
+    /// 127.0.0.1, the gateway not mapped to the host), and keeps its uuid on a
+    /// redefine.
     #[test]
     fn domain_xml_keeps_safety_invariants() {
         let kernel = KernelBoot {
@@ -534,30 +642,26 @@ mod tests {
         ];
         for (row, spec) in rows {
             let xml = spec.to_xml();
-            assert_eq!(xml.matches("<sound").count(), 0, "{row}: sound device");
-            assert_eq!(
-                xml.matches("<audio id='1' type='none'/>").count(),
-                1,
-                "{row}: audio none"
-            );
             let want_graphics = usize::from(spec.console);
             assert_eq!(
                 xml.matches("<graphics").count(),
                 want_graphics,
                 "{row}: graphics"
             );
-            if spec.console {
-                assert!(
-                    xml.contains("<listen type='address' address='127.0.0.1'/>"),
-                    "{row}: SPICE listens on 127.0.0.1"
-                );
-            }
+            assert!(
+                xml.contains(
+                    "'stream,id=net0,server=off,addr.type=unix,addr.path=/r/d.passt.sock'"
+                ),
+                "{row}: network through its passt"
+            );
+            let passt = spec.passt_args(Path::new("/r/d.passt.pid")).join(" ");
+            assert!(passt.contains("--no-map-gw"), "{row}: gateway mapped");
             match spec.ssh_port {
                 Some(port) => assert!(
-                    xml.contains(&format!("hostfwd=tcp:127.0.0.1:{port}-:22")),
+                    passt.contains(&format!("-t 127.0.0.1/{port}:22")),
                     "{row}: ssh forward on 127.0.0.1"
                 ),
-                None => assert!(!xml.contains("hostfwd"), "{row}: no forward"),
+                None => assert!(!passt.contains("-t "), "{row}: no forward"),
             }
             match spec.uuid {
                 Some(u) => assert!(
@@ -629,10 +733,22 @@ mod tests {
                 "spice or vnc",
             ),
             (
-                "forward on all interfaces",
-                good.replace("hostfwd=tcp:127.0.0.1:2297", "hostfwd=tcp::2297"),
+                "qemu's user network",
+                good.replace(
+                    "stream,id=net0,server=off,addr.type=unix,addr.path=/r/d.passt.sock",
+                    "user,id=net0,hostfwd=tcp:127.0.0.1:2297-:22",
+                ),
                 false,
-                "port forward",
+                "other than distrohop's passt",
+            ),
+            (
+                "libvirt network",
+                add(
+                    &good,
+                    "<interface type='user'><backend type='passt'/></interface>",
+                ),
+                false,
+                "<interface>",
             ),
             (
                 "host input device",
@@ -648,6 +764,15 @@ mod tests {
                 add(&good, "<hostdev mode='subsystem' type='usb'/>"),
                 false,
                 "host device",
+            ),
+            (
+                "qemu evdev passthrough",
+                good.replace(
+                    "virtio-net-pci,netdev=net0,addr=0x3",
+                    "input-linux,id=kbd,evdev=/dev/input/event3",
+                ),
+                false,
+                "not allowed",
             ),
             (
                 "qemu display argument",

@@ -5,11 +5,14 @@
 //! key, `run/` the throwaway state of the current run, `build/` the files a build
 //! makes on the way, `logs/` console logs and build logs.
 //! Downloads go to `$XDG_CACHE_HOME/distrohop/`, the artifacts of `distrohop test`
-//! runs to `$XDG_STATE_HOME/distrohop/runs/`.
+//! runs to `$XDG_STATE_HOME/distrohop/runs/`, the VM lock and passt's sockets to
+//! `$XDG_RUNTIME_DIR/distrohop/`.
 
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 fn xdg(var: &str, fallback: &str) -> Result<PathBuf> {
     if let Some(v) = std::env::var_os(var) {
@@ -34,6 +37,24 @@ pub fn cache_root() -> Result<PathBuf> {
 
 pub fn state_root() -> Result<PathBuf> {
     Ok(xdg("XDG_STATE_HOME", ".local/state")?.join("distrohop"))
+}
+
+pub fn uid() -> Result<u32> {
+    Ok(fs::metadata("/proc/self")
+        .context("reading /proc/self")?
+        .uid())
+}
+
+/// `$XDG_RUNTIME_DIR/distrohop` (the VM lock, passt's sockets), else a private
+/// directory under the temp dir.
+pub fn runtime_dir() -> Result<PathBuf> {
+    let dir = match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+        Some(d) if d.is_absolute() => d.join("distrohop"),
+        _ => std::env::temp_dir().join(format!("distrohop-{}", uid()?)),
+    };
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
 }
 
 /// The directories of one target.

@@ -7,9 +7,10 @@
 //!   then `run` to restart it on the same disk),
 //!   exits 0 for PASS and anything else for FAIL, and prints its reason as the last
 //!   line of its stdout.
-//! - `params`, optional: the params it takes, one per line: name, default, what it
-//!   does. `--param name=value` sets one; a name not listed is refused before any VM
-//!   starts.
+//! - `params`, optional: the params it takes, one per line: name, default, the
+//!   allowed values when it has a fixed set (`auto|uinput`), what it does.
+//!   `--param name=value` sets one; a name not listed, or a value not allowed, is
+//!   refused before any VM starts.
 //! - the data files it uses, next to `run`.
 //!
 //! The runner copies the directory into the run's artifacts and runs `run` from the
@@ -20,7 +21,10 @@
 //! `DISTROHOP_SESSION`, `DISTROHOP_USER`, `DISTROHOP_PASSWORD`,
 //! `DISTROHOP_ARTIFACTS` (where its evidence goes), `DISTROHOP_CACHE` (a host cache
 //! of its own, kept across runs) and `DISTROHOP_PARAM_<NAME>` for every param, given
-//! or default (name upper-cased, `-` as `_`).
+//! or default (name upper-cased, `-` as `_`). Nothing in it reaches the user's
+//! desktop: no X or Wayland display, sound server or session bus (see [`isolate`]).
+//! It runs in its own process group, stopped as a whole when it ends, times out or
+//! the test is interrupted.
 //!
 //! Whatever the script says, a run fails when the host's input devices changed
 //! while it ran: a guest's virtual keyboard must never reach the host.
@@ -36,11 +40,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use crate::interrupt;
+
 /// A param a scenario takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Param {
     pub name: String,
     pub default: String,
+    /// The values it takes; empty: any.
+    pub allowed: Vec<String>,
 }
 
 fn is_param_name(s: &str) -> bool {
@@ -49,7 +57,8 @@ fn is_param_name(s: &str) -> bool {
         && bytes.all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
 }
 
-/// Parses a scenario's `params` file: `name default what it does`, `#` comments.
+/// Parses a scenario's `params` file: `name default [a|b|c] what it does`, `#`
+/// comments.
 pub fn parse_params(text: &str) -> Result<Vec<Param>> {
     let mut params: Vec<Param> = Vec::new();
     for (i, line) in text.lines().enumerate() {
@@ -70,9 +79,21 @@ pub fn parse_params(text: &str) -> Result<Vec<Param>> {
         if params.iter().any(|p| p.name == name) {
             bail!("params line {}: {name} is listed twice", i + 1);
         }
+        let allowed: Vec<String> = match words.next() {
+            Some(w) if w.contains('|') => w.split('|').map(String::from).collect(),
+            _ => Vec::new(),
+        };
+        if !allowed.is_empty() && !allowed.iter().any(|a| a == default) {
+            bail!(
+                "params line {}: the default {default:?} is not one of {}",
+                i + 1,
+                allowed.join("|")
+            );
+        }
         params.push(Param {
             name: name.to_string(),
             default: default.to_string(),
+            allowed,
         });
     }
     Ok(params)
@@ -90,7 +111,11 @@ pub fn resolve_params(declared: &[Param], given: &[String]) -> Result<Vec<(Strin
         let Some((name, value)) = g.split_once('=') else {
             bail!("--param takes name=value, not {g:?}");
         };
-        let Some(slot) = values.iter_mut().find(|(n, _)| n == name) else {
+        let Some((slot, param)) = values
+            .iter_mut()
+            .zip(declared)
+            .find(|((n, _), _)| n == name)
+        else {
             let names: Vec<&str> = declared.iter().map(|p| p.name.as_str()).collect();
             if names.is_empty() {
                 bail!("this scenario takes no params, not {name:?}");
@@ -102,6 +127,12 @@ pub fn resolve_params(declared: &[Param], given: &[String]) -> Result<Vec<(Strin
         };
         if seen.contains(&name) {
             bail!("--param {name} is given twice");
+        }
+        if !param.allowed.is_empty() && !param.allowed.iter().any(|a| a == value) {
+            bail!(
+                "--param {name} takes {}, not {value:?}",
+                param.allowed.join(" or ")
+            );
         }
         seen.push(name);
         slot.1 = value.to_string();
@@ -216,9 +247,43 @@ pub fn verdict(ran: Result<&Outcome, &str>, changes: &[String]) -> (bool, String
     }
 }
 
-/// Runs a scenario script: `env` added to its environment, stdin empty, cwd `cwd`.
-/// Its stdout and stderr go to `log` and, line by line after `prefix`, to this
-/// process's stderr. Killed after `limit`.
+/// What a scenario script runs on the host must not reach the user's screen,
+/// speakers or desktop session: no display (an unset `WAYLAND_DISPLAY` means
+/// `wayland-0`), sound server or session bus, and no compositor or session to
+/// talk to. distrohop's own subcommands need none of them.
+fn isolate(cmd: &mut Command) {
+    for var in [
+        "DISPLAY",
+        "XAUTHORITY",
+        "WAYLAND_SOCKET",
+        "SWAYSOCK",
+        "I3SOCK",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "NIRI_SOCKET",
+        "XDG_SESSION_ID",
+        "XDG_SESSION_TYPE",
+        "XDG_SESSION_CLASS",
+        "XDG_SESSION_DESKTOP",
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SEAT",
+        "XDG_VTNR",
+        "DESKTOP_SESSION",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.env("WAYLAND_DISPLAY", "distrohop-no-display")
+        .env("PULSE_SERVER", "unix:/nonexistent/distrohop-no-sound")
+        .env("PIPEWIRE_REMOTE", "distrohop-no-sound")
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/distrohop-no-bus",
+        );
+}
+
+/// Runs a scenario script: `env` added to its environment ([`isolate`]d), stdin
+/// empty, cwd `cwd`, in its own process group. Its stdout and stderr go to `log`
+/// and, line by line after `prefix`, to this process's stderr. Stopped after
+/// `limit`; fails when interrupted. Whatever it left in its group is stopped too.
 pub fn run_script(
     script: &Path,
     cwd: &Path,
@@ -227,14 +292,14 @@ pub fn run_script(
     prefix: &str,
     limit: Duration,
 ) -> Result<Outcome> {
-    let mut child = Command::new(script)
-        .current_dir(cwd)
+    let mut cmd = Command::new(script);
+    cmd.current_dir(cwd)
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("running {}", script.display()))?;
+        .stderr(Stdio::piped());
+    isolate(&mut cmd);
+    let mut child = interrupt::spawn(&mut cmd)?;
     let log = Arc::new(Mutex::new(
         File::create(log).with_context(|| format!("creating {}", log.display()))?,
     ));
@@ -274,14 +339,17 @@ pub fn run_script(
                 None => Ended::Killed,
             };
         }
+        if interrupt::interrupted() {
+            interrupt::stop_group(&mut child, interrupt::GRACE);
+            bail!("interrupted");
+        }
         if t0.elapsed() > limit {
-            let _ = child.kill();
-            let _ = child.wait();
             break Ended::TimedOut(limit);
         }
         sleep(Duration::from_millis(200));
     };
-    // A process the script left behind can hold its pipes open: wait a little only.
+    interrupt::stop_group(&mut child, interrupt::GRACE);
+    // Something outside its group can still hold its pipes open: wait a little only.
     let mut reason = String::new();
     for _ in 0..2 {
         match done_rx.recv_timeout(Duration::from_secs(5)) {
@@ -323,7 +391,7 @@ mod tests {
     /// Each row: the file, the given params, and the env it must give or the error.
     #[test]
     fn scenario_params() {
-        let file = "# name default what\nbackend auto  the typing backend\nre-login false reboot\n";
+        let file = "# name default what\nbackend auto auto|uinput the typing backend\nre-login false reboot\n";
         type Env<'a> = Result<Vec<(&'a str, &'a str)>, &'a str>;
         let rows: Vec<(&str, &str, Vec<&str>, Env)> = vec![
             (
@@ -338,10 +406,10 @@ mod tests {
             (
                 "one given, value with '='",
                 file,
-                vec!["backend=a=b"],
+                vec!["re-login=a=b"],
                 Ok(vec![
-                    ("DISTROHOP_PARAM_BACKEND", "a=b"),
-                    ("DISTROHOP_PARAM_RE_LOGIN", "false"),
+                    ("DISTROHOP_PARAM_BACKEND", "auto"),
+                    ("DISTROHOP_PARAM_RE_LOGIN", "a=b"),
                 ]),
             ),
             (
@@ -353,6 +421,27 @@ mod tests {
                     ("DISTROHOP_PARAM_RE_LOGIN", ""),
                 ]),
             ),
+            (
+                "an allowed value",
+                file,
+                vec!["backend=uinput"],
+                Ok(vec![
+                    ("DISTROHOP_PARAM_BACKEND", "uinput"),
+                    ("DISTROHOP_PARAM_RE_LOGIN", "false"),
+                ]),
+            ),
+            (
+                "a value not allowed",
+                file,
+                vec!["backend=bogus"],
+                Err("takes auto or uinput, not \"bogus\""),
+            ),
+            (
+                "a default not allowed",
+                "backend x auto|uinput the typing backend\n",
+                vec![],
+                Err("not one of auto|uinput"),
+            ),
             ("no '='", file, vec!["backend"], Err("name=value")),
             (
                 "unknown",
@@ -363,7 +452,7 @@ mod tests {
             (
                 "given twice",
                 file,
-                vec!["backend=a", "backend=b"],
+                vec!["re-login=a", "re-login=b"],
                 Err("given twice"),
             ),
             ("no params file", "", vec!["x=1"], Err("takes no params")),
@@ -540,6 +629,95 @@ mod tests {
             assert!(
                 reason.contains(want),
                 "{row}: reason {reason:?} lacks {want:?}"
+            );
+        }
+    }
+
+    /// The scenario contract, through a real script: its exit code makes the verdict,
+    /// its last non-empty stdout line the reason; past its limit its whole process
+    /// group is stopped; nothing of the user's desktop reaches it. Each row: the
+    /// script, its limit, PASS or not, and a fragment of the reason.
+    #[test]
+    fn scenario_script_contract() {
+        let dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("scenario-contract");
+        std::fs::create_dir_all(&dir).unwrap();
+        // The host's desktop, as the test runs from a terminal in it.
+        let desktop: Vec<(String, String)> = [
+            ("DISPLAY", ":0"),
+            ("WAYLAND_DISPLAY", "wayland-1"),
+            ("PULSE_SERVER", "unix:/run/user/1000/pulse/native"),
+            ("PIPEWIRE_REMOTE", "pipewire-0"),
+            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .to_vec();
+        let second = Duration::from_secs(1);
+        let rows = [
+            (
+                "pass",
+                "echo progress >&2\necho first\necho 'typed it'\necho\n",
+                Duration::from_secs(60),
+                true,
+                "typed it",
+            ),
+            (
+                "fail with its reason",
+                "echo 'nothing typed'\nexit 3\n",
+                Duration::from_secs(60),
+                false,
+                "nothing typed",
+            ),
+            (
+                "past its limit, a child holding its output",
+                "echo dictating\nsleep 30\n",
+                second,
+                false,
+                "last said: dictating",
+            ),
+            (
+                "no display, sound or session bus of the user's",
+                r#"r=isolated
+[ -z "${DISPLAY-}" ] || r="DISPLAY=$DISPLAY"
+for v in WAYLAND_DISPLAY PULSE_SERVER PIPEWIRE_REMOTE DBUS_SESSION_BUS_ADDRESS; do
+  eval "x=\${$v-}"
+  case $x in ''|wayland-1|*/run/user/1000/*|pipewire-0) r="$v=$x" ;; esac
+done
+echo "$r"
+"#,
+                Duration::from_secs(60),
+                true,
+                "isolated",
+            ),
+        ];
+        for (i, (row, body, limit, want_pass, want)) in rows.into_iter().enumerate() {
+            let script = dir.join(format!("{i}.sh"));
+            std::fs::write(&script, format!("#!/bin/sh\n{body}")).unwrap();
+            std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+            let t0 = Instant::now();
+            let outcome = run_script(
+                &script,
+                &dir,
+                &desktop,
+                &dir.join(format!("{i}.log")),
+                "",
+                limit,
+            )
+            .unwrap_or_else(|e| panic!("{row}: {e:#}"));
+            let (pass, reason) = verdict(Ok(&outcome), &[]);
+            assert_eq!(pass, want_pass, "{row}: {reason}");
+            assert!(
+                reason.contains(want),
+                "{row}: reason {reason:?} lacks {want:?}"
+            );
+            assert!(
+                t0.elapsed() < limit + interrupt::GRACE,
+                "{row}: took {:?}",
+                t0.elapsed()
             );
         }
     }

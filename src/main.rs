@@ -4,7 +4,9 @@ mod backend;
 mod desktop;
 mod guest;
 mod image;
+mod interrupt;
 mod libvirt;
+mod onevm;
 mod paths;
 mod runner;
 mod scenario;
@@ -19,13 +21,16 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
-use backend::{BaseState, for_target};
+use backend::{BaseState, for_target, require_base};
 use desktop::{Ready, secs};
 use paths::TargetDirs;
 use targets::{Catalog, Target};
 
 /// How long a boot may take to reach the desktop.
 const DESKTOP_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The domains a build runs, by suffix to the target's domain, and what they do.
+const BUILD_DOMAINS: [(&str, &str); 2] = [("-install", "installing"), ("-firstboot", "first boot")];
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -162,9 +167,9 @@ enum MicAction {
 
 fn main() {
     let cli = Cli::parse();
-    if let Err(e) = run(cli) {
+    if let Err(e) = interrupt::install().and_then(|()| run(cli)) {
         eprintln!("error: {e:#}");
-        std::process::exit(1);
+        std::process::exit(if interrupt::interrupted() { 130 } else { 1 });
     }
 }
 
@@ -178,9 +183,13 @@ fn run(cli: Cli) -> Result<()> {
     };
     match cli.command {
         Cmd::Ls => ls(&catalog),
-        Cmd::Build { target } => for_target(catalog.get(&target)?, &catalog)?.build(),
-        Cmd::Run { target } => boot(&catalog, catalog.get(&target)?, false),
-        Cmd::Reset { target } => boot(&catalog, catalog.get(&target)?, true),
+        Cmd::Build { target } => {
+            let b = for_target(catalog.get(&target)?, &catalog)?;
+            let _lock = onevm::lock(&format!("distrohop build {target}"))?;
+            b.build()
+        }
+        Cmd::Run { target } => boot(&catalog, catalog.get(&target)?, false, true),
+        Cmd::Reset { target } => boot(&catalog, catalog.get(&target)?, true, true),
         Cmd::Stop { target } => stop(&catalog, target.as_deref()),
         Cmd::View { target } => view(&catalog, catalog.get(&target)?),
         Cmd::Ssh { target, command } => {
@@ -352,7 +361,7 @@ fn ls(catalog: &Catalog) -> Result<()> {
 
 fn vm_state(t: &Target) -> Result<String> {
     let domain = t.domain();
-    for (suffix, what) in [("-install", "installing"), ("-firstboot", "first boot")] {
+    for (suffix, what) in BUILD_DOMAINS {
         if libvirt::is_running(&format!("{domain}{suffix}"))? {
             return Ok(format!("building ({what})"));
         }
@@ -360,10 +369,12 @@ fn vm_state(t: &Target) -> Result<String> {
     Ok(libvirt::state(&domain)?.unwrap_or_else(|| "-".to_string()))
 }
 
-/// `run` (keep the last run's disk) and `reset` (fresh).
-fn boot(catalog: &Catalog, t: &Target, fresh: bool) -> Result<()> {
+/// `run` (keep the last run's disk) and `reset` (fresh). `keep_console`: a reset of
+/// a domain running with `view`'s console keeps it; `test` always boots headless.
+fn boot(catalog: &Catalog, t: &Target, fresh: bool, keep_console: bool) -> Result<()> {
     let domain = t.domain();
     let b = for_target(t, catalog)?;
+    require_base(t, b.as_ref())?;
     let dirs = TargetDirs::new(&t.name)?;
     if !fresh && libvirt::is_running(&domain)? {
         println!("{} is already running", t.name);
@@ -371,12 +382,29 @@ fn boot(catalog: &Catalog, t: &Target, fresh: bool) -> Result<()> {
         println!("{}: desktop up ({})", t.name, ready.detail);
         return Ok(());
     }
-    libvirt::ensure_alone(fresh.then_some(domain.as_str()))?;
-    let console = dirs.console_marker().exists();
+    let _lock = onevm::lock(&format!(
+        "distrohop {} {}",
+        if fresh { "reset" } else { "run" },
+        t.name
+    ))?;
+    onevm::ensure_alone(std::slice::from_ref(&domain))?;
+    // The console marker counts while its domain runs: a guest that shut itself
+    // down after `view` boots headless again.
+    let marker = dirs.console_marker();
+    let console = keep_console && marker.exists() && libvirt::is_running(&domain)?;
+    if !console {
+        let _ = fs::remove_file(&marker);
+    }
     let ssh = b.ssh()?;
     let t0 = Instant::now();
     let booted = b.boot(fresh, console)?;
-    let ready = after_start(t, &ssh, booted.started, &dirs, console)?;
+    let ready = match after_start(t, &ssh, booted.started, &dirs, console) {
+        Err(e) if interrupt::interrupted() => {
+            let _ = libvirt::destroy(&domain);
+            return Err(e.context(format!("{domain} was stopped")));
+        }
+        r => r?,
+    };
     match booted.reset_took {
         Some(reset) => println!(
             "{}: reset in {}, desktop up {} after the reset command ({})",
@@ -424,11 +452,28 @@ fn stop(catalog: &Catalog, name: Option<&str>) -> Result<()> {
     for t in chosen {
         let dirs = TargetDirs::new(&t.name)?;
         let _ = fs::remove_file(dirs.console_marker());
+        let before = stopped;
         if guest::Tty::new(t).stop().unwrap_or(false) {
             println!("{}: closed its terminal", t.name);
         }
+        // A build's VM, left by a build that was killed: it holds no state to keep.
+        for (suffix, _) in BUILD_DOMAINS {
+            let build = format!("{}{suffix}", t.domain());
+            if libvirt::is_running(&build)? {
+                libvirt::destroy(&build)?;
+                println!("{}: stopped its build VM {build}", t.name);
+                stopped += 1;
+            }
+            if libvirt::defined(&build)? {
+                libvirt::undefine(&build)?;
+            }
+        }
+        if for_target(t, catalog)?.stop_build()? {
+            println!("{}: stopped its install VM (bcvk)", t.name);
+            stopped += 1;
+        }
         if !libvirt::is_running(&t.domain())? {
-            if name.is_some() {
+            if name.is_some() && stopped == before {
                 println!("{} is not running", t.name);
             }
             continue;
@@ -456,11 +501,19 @@ fn view(catalog: &Catalog, t: &Target) -> Result<()> {
             );
         }
     } else {
-        libvirt::ensure_alone(None)?;
         let b = for_target(t, catalog)?;
+        require_base(t, b.as_ref())?;
+        let _lock = onevm::lock(&format!("distrohop view {}", t.name))?;
+        onevm::ensure_alone(&[])?;
         let ssh = b.ssh()?;
         let booted = b.boot(false, true)?;
-        let ready = after_start(t, &ssh, booted.started, &dirs, true)?;
+        let ready = match after_start(t, &ssh, booted.started, &dirs, true) {
+            Err(e) if interrupt::interrupted() => {
+                let _ = libvirt::destroy(&domain);
+                return Err(e.context(format!("{domain} was stopped")));
+            }
+            r => r?,
+        };
         println!(
             "{}: desktop up {} after VM start ({})",
             t.name,

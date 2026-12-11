@@ -8,14 +8,15 @@
 //! server. A scenario types into it and reads its screen; `distrohop stop` and the
 //! test runner kill it.
 
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
 use crate::desktop::{self, session_prelude};
+use crate::interrupt;
 use crate::libvirt;
 use crate::ssh::{Ssh, sh_quote};
 use crate::targets::Target;
@@ -80,7 +81,9 @@ done
         cmd = sh_quote(&cmd),
         terminal = d.terminal,
     );
-    let out = ssh.script(&script)?;
+    let out = ssh
+        .script(&script)
+        .with_context(|| format!("opening window {title} failed"))?;
     print!("{out}");
     if !out.contains(&format!("window {title} open")) {
         bail!("opening window {title} failed");
@@ -121,7 +124,9 @@ echo "fake microphone ready: default input distrohop-mic hears {feed}"
 "#,
         feed = MIC_FEED
     );
-    let out = ssh.script(&script)?;
+    let out = ssh
+        .script(&script)
+        .context("setting up the fake microphone failed")?;
     print!("{out}");
     if !out.contains("fake microphone ready") {
         bail!("setting up the fake microphone failed");
@@ -173,7 +178,9 @@ impl Tty {
         // -f /dev/null: none of the user's tmux config; TMUX unset: never their server.
         cmd.env_remove("TMUX")
             .args(["-L", &self.socket, "-f", "/dev/null"])
-            .stdin(Stdio::null());
+            .stdin(Stdio::null())
+            // As virsh: the cleanup after a Ctrl+C closes the terminal.
+            .process_group(0);
         cmd
     }
 
@@ -347,7 +354,7 @@ impl Tty {
             if t0.elapsed() > timeout {
                 return Ok(None);
             }
-            sleep(Duration::from_millis(200));
+            interrupt::sleep(Duration::from_millis(200))?;
         }
     }
 

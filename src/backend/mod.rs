@@ -3,7 +3,7 @@
 //! A backend builds a target's base; both then run it the same way
 //! ([`sealed`]): a throwaway overlay on the sealed base, booted as one libvirt
 //! domain in `qemu:///session` named by [`Target::domain`]. What is common to any
-//! domain lives outside the trait: the one-VM-at-a-time check, the safety check
+//! domain lives outside the trait: the one-VM-at-a-time check ([`crate::onevm`]), the safety check
 //! of the defined XML ([`crate::libvirt::check_domain`], run again by the caller
 //! after every boot), waiting for the desktop, screenshots.
 
@@ -13,7 +13,7 @@ mod sealed;
 
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use crate::ssh::Ssh;
 use crate::targets::{BackendSpec, Catalog, Target};
@@ -56,8 +56,25 @@ pub trait Backend {
     /// Shuts the target's domain down cleanly (a hard stop after a timeout).
     fn stop(&self) -> Result<()>;
 
+    /// Stops a build VM that is not a libvirt domain, left by a build that was
+    /// interrupted or killed; `true` when there was one.
+    fn stop_build(&self) -> Result<bool> {
+        Ok(false)
+    }
+
     /// How to reach the guest's sshd.
     fn ssh(&self) -> Result<Ssh>;
+}
+
+/// Fails unless the target's base is built and sealed.
+pub fn require_base(t: &Target, b: &dyn Backend) -> Result<()> {
+    if !matches!(b.base_state()?, BaseState::Sealed { .. }) {
+        bail!(
+            "{0} has no base yet; build it first with `distrohop build {0}`",
+            t.name
+        );
+    }
+    Ok(())
 }
 
 pub fn human_bytes(b: u64) -> String {

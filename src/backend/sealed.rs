@@ -13,7 +13,6 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -21,7 +20,9 @@ use anyhow::{Context, Result, bail};
 use super::{BaseState, Booted};
 use crate::desktop::secs;
 use crate::image;
+use crate::interrupt;
 use crate::libvirt::{self, DomainSpec};
+use crate::onevm;
 use crate::paths::TargetDirs;
 use crate::ssh::{Reply, Ssh, sh_quote};
 use crate::targets::Target;
@@ -154,6 +155,7 @@ impl<'a> Sealed<'a> {
         let console_log = self.dirs.logs.join("firstboot-console.log");
         fs::write(&console_log, "")?;
         let uuid = libvirt::uuid(&name)?;
+        let net_socket = libvirt::net_socket(&name)?;
         let spec = DomainSpec {
             name: &name,
             uuid: uuid.as_deref(),
@@ -161,6 +163,7 @@ impl<'a> Sealed<'a> {
             nvram: &vars,
             serial_log: &console_log,
             ssh_port: Some(self.target.ssh_port),
+            net_socket: &net_socket,
             kernel_boot: None,
             cdroms: Vec::new(),
             console: false,
@@ -172,7 +175,7 @@ impl<'a> Sealed<'a> {
             false,
         )?;
         let started = Instant::now();
-        libvirt::start(&name)?;
+        onevm::start(&spec)?;
         let fb = FirstBoot {
             domain: BuildDomain::new(name),
             ssh,
@@ -183,11 +186,17 @@ impl<'a> Sealed<'a> {
             if let Reply::Ran { .. } = fb.ssh.run("true")? {
                 break;
             }
+            if !libvirt::is_running(&fb.domain.name)? {
+                bail!(
+                    "first boot: the VM stopped before ssh came up; see {}",
+                    console_log.display()
+                );
+            }
             if started.elapsed() > ssh_timeout {
                 self.shot(&fb.domain.name, "firstboot-nossh.png");
                 bail!("first boot: no ssh after {}", secs(ssh_timeout));
             }
-            sleep(Duration::from_secs(3));
+            interrupt::sleep(Duration::from_secs(3))?;
         }
         self.log(&format!(
             "first boot: ssh up after {}",
@@ -217,6 +226,7 @@ impl<'a> Sealed<'a> {
 
     /// Makes the base read-only and records its sha256.
     pub fn seal(&self) -> Result<()> {
+        interrupt::check()?;
         for f in [self.base_disk(), self.base_vars()] {
             let mut perm = fs::metadata(&f)?.permissions();
             perm.set_mode(perm.mode() & !0o222);
@@ -307,6 +317,7 @@ impl<'a> Sealed<'a> {
         let uuid = libvirt::uuid(&domain)?;
         let overlay = self.overlay();
         let vars = self.run_vars();
+        let net_socket = libvirt::net_socket(&domain)?;
         let spec = DomainSpec {
             name: &domain,
             uuid: uuid.as_deref(),
@@ -314,6 +325,7 @@ impl<'a> Sealed<'a> {
             nvram: &vars,
             serial_log: &console_log,
             ssh_port: Some(self.target.ssh_port),
+            net_socket: &net_socket,
             kernel_boot: None,
             cdroms: Vec::new(),
             console,
@@ -326,7 +338,7 @@ impl<'a> Sealed<'a> {
         )?;
         let reset_took = fresh.then(|| t0.elapsed());
         let started = Instant::now();
-        libvirt::start(&domain)?;
+        onevm::start(&spec)?;
         Ok(Booted {
             started,
             reset_took,
