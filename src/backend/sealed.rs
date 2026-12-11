@@ -206,7 +206,7 @@ impl<'a> Sealed<'a> {
     /// forgets its domain. Returns how long the first boot took.
     pub fn finish_first_boot(&self, mut fb: FirstBoot) -> Result<Duration> {
         // The connection drops as the guest goes down. `poweroff` is systemctl's
-        // under systemd, the init's own elsewhere (OpenRC).
+        // under systemd, the init's own elsewhere (sysvinit's on Gentoo).
         let _ = fb.ssh.script(&format!("{}S poweroff", self.sudo_prelude()));
         if !libvirt::wait_shut_off(&fb.domain.name, POWEROFF_TIMEOUT, Duration::from_secs(1))? {
             self.log(&format!(

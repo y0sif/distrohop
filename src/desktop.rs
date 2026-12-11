@@ -143,7 +143,7 @@ else
   while IFS= read -r l; do
     distrohop_keep "$l" && export "$l"
   done <<DISTROHOP_ENV
-$(tr '\0' '\n' < "/proc/${{distrohop_pid:-0}}/environ" 2>/dev/null)
+$(tr '\0' '\n' 2>/dev/null < "/proc/${{distrohop_pid:-0}}/environ")
 DISTROHOP_ENV
 fi
 unset SSH_CLIENT SSH_CONNECTION SSH_TTY distrohop_env distrohop_pid

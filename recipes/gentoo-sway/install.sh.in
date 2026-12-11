@@ -15,6 +15,8 @@ export PS4='+ $(date -u +%T) '
 set -x
 echo "DISTROHOP-LATE-START $(date -u +%FT%TZ)"
 cat /proc/net/dev > /root/netdev-start.txt
+# Only ever in the Gentoo live ISO (it wipes $disk): never a copy run anywhere else.
+grep -qw cdroot /proc/cmdline || { echo "not the Gentoo live ISO; refusing" >&2; exit 1; }
 disk=/dev/vda
 ab=https://distfiles.gentoo.org/releases/amd64/autobuilds
 

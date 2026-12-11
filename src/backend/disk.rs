@@ -49,7 +49,7 @@ struct InstallerKind {
 enum Seed {
     /// On a CIDATA (NoCloud) ISO, a second CD, with a `meta-data`.
     Cidata,
-    /// At the root of the installer's initrd: a cpio appended to it.
+    /// In the installer's initrd: a cpio appended to it.
     Initrd,
 }
 
@@ -647,9 +647,9 @@ mod tests {
             (
                 "the Gentoo seed, in a directory",
                 vec![
-                    ("mnt/cdrom/cdupdate.sh", "#!/bin/sh\n"),
-                    ("mnt/cdrom/distrohop-install.sh", "#!/bin/bash\n"),
-                    ("mnt/x", "x"),
+                    ("updates/root/distrohop-install.sh", "#!/bin/bash\n"),
+                    ("updates/etc/local.d/distrohop.start", "#!/bin/sh\n"),
+                    ("updates/x", "x"),
                 ],
             ),
             ("empty file", vec![("e", "")]),
