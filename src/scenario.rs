@@ -33,7 +33,7 @@
 //!
 //! With `--local`, the runner runs `local-build` once, before the first target and
 //! with no VM up, in the same way and environment as `run` but without the target's
-//! variables and with no time limit, from `DISTROHOP_LOCAL_BUILD` (new and empty),
+//! variables and with a 60 min limit, from `DISTROHOP_LOCAL_BUILD` (new and empty),
 //! its output saved in `local-build.log` in the run's directory. It builds
 //! `DISTROHOP_LOCAL` into `DISTROHOP_LOCAL_BUILD`, the build's own log in `build.log`
 //! there, and exits 0 when it built; its last non-empty stdout line says what it

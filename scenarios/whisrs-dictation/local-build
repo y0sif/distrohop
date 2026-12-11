@@ -7,14 +7,13 @@
 # runner): release.yml's `cargo build --release` (default features, GGML_NATIVE=OFF) with -j 4,
 # RAM being the limit, then its scripts/check-cpu-baseline.sh. The checkout is mounted
 # read-only; cargo's registry and target dir stay in $DISTROHOP_CACHE/build, so the next build
-# of the same checkout only redoes what changed, and another checkout's rebuilds whisrs's own
-# packages, not its dependencies. The tarball has release.yml's layout (whisrs, whisrsd, README.md,
-# LICENSE, contrib/), contrib/ as a clone of the tree would have it: tracked and untracked
-# files, no ignored ones. The build directory gets the tarball, the checkout's install.sh, `tag`
-# (the release tag `local-curl` answers), binaries.sha256, build.log, and build.txt: the commit,
-# dirty or not, the toolchain, the build times. The last stdout line says what was built, or why
-# not.
+# of the same checkout only redoes what changed. The tarball has release.yml's layout (whisrs,
+# whisrsd, README.md, LICENSE, contrib/ with the tree's tracked and untracked files, not ignored
+# ones). Next to it go the checkout's install.sh, `tag` (the release tag `local-curl` answers),
+# binaries.sha256, build.log and build.txt (commit, dirty or not, toolchain, times).
 set -euo pipefail
+# A step with no reason of its own still ends on one.
+trap 'printf "stopped at line %s: %s\n" "$LINENO" "$BASH_COMMAND"' ERR
 
 src=$DISTROHOP_LOCAL
 out=$DISTROHOP_LOCAL_BUILD

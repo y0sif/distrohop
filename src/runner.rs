@@ -26,6 +26,9 @@ use crate::{interrupt, onevm, paths};
 
 /// How long a scenario may run on one target.
 const SCENARIO_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// `--local`'s build: a cold whisrs build, builder image included, took 20 min; a
+/// stalled download must not hold the VM lock forever.
+const LOCAL_BUILD_LIMIT: Duration = Duration::from_secs(60 * 60);
 
 const HOST_INPUT: &str = "/proc/bus/input/devices";
 
@@ -234,7 +237,7 @@ fn local_build(
         env,
         &root.join("local-build.log"),
         "  local-build | ",
-        Duration::MAX,
+        LOCAL_BUILD_LIMIT,
     );
     let (built, said) = match &ran {
         Ok(o) => scenario::verdict(Ok(o), &[]),
@@ -392,4 +395,57 @@ fn summary(rows: &[Row]) -> String {
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `--local`'s build runs in `DISTROHOP_LOCAL_BUILD`, and a failed one gives the
+    /// reason every target fails with. Each row: the script after a check of its
+    /// directory, and Ok or the reason.
+    #[test]
+    fn local_build_outcome() {
+        let dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("local-build-test");
+        let rows: [(&str, &str, Result<(), &str>); 3] = [
+            ("built", "echo built local-abc\n", Ok(())),
+            (
+                "failed with its reason and a build.log",
+                "echo 'error[E0425]' > build.log\necho 'cargo build failed'\nexit 1\n",
+                Err("the local build failed: cargo build failed"),
+            ),
+            (
+                "failed with no reason and no build.log",
+                "exit 2\n",
+                Err("the local build failed: exited with code 2"),
+            ),
+        ];
+        for (i, (row, body, want)) in rows.into_iter().enumerate() {
+            let scenario_dir = dir.join(i.to_string());
+            let out = scenario_dir.join("local");
+            fs::create_dir_all(&out).unwrap();
+            let script = scenario_dir.join("local-build");
+            let check = r#"[ "$(pwd -P)" = "$DISTROHOP_LOCAL_BUILD" ] || { echo "ran in $(pwd -P)"; exit 1; }"#;
+            fs::write(&script, format!("#!/bin/sh\n{check}\n{body}")).unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            let out_abs = fs::canonicalize(&out).unwrap();
+            let env = vec![
+                ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+                (
+                    "DISTROHOP_LOCAL_BUILD".to_string(),
+                    out_abs.display().to_string(),
+                ),
+            ];
+            let got = local_build(&scenario_dir, &env, &scenario_dir, &out);
+            match (&got, want) {
+                (Ok(()), Ok(())) => {}
+                (Err(why), Err(w)) => assert_eq!(why, w, "{row}"),
+                _ => panic!("{row}: got {got:?}, want {want:?}"),
+            }
+        }
+    }
 }
