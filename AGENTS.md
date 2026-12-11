@@ -53,19 +53,7 @@ cargo fmt --check
 - Ubuntu disk recipe: boot the base once before sealing (cloud-init installs snaps on first
   boot), disable systemd-networkd, mark gnome-initial-setup done for the test user.
 - Ubuntu recipe: no updater runs at boot; how, in `recipes/ubuntu-gnome/user-data.in`.
-- Mint disk recipe: Ubiquity in automatic mode (`automatic-ubiquity`), its preseed appended to
-  the initrd as `/preseed.cfg`; the late script (`success_command`) installs openssh-server,
-  which Mint lacks.
-- Mint recipe, no updater at boot (`recipes/mint-cinnamon/late.sh.in`):
-  - apt-daily and apt-daily-upgrade timers disabled, `APT::Periodic` set to 0;
-  - mintupdate's automation timers (upgrade, autoremove) disabled (they already are on Mint);
-  - Update Manager's autostart off for the test user, as Startup Applications does it: a whole
-    copy of the entry with `X-GNOME-Autostart-enabled=false` (cinnamon-session ignores a bare
-    `Hidden=true` copy);
-  - fwupd-refresh timer disabled.
-- Mint keeps casper installed: `casper-md5check.service` fails on every boot, so the system is
-  `degraded`. Stock; left alone.
-- GNOME blanks and locks after 5 min idle: turn it off per run in the overlay. Cinnamon too, its
-  display sleeps after 30 min and X's own screensaver blanks after 10 min. Cinnamon's power
-  button asks what to do: per run it shuts down, or `distrohop stop` waits 2 min, then kills.
+- Mint recipe: no updater runs at boot; how, in `recipes/mint-cinnamon/late.sh.in`.
+- Mint boots `degraded`: stock `casper-md5check.service` fails every boot; leave it.
+- GNOME and Cinnamon blank, lock or sleep when idle: off per run (`per_run`, `src/desktop.rs`).
 - GNOME Shell 46 can stall dark at start when a keyboard appears: see `wake` in `src/desktop.rs`.

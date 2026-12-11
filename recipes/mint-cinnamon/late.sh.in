@@ -28,12 +28,17 @@ export DEBIAN_FRONTEND=noninteractive
 in_target apt-get update
 in_target apt-get install -y openssh-server
 install -d -m 0700 /target/home/@USER@/.ssh
+# Untraced, here and at usermod: the key and the hash stay out of the install log.
+{ set +x; } 2>/dev/null
 echo '@SSH_PUBKEY@' > /target/home/@USER@/.ssh/authorized_keys
+set -x
 chmod 600 /target/home/@USER@/.ssh/authorized_keys
 in_target chown -R @USER@:@USER@ /home/@USER@/.ssh
 
 # The password, whatever the user page made of the preseeded one.
+{ set +x; } 2>/dev/null
 in_target usermod -p '@PASSWORD_HASH@' @USER@
+set -x
 
 # LightDM logs the test user in. Ubiquity writes this for passwd/auto-login; written
 # here only when it did not.

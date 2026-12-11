@@ -4,9 +4,8 @@
 //!
 //! Booting, resetting and sealing are the shared [`super::sealed`] path.
 //!
-//! The first boot runs on the base itself, before the seal, because the installer
-//! leaves work to it (Ubuntu: cloud-init installs the snaps, which takes most of
-//! that boot); without it every run would redo that work.
+//! The first boot runs on the base itself, before the seal, so no run redoes its
+//! work (Ubuntu: cloud-init installs the snaps, most of that boot).
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -580,4 +579,95 @@ fn sha256(path: &Path) -> Result<String> {
         .next()
         .map(String::from)
         .context("no sha256sum output")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The seed cpio reads back as newc: every header and every file's data start
+    /// 4-aligned, namesize counts the NUL, each file comes back byte for byte, root
+    /// owned and 0644, and TRAILER!!! ends the archive.
+    #[test]
+    fn seed_cpio_is_newc() {
+        // (row, files). A header is 110 bytes, so names of 1 to 4 bytes put the
+        // data start on each remainder mod 4; data lengths do the same for the next header.
+        let rows: Vec<(&str, Vec<(&str, &str)>)> = vec![
+            ("no files", vec![]),
+            (
+                "the Mint seed",
+                vec![
+                    ("preseed.cfg", "d-i x\n"),
+                    ("distrohop-late.sh", "#!/bin/sh\n"),
+                ],
+            ),
+            ("empty file", vec![("e", "")]),
+            (
+                "name lengths 1 to 4",
+                vec![("a", "1"), ("ab", "12"), ("abc", "123"), ("abcd", "1234")],
+            ),
+            (
+                "data lengths 5 to 8",
+                vec![
+                    ("w", "12345"),
+                    ("x", "123456"),
+                    ("y", "1234567"),
+                    ("z", "12345678"),
+                ],
+            ),
+        ];
+        for (row, files) in rows {
+            let files: Vec<(&str, &[u8])> = files.iter().map(|(n, d)| (*n, d.as_bytes())).collect();
+            let a = cpio(&files);
+            let mut got: Vec<(&str, &[u8])> = Vec::new();
+            let mut at = 0;
+            loop {
+                assert_eq!(at % 4, 0, "{row}: header at {at} not 4-aligned");
+                let head = a
+                    .get(at..at + 110)
+                    .and_then(|h| std::str::from_utf8(h).ok())
+                    .unwrap_or_else(|| panic!("{row}: no header at {at}"));
+                assert_eq!(&head[..6], "070701", "{row}: magic at {at}");
+                let field = |i: usize| {
+                    usize::from_str_radix(&head[6 + 8 * i..14 + 8 * i], 16)
+                        .unwrap_or_else(|e| panic!("{row}: field {i} at {at}: {e}"))
+                };
+                let (mode, uid, gid, size, namesize) =
+                    (field(1), field(2), field(3), field(6), field(11));
+                let name_end = at + 110 + namesize;
+                assert_eq!(
+                    a.get(name_end - 1),
+                    Some(&0),
+                    "{row}: name at {at} not NUL-ended"
+                );
+                let name = std::str::from_utf8(&a[at + 110..name_end - 1])
+                    .unwrap_or_else(|e| panic!("{row}: name at {at}: {e}"));
+                let data = name_end.next_multiple_of(4);
+                let next = (data + size).next_multiple_of(4);
+                let pad =
+                    |r: std::ops::Range<usize>| a.get(r).is_some_and(|p| p.iter().all(|b| *b == 0));
+                assert!(
+                    pad(name_end..data),
+                    "{row}: padding after the name {name:?}"
+                );
+                assert!(
+                    pad(data + size..next),
+                    "{row}: padding after the data of {name:?}"
+                );
+                at = next;
+                if name == "TRAILER!!!" {
+                    assert_eq!(size, 0, "{row}: trailer with data");
+                    break;
+                }
+                assert_eq!(
+                    (mode, uid, gid),
+                    (0o100644, 0, 0),
+                    "{row}: {name:?} mode and owner"
+                );
+                got.push((name, &a[data..data + size]));
+            }
+            assert_eq!(at, a.len(), "{row}: bytes after the trailer");
+            assert_eq!(got, files, "{row}: files round trip");
+        }
+    }
 }
