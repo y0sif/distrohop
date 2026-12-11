@@ -80,7 +80,8 @@ enum Cmd {
         /// Leave the last target's VM running
         #[arg(long)]
         keep: bool,
-        /// Install the app from this checkout instead of its release; the scenario builds it
+        /// Install the app from this checkout instead of its release, built once before any VM
+        /// by the scenario's local-build
         #[arg(long, value_name = "CHECKOUT")]
         local: Option<PathBuf>,
     },

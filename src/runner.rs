@@ -3,10 +3,11 @@
 //! Per target: snapshot the host's `/proc/bus/input/devices`, reset to a fresh
 //! overlay and wait for the desktop, run the scenario ([`crate::scenario`]),
 //! snapshot again, stop the VM. The artifacts of a run go to
-//! `$XDG_STATE_HOME/distrohop/runs/<UTC time>/`: the scenario as it ran, then one
-//! directory per target with the snapshots, screenshots, `scenario.log`, the
-//! scenario's own evidence and `verdict.txt`; `summary.txt` holds the table printed
-//! at the end.
+//! `$XDG_STATE_HOME/distrohop/runs/<UTC time>/`: the scenario as it ran, with
+//! `--local` its build in `local/` and `local-build.log` (built once, before any VM;
+//! when it fails, no VM starts and every target fails), then one directory per
+//! target with the snapshots, screenshots, `scenario.log`, the scenario's own
+//! evidence and `verdict.txt`; `summary.txt` holds the table printed at the end.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -57,7 +58,13 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
         None => Vec::new(),
     };
     let params = scenario::resolve_params(&declared, a.params)?;
-    let local = a.local.map(scenario::local_var).transpose()?;
+    let builds = files
+        .iter()
+        .any(|(f, bytes)| f == "local-build" && bytes.starts_with(b"#!"));
+    let local = a
+        .local
+        .map(|checkout| scenario::local_var(checkout, builds))
+        .transpose()?;
 
     let mut targets: Vec<&Target> = Vec::new();
     for name in a.on {
@@ -117,7 +124,15 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
     for (name, value) in &params {
         env.push((scenario::param_var(name), value.clone()));
     }
-    env.extend(local.clone());
+    let build = root.join("local");
+    if let Some(var) = &local {
+        fs::create_dir_all(&build)?;
+        env.push(var.clone());
+        env.push((
+            "DISTROHOP_LOCAL_BUILD".to_string(),
+            build.to_string_lossy().into_owned(),
+        ));
+    }
 
     let names: Vec<&str> = targets.iter().map(|t| t.name.as_str()).collect();
     println!(
@@ -141,13 +156,25 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
             crate::stop(catalog, Some(&t.name))?;
         }
     }
+    let unbuilt = match &local {
+        Some(_) => local_build(&scenario_dir, &env, &root, &build).err(),
+        None => None,
+    };
     let mut rows = Vec::new();
     for (i, t) in targets.iter().enumerate() {
-        if interrupt::interrupted() {
-            break;
-        }
         let keep = a.keep && i + 1 == targets.len();
-        let row = one_target(catalog, t, &scenario_dir, &env, &root, keep)?;
+        let row = match &unbuilt {
+            // No VM boots after a failed build.
+            Some(why) => Row {
+                target: t.name.clone(),
+                pass: false,
+                took: Duration::ZERO,
+                reason: why.clone(),
+                dir: build.clone(),
+            },
+            None if interrupt::interrupted() => break,
+            None => one_target(catalog, t, &scenario_dir, &env, &root, keep)?,
+        };
         println!(
             "{}: {} in {}: {}",
             t.name,
@@ -162,7 +189,7 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
     print!("\n{table}");
     fs::write(root.join("summary.txt"), &table)?;
     interrupt::check()?;
-    if a.keep {
+    if a.keep && unbuilt.is_none() {
         let last = targets.last().map(|t| t.name.as_str()).unwrap_or("");
         println!("{last} is still running (--keep); `distrohop stop {last}` when done");
     }
@@ -189,6 +216,48 @@ fn run_dir() -> Result<PathBuf> {
         }
     }
     unreachable!()
+}
+
+/// `--local`: the scenario's `local-build`, once, into `out` (the contract is in
+/// [`crate::scenario`]). On failure, prints the end of its `build.log` and returns
+/// the reason every target fails with.
+fn local_build(
+    scenario_dir: &Path,
+    env: &[(String, String)],
+    root: &Path,
+    out: &Path,
+) -> Result<(), String> {
+    let t0 = Instant::now();
+    let ran = scenario::run_script(
+        &scenario_dir.join("local-build"),
+        out,
+        env,
+        &root.join("local-build.log"),
+        "  local-build | ",
+        Duration::MAX,
+    );
+    let (built, said) = match &ran {
+        Ok(o) => scenario::verdict(Ok(o), &[]),
+        Err(_) if interrupt::interrupted() => (false, "interrupted".to_string()),
+        Err(e) => (false, format!("it did not run: {e:#}")),
+    };
+    println!(
+        "local build: {} in {}: {said}",
+        if built { "OK" } else { "FAIL" },
+        clock(t0.elapsed())
+    );
+    if built {
+        return Ok(());
+    }
+    let log = out.join("build.log");
+    if let Ok(text) = fs::read_to_string(&log) {
+        let lines: Vec<&str> = text.lines().collect();
+        println!("the end of {}:", log.display());
+        for line in &lines[lines.len().saturating_sub(20)..] {
+            println!("  {line}");
+        }
+    }
+    Err(format!("the local build failed: {said}"))
 }
 
 fn host_input() -> Result<String> {

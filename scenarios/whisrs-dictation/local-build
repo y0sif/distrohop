@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# local-build CHECKOUT OUT: builds a whisrs checkout as its release does, for `distrohop test
-# whisrs-dictation --local`, and packs the tarball install.sh downloads.
+# local-build: builds the whisrs checkout DISTROHOP_LOCAL as its release does, for `distrohop
+# test whisrs-dictation --local`, and packs the tarball install.sh downloads into
+# DISTROHOP_LOCAL_BUILD. distrohop runs it once, before any VM (the contract: src/scenario.rs).
 #
 # The build runs in rootless podman on builder.Containerfile (ubuntu:24.04, release.yml's
 # runner): release.yml's `cargo build --release` (default features, GGML_NATIVE=OFF) with -j 4,
@@ -9,37 +10,47 @@
 # of the same checkout only redoes what changed, and another checkout's rebuilds whisrs's own
 # packages, not its dependencies. The tarball has release.yml's layout (whisrs, whisrsd, README.md,
 # LICENSE, contrib/), contrib/ as a clone of the tree would have it: tracked and untracked
-# files, no ignored ones. OUT gets the tarball, the checkout's install.sh, `tag` (the release
-# tag `local-curl` answers), binaries.sha256, build.log, and build.txt: the commit, dirty or
-# not, the toolchain, the build times.
+# files, no ignored ones. The build directory gets the tarball, the checkout's install.sh, `tag`
+# (the release tag `local-curl` answers), binaries.sha256, build.log, and build.txt: the commit,
+# dirty or not, the toolchain, the build times. The last stdout line says what was built, or why
+# not.
 set -euo pipefail
 
-src=$1
-out=$2
+src=$DISTROHOP_LOCAL
+out=$DISTROHOP_LOCAL_BUILD
 here=$(cd "$(dirname "$0")" && pwd)
 cache=$DISTROHOP_CACHE/build
 artifact=whisrs-linux-x86_64.tar.gz
 name=distrohop-whisrs-build
 log=$out/build.log
-mkdir -p "$out" "$cache/registry" "$cache/git" "$cache/target" "$cache/context"
-: > "$log"
 
 say() { printf '%s\n' "$*" >&2; }
+# Why it did not build: the reason, on stdout.
 die() {
-  say "local build: $*; the end of $log:"
-  tail -n 20 "$log" >&2
+  printf '%s\n' "$*"
   exit 1
 }
+
+# The checkout, before anything runs: the top of a whisrs repository of its own.
+top=$(git -C "$src" rev-parse --show-toplevel 2>/dev/null) || die "$src is not a git checkout"
+[ "$top" = "$src" ] || die "$src is not the top of a checkout: its repository's top is $top"
+[ -f "$src/install.sh" ] || die "$src has no install.sh: not a whisrs checkout"
+awk '/^\[/ { p = ($0 == "[package]") } p && /^name *= *"whisrs" *$/ { f = 1 } END { exit !f }' \
+  "$src/Cargo.toml" 2>/dev/null || die "$src has no Cargo package named whisrs: not a whisrs checkout"
+case $src in *:*) die "$src has a ':' in its path, which podman cannot mount" ;; esac
+
+mkdir -p "$out" "$cache/registry" "$cache/git" "$cache/target" "$cache/context"
+: > "$log"
 # A scenario has no session bus (`isolate`), so no systemd cgroups either.
 pm() { podman --cgroup-manager=cgroupfs "$@"; }
 # The build container goes with this script, however it ends.
 trap 'pm rm -f -t 0 "$name" >/dev/null 2>&1 || true' EXIT
 pm rm -f -t 0 "$name" >/dev/null 2>&1 || true
 
-git -C "$src" rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "$src is not a git checkout"
 commit=$(git -C "$src" rev-parse HEAD)
-# No optional locks: nothing is written to the checkout, not even its index.
-changes=$(git -C "$src" --no-optional-locks status --porcelain)
+# No optional locks: nothing is written to the checkout, not even its index. Untracked files
+# count whatever the user's status.showUntrackedFiles says.
+changes=$(git -C "$src" --no-optional-locks status --porcelain --untracked-files=normal)
 tag=local-${commit:0:12}
 [ -z "$changes" ] || tag=$tag-dirty
 
@@ -47,7 +58,7 @@ image=localhost/distrohop-whisrs-builder:$(sha256sum < "$here/builder.Containerf
 if ! pm image exists "$image"; then
   say "building the builder image $image (once)"
   pm build -t "$image" -f "$here/builder.Containerfile" "$cache/context" >> "$log" 2>&1 ||
-    die "building the builder image failed"
+    die "building the builder image $image failed"
 fi
 
 in_builder() {
@@ -69,11 +80,13 @@ if [ "$(cat "$last" 2>/dev/null)" != "$src" ]; then
   in_builder cargo clean --release --workspace >> "$log" 2>&1 || die "cargo clean failed"
   cleaned="yes, the cache last built $(cat "$last" 2>/dev/null || echo nothing)"
 fi
+# Recorded before the build: one that fails or is stopped half way leaves this checkout's
+# artifacts, so the next build of another one must clean them.
+printf '%s\n' "$src" > "$last"
 say "cargo build --release -j 4 of $src at ${commit:0:12}${changes:+ (dirty)}"
 t0=$SECONDS
 in_builder cargo build --release -j 4 >> "$log" 2>&1 || die "cargo build failed"
 cargo_secs=$((SECONDS - t0))
-printf '%s\n' "$src" > "$last"
 if [ -f "$src/scripts/check-cpu-baseline.sh" ]; then
   in_builder bash scripts/check-cpu-baseline.sh /target/release/whisrsd /target/release/whisrs \
     >> "$log" 2>&1 || die "the CPU baseline check failed"
@@ -109,4 +122,4 @@ printf '%s\n' "$tag" > "$out/tag"
   echo "tarball   $(cd "$out" && sha256sum "$artifact")"
   sed 's/^/binary    /' "$out/binaries.sha256"
 } > "$out/build.txt"
-say "built $tag (whisrs -V: $(tail -1 <<<"$versions")) in ${cargo_secs} s of cargo, $SECONDS s in all"
+echo "built $tag (whisrs -V: $(tail -1 <<<"$versions")) in ${cargo_secs} s of cargo, $SECONDS s in all"

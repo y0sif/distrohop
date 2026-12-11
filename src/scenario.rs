@@ -11,6 +11,9 @@
 //!   allowed values when it has a fixed set (`auto|uinput`), what it does.
 //!   `--param name=value` sets one; a name not listed, or a value not allowed, is
 //!   refused before any VM starts.
+//! - `local-build`, optional: a host-side executable (a `#!` script) that builds the
+//!   app from a checkout. Only a scenario with one takes `--local`; on another,
+//!   `--local` is refused before any VM starts.
 //! - the data files it uses, next to `run`.
 //!
 //! The runner copies the directory into the run's artifacts and runs `run` from the
@@ -22,12 +25,21 @@
 //! `DISTROHOP_ARTIFACTS` (where its evidence goes: the target's directory in the
 //! run's), `DISTROHOP_CACHE` (a host cache of its own, kept across runs),
 //! `DISTROHOP_PARAM_<NAME>` for every param, given or default (name upper-cased, `-`
-//! as `_`), and with `--local`, `DISTROHOP_LOCAL`: the checkout to install instead
-//! of the release, an absolute path ([`local_var`]). How to build and install it is
-//! the scenario's; one that cannot should fail. Nothing in it reaches the user's
-//! desktop: no X or Wayland display, sound server, session bus or tmux ([`isolate`]).
-//! It runs in its own process group, stopped as a whole when it ends, times out or
-//! the test is interrupted.
+//! as `_`), and with `--local`, `DISTROHOP_LOCAL` (the checkout, an absolute path:
+//! [`local_var`]) and `DISTROHOP_LOCAL_BUILD` (the build: `local/` in the run's
+//! directory). Nothing in it reaches the user's desktop: no X or Wayland display,
+//! sound server, session bus or tmux ([`isolate`]). It runs in its own process
+//! group, stopped as a whole when it ends, times out or the test is interrupted.
+//!
+//! With `--local`, the runner runs `local-build` once, before the first target and
+//! with no VM up, in the same way and environment as `run` but without the target's
+//! variables and with no time limit, from `DISTROHOP_LOCAL_BUILD` (new and empty),
+//! its output saved in `local-build.log` in the run's directory. It builds
+//! `DISTROHOP_LOCAL` into `DISTROHOP_LOCAL_BUILD`, the build's own log in `build.log`
+//! there, and exits 0 when it built; its last non-empty stdout line says what it
+//! built or why it could not. When it fails, the end of `build.log` is printed, no
+//! VM starts and every target fails with its reason. `run` then installs from
+//! `DISTROHOP_LOCAL_BUILD` only.
 //!
 //! Whatever the script says, a run fails when the host's input devices changed
 //! while it ran: a guest's virtual keyboard must never reach the host.
@@ -152,8 +164,12 @@ pub fn param_var(name: &str) -> String {
 }
 
 /// `DISTROHOP_LOCAL` and its value for `--local`: the checkout as an absolute path
-/// (the script runs elsewhere), refused before any VM starts unless it is a directory.
-pub fn local_var(checkout: &Path) -> Result<(String, String)> {
+/// (the script runs elsewhere), refused before any VM starts unless the scenario
+/// `builds` (it has a `local-build`) and the checkout is a directory.
+pub fn local_var(checkout: &Path, builds: bool) -> Result<(String, String)> {
+    if !builds {
+        bail!("this scenario takes no --local: it has no local-build to build the checkout");
+    }
     let abs = std::fs::canonicalize(checkout)
         .with_context(|| format!("--local {}", checkout.display()))?;
     if !abs.is_dir() {
@@ -410,17 +426,21 @@ pub fn utc_stamp(secs: u64) -> String {
 mod tests {
     use super::*;
 
-    /// A scenario's params: the `params` file, then `--param` over its defaults.
-    /// Each row: the file, the given params, and the env it must give or the error.
+    /// What a scenario takes from the command line, refused before any VM starts when
+    /// it does not take it: the `params` file, then `--param` over its defaults, and
+    /// `--local`. Each row: the file, the given params, `--local` (the checkout, and
+    /// whether the scenario has a `local-build`), and the env it must give or the error.
     #[test]
-    fn scenario_params() {
+    fn scenario_inputs() {
         let file = "# name default what\nbackend auto auto|uinput the typing backend\nre-login false reboot\n";
         type Env<'a> = Result<Vec<(&'a str, &'a str)>, &'a str>;
-        let rows: Vec<(&str, &str, Vec<&str>, Env)> = vec![
+        type Local<'a> = Option<(&'a str, bool)>;
+        let rows: Vec<(&str, &str, Vec<&str>, Local, Env)> = vec![
             (
                 "defaults",
                 file,
                 vec![],
+                None,
                 Ok(vec![
                     ("DISTROHOP_PARAM_BACKEND", "auto"),
                     ("DISTROHOP_PARAM_RE_LOGIN", "false"),
@@ -430,6 +450,7 @@ mod tests {
                 "one given, value with '='",
                 file,
                 vec!["re-login=a=b"],
+                None,
                 Ok(vec![
                     ("DISTROHOP_PARAM_BACKEND", "auto"),
                     ("DISTROHOP_PARAM_RE_LOGIN", "a=b"),
@@ -439,6 +460,7 @@ mod tests {
                 "empty value",
                 file,
                 vec!["re-login="],
+                None,
                 Ok(vec![
                     ("DISTROHOP_PARAM_BACKEND", "auto"),
                     ("DISTROHOP_PARAM_RE_LOGIN", ""),
@@ -448,6 +470,7 @@ mod tests {
                 "an allowed value",
                 file,
                 vec!["backend=uinput"],
+                None,
                 Ok(vec![
                     ("DISTROHOP_PARAM_BACKEND", "uinput"),
                     ("DISTROHOP_PARAM_RE_LOGIN", "false"),
@@ -457,45 +480,82 @@ mod tests {
                 "a value not allowed",
                 file,
                 vec!["backend=bogus"],
+                None,
                 Err("takes auto or uinput, not \"bogus\""),
             ),
             (
                 "a default not allowed",
                 "backend x auto|uinput the typing backend\n",
                 vec![],
+                None,
                 Err("not one of auto|uinput"),
             ),
-            ("no '='", file, vec!["backend"], Err("name=value")),
+            ("no '='", file, vec!["backend"], None, Err("name=value")),
             (
                 "unknown",
                 file,
                 vec!["mode=x"],
+                None,
                 Err("its params: backend, re-login"),
             ),
             (
                 "given twice",
                 file,
                 vec!["re-login=a", "re-login=b"],
+                None,
                 Err("given twice"),
             ),
-            ("no params file", "", vec!["x=1"], Err("takes no params")),
+            (
+                "no params file",
+                "",
+                vec!["x=1"],
+                None,
+                Err("takes no params"),
+            ),
             (
                 "no default",
                 "backend\n",
                 vec![],
+                None,
                 Err("a name and a default"),
             ),
             (
                 "bad name",
                 "Backend auto\n",
                 vec![],
+                None,
                 Err("not a param name"),
             ),
-            ("listed twice", "a 1\na 2\n", vec![], Err("listed twice")),
+            (
+                "listed twice",
+                "a 1\na 2\n",
+                vec![],
+                None,
+                Err("listed twice"),
+            ),
+            (
+                "--local, not a directory",
+                file,
+                vec![],
+                Some(("Cargo.toml", true)),
+                Err("not a directory"),
+            ),
+            (
+                "--local, the scenario has no local-build",
+                file,
+                vec![],
+                Some(("scenarios", false)),
+                Err("takes no --local"),
+            ),
         ];
-        for (row, text, given, want) in rows {
+        for (row, text, given, local, want) in rows {
             let given: Vec<String> = given.into_iter().map(String::from).collect();
-            let got = parse_params(text).and_then(|d| resolve_params(&d, &given));
+            let got = parse_params(text)
+                .and_then(|d| resolve_params(&d, &given))
+                .and_then(|env| match local {
+                    Some((checkout, builds)) => local_var(Path::new(checkout), builds).map(|_| env),
+                    None => Ok(env),
+                });
             match (want, got) {
                 (Ok(want), Ok(got)) => {
                     let got: Vec<(String, String)> =
@@ -682,7 +742,7 @@ mod tests {
         ]
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .to_vec();
-        env.push(local_var(Path::new("scenarios")).unwrap());
+        env.push(local_var(Path::new("scenarios"), true).unwrap());
         let second = Duration::from_secs(1);
         let rows = [
             (
@@ -725,7 +785,7 @@ echo "$r"
             (
                 "the --local checkout, absolute: the script runs in another directory",
                 r#"case $DISTROHOP_LOCAL in
-/*) [ -f "$DISTROHOP_LOCAL/whisrs-dictation/run" ] && echo "checkout at $DISTROHOP_LOCAL" ;;
+/*) [ -d "$DISTROHOP_LOCAL" ] && echo "checkout at $DISTROHOP_LOCAL" ;;
 *) echo "relative: $DISTROHOP_LOCAL" ;;
 esac
 "#,

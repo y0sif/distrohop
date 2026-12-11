@@ -2,8 +2,9 @@
 # curl in the guest, first on PATH for the one install command of a `--local` run (see `run`).
 # It answers the README one-liner's request for install.sh and install.sh's two release
 # requests (the latest tag, the tarball) from the files copied in next to it, so the checkout's
-# own install.sh runs unchanged and installs the local build. Any other request goes to the
-# real curl. Each one is logged in curl.log there.
+# own install.sh runs unchanged and installs the local build. Any other request for the whisrs
+# repository or its Pages site fails as a 404 would (exit 22): a --local install must not get
+# the real release. Any other request goes to the real curl. Each one is logged in curl.log there.
 dir=$(cd "$(dirname "$0")/.." && pwd)
 tag=$(cat "$dir/tag")
 repo=https://github.com/y0sif/whisrs
@@ -41,6 +42,13 @@ case $url in
       echo "curl: (22) The requested URL returned error: 404" >&2
       exit 22
     fi
+    ;;
+  *://github.com/y0sif/whisrs | *://github.com/y0sif/whisrs/* | \
+    *://api.github.com/repos/y0sif/whisrs | *://api.github.com/repos/y0sif/whisrs/* | \
+    *://raw.githubusercontent.com/y0sif/whisrs/* | *://y0sif.github.io/whisrs | *://y0sif.github.io/whisrs/*)
+    log "404: not served by the --local shim, and not passed to the real whisrs"
+    echo "curl: (22) The requested URL returned error: 404: $url (not served by distrohop's --local shim)" >&2
+    exit 22
     ;;
   *)
     log "passed to /usr/bin/curl"
