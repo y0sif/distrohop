@@ -176,7 +176,10 @@ impl Tty {
     fn tmux(&self) -> Command {
         let mut cmd = Command::new("tmux");
         // -f /dev/null: none of the user's tmux config; TMUX unset: never their server.
+        // TMUX_TMPDIR unset: the same socket from a scenario (which has its own) and
+        // from the runner or `stop`.
         cmd.env_remove("TMUX")
+            .env_remove("TMUX_TMPDIR")
             .args(["-L", &self.socket, "-f", "/dev/null"])
             .stdin(Stdio::null())
             // As virsh: the cleanup after a Ctrl+C closes the terminal.

@@ -52,10 +52,6 @@ cargo fmt --check
   the initramfs for the base image's kernel.
 - Ubuntu disk recipe: boot the base once before sealing (cloud-init installs snaps on first
   boot), disable systemd-networkd, mark gnome-initial-setup done for the test user.
-- Ubuntu recipe, no updater at boot (a base boots the same on day 30 as on day 1): apt-daily and
-  apt-daily-upgrade timers disabled, unattended-upgrades off in `20auto-upgrades`, snap refreshes
-  held with no end (a first-boot unit), update-notifier hidden for the test user.
+- Ubuntu recipe: no updater runs at boot; how, in `recipes/ubuntu-gnome/user-data.in`.
 - GNOME blanks and locks after 5 min idle: turn it off per run in the overlay.
-- A keyboard that appears while GNOME Shell 46 starts (an app's uinput keyboard at login) can
-  stall it before its first frame, screen dark and input lost, until that keyboard is gone. Cold
-  and warm restarts alike; `desktop::wait_ready` wakes it with a VT switch.
+- GNOME Shell 46 can stall dark at start when a keyboard appears: see `wake` in `src/desktop.rs`.

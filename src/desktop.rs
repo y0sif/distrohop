@@ -224,7 +224,10 @@ pub fn wait_ready(
                     on_screen = wait_frame(&domain, scratch, started)?;
                     woken = on_screen.is_some();
                 }
-                Err(e) => eprintln!("warning: waking the dark screen failed: {e:#}"),
+                Err(e) => {
+                    interrupt::check()?;
+                    eprintln!("warning: waking the dark screen failed: {e:#}");
+                }
             }
         }
         if on_screen.is_none() {
@@ -236,6 +239,7 @@ pub fn wait_ready(
     if !d.per_run.is_empty()
         && let Err(e) = ssh.output(d.per_run)
     {
+        interrupt::check()?;
         eprintln!("warning: per-run desktop settings failed: {e:#}");
     }
     Ok(Ready {

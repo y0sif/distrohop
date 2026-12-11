@@ -379,13 +379,20 @@ impl Drop for Passt {
     }
 }
 
-/// Stops the passt `pidfile` names, if it still runs, and waits until it is gone.
-fn kill_passt(pidfile: &Path) {
+/// Stops a passt distrohop started for `domain` that outlived its start (killed
+/// before the domain started, nothing else ends it); `true` when one ran.
+pub fn stop_passt(domain: &str) -> Result<bool> {
+    Ok(kill_passt(&net_socket(domain)?.with_extension("pid")))
+}
+
+/// Stops the passt `pidfile` names, if it still runs, and waits until it is gone;
+/// `true` when it ran.
+fn kill_passt(pidfile: &Path) -> bool {
     let Some(pid) = fs::read_to_string(pidfile)
         .ok()
         .and_then(|s| s.trim().parse::<libc::pid_t>().ok())
     else {
-        return;
+        return false;
     };
     // This domain's passt: its command line names the pidfile (a stale pid may be reused).
     let mine = pidfile.to_string_lossy().into_owned();
@@ -394,7 +401,8 @@ fn kill_passt(pidfile: &Path) {
             && fs::read(format!("/proc/{pid}/cmdline"))
                 .is_ok_and(|c| String::from_utf8_lossy(&c).contains(mine.as_str()))
     };
-    if alive() {
+    let ran = alive();
+    if ran {
         // SAFETY: kill(2) on a pid just checked to be a passt.
         unsafe { libc::kill(pid, libc::SIGTERM) };
         let t0 = Instant::now();
@@ -403,6 +411,7 @@ fn kill_passt(pidfile: &Path) {
         }
     }
     let _ = fs::remove_file(pidfile);
+    ran
 }
 
 /// Each element `<tag ...>` in `xml`: from its `<` to the end of the element.
@@ -450,6 +459,29 @@ fn attrs<'a>(elem: &'a str, name: &str) -> Vec<&'a str> {
         }
     }
     values
+}
+
+/// A `-netdev` value that connects, as a client, to a passt's unix socket
+/// ([`net_socket`]): no inet address, no listening socket. `,,` is a comma.
+fn is_passt_netdev(v: &str) -> bool {
+    let v = v.replace(",,", "\0");
+    let mut opts = v.split(',');
+    let (mut unix, mut passt) = (false, false);
+    opts.next() == Some("stream")
+        && opts.all(|o| match o.split_once('=') {
+            Some(("id", _) | ("server", "off")) => true,
+            Some(("addr.type", t)) => {
+                unix = t == "unix";
+                unix
+            }
+            Some(("addr.path", p)) => {
+                passt = p.ends_with(".passt.sock");
+                passt
+            }
+            _ => false,
+        })
+        && unix
+        && passt
 }
 
 /// Checks a domain's XML (as `virsh dumpxml` prints it) against the safety rules.
@@ -504,7 +536,7 @@ pub fn check_domain(xml: &str, console: bool) -> Result<()> {
         .flat_map(|arg| attrs(arg, "value"))
         .collect();
     for pair in args.windows(2) {
-        if pair[0] == "-netdev" && !pair[1].starts_with("stream,") {
+        if pair[0] == "-netdev" && !is_passt_netdev(pair[1]) {
             bad.push(format!(
                 "a network other than distrohop's passt: -netdev {}",
                 pair[1]
@@ -738,6 +770,21 @@ mod tests {
                     "stream,id=net0,server=off,addr.type=unix,addr.path=/r/d.passt.sock",
                     "user,id=net0,hostfwd=tcp:127.0.0.1:2297-:22",
                 ),
+                false,
+                "other than distrohop's passt",
+            ),
+            (
+                "stream network listening on all interfaces",
+                good.replace(
+                    "server=off,addr.type=unix,addr.path=/r/d.passt.sock",
+                    "server=on,addr.type=inet,addr.host=0.0.0.0,addr.port=2297",
+                ),
+                false,
+                "other than distrohop's passt",
+            ),
+            (
+                "stream network to a unix socket not a passt's",
+                good.replace("/r/d.passt.sock", "/run/user/1000/other.sock"),
                 false,
                 "other than distrohop's passt",
             ),

@@ -22,7 +22,7 @@
 //! `DISTROHOP_ARTIFACTS` (where its evidence goes), `DISTROHOP_CACHE` (a host cache
 //! of its own, kept across runs) and `DISTROHOP_PARAM_<NAME>` for every param, given
 //! or default (name upper-cased, `-` as `_`). Nothing in it reaches the user's
-//! desktop: no X or Wayland display, sound server or session bus (see [`isolate`]).
+//! desktop: no X or Wayland display, sound server, session bus or tmux ([`isolate`]).
 //! It runs in its own process group, stopped as a whole when it ends, times out or
 //! the test is interrupted.
 //!
@@ -248,11 +248,15 @@ pub fn verdict(ran: Result<&Outcome, &str>, changes: &[String]) -> (bool, String
 }
 
 /// What a scenario script runs on the host must not reach the user's screen,
-/// speakers or desktop session: no display (an unset `WAYLAND_DISPLAY` means
-/// `wayland-0`), sound server or session bus, and no compositor or session to
-/// talk to. distrohop's own subcommands need none of them.
-fn isolate(cmd: &mut Command) {
+/// speakers, desktop session or tmux: no display (an unset `WAYLAND_DISPLAY` means
+/// `wayland-0`), sound server or session bus, no compositor or session to talk
+/// to, and a `TMUX_TMPDIR` of its own (tmux falls back to /tmp when it is missing).
+/// distrohop's own subcommands need none of them.
+fn isolate(cmd: &mut Command) -> Result<()> {
+    let tmux = crate::paths::runtime_dir()?.join("scenario-tmux");
+    std::fs::create_dir_all(&tmux).with_context(|| format!("creating {}", tmux.display()))?;
     for var in [
+        "TMUX",
         "DISPLAY",
         "XAUTHORITY",
         "WAYLAND_SOCKET",
@@ -277,7 +281,9 @@ fn isolate(cmd: &mut Command) {
         .env(
             "DBUS_SESSION_BUS_ADDRESS",
             "unix:path=/nonexistent/distrohop-no-bus",
-        );
+        )
+        .env("TMUX_TMPDIR", tmux);
+    Ok(())
 }
 
 /// Runs a scenario script: `env` added to its environment ([`isolate`]d), stdin
@@ -298,7 +304,7 @@ pub fn run_script(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    isolate(&mut cmd);
+    isolate(&mut cmd)?;
     let mut child = interrupt::spawn(&mut cmd)?;
     let log = Arc::new(Mutex::new(
         File::create(log).with_context(|| format!("creating {}", log.display()))?,
@@ -652,6 +658,8 @@ mod tests {
             ("PULSE_SERVER", "unix:/run/user/1000/pulse/native"),
             ("PIPEWIRE_REMOTE", "pipewire-0"),
             ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
+            ("TMUX", "/tmp/tmux-1000/default,4242,0"),
+            ("TMUX_TMPDIR", "/tmp"),
         ]
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .to_vec();
@@ -679,9 +687,11 @@ mod tests {
                 "last said: dictating",
             ),
             (
-                "no display, sound or session bus of the user's",
+                "no display, sound, session bus or tmux server of the user's",
                 r#"r=isolated
 [ -z "${DISPLAY-}" ] || r="DISPLAY=$DISPLAY"
+[ -z "${TMUX-}" ] || r="TMUX=$TMUX"
+[ -d "${TMUX_TMPDIR-}" ] && [ "$TMUX_TMPDIR" != /tmp ] || r="TMUX_TMPDIR=${TMUX_TMPDIR-}"
 for v in WAYLAND_DISPLAY PULSE_SERVER PIPEWIRE_REMOTE DBUS_SESSION_BUS_ADDRESS; do
   eval "x=\${$v-}"
   case $x in ''|wayland-1|*/run/user/1000/*|pipewire-0) r="$v=$x" ;; esac

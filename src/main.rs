@@ -472,16 +472,24 @@ fn stop(catalog: &Catalog, name: Option<&str>) -> Result<()> {
             println!("{}: stopped its install VM (bcvk)", t.name);
             stopped += 1;
         }
-        if !libvirt::is_running(&t.domain())? {
-            if name.is_some() && stopped == before {
-                println!("{} is not running", t.name);
-            }
-            continue;
+        let running = libvirt::is_running(&t.domain())?;
+        if running {
+            let t0 = Instant::now();
+            for_target(t, catalog)?.stop()?;
+            println!("{}: stopped in {}", t.name, secs(t0.elapsed()));
+            stopped += 1;
         }
-        let t0 = Instant::now();
-        for_target(t, catalog)?.stop()?;
-        println!("{}: stopped in {}", t.name, secs(t0.elapsed()));
-        stopped += 1;
+        // A passt whose domain never started (its start was killed in between).
+        for suffix in std::iter::once("").chain(BUILD_DOMAINS.map(|(s, _)| s)) {
+            let domain = format!("{}{suffix}", t.domain());
+            if libvirt::stop_passt(&domain)? {
+                println!("{}: stopped a leftover passt of {domain}", t.name);
+                stopped += 1;
+            }
+        }
+        if !running && name.is_some() && stopped == before {
+            println!("{} is not running", t.name);
+        }
     }
     if name.is_none() && stopped == 0 {
         println!("no target is running");
