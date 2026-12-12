@@ -268,8 +268,12 @@ keys Enter
 
 await 20 "setup 12/12"
 # Until the checks have run and their rows are on screen.
-for _ in $(seq 1 150); do
-  shows "looking..." || break
+t_checks=$SECONDS
+while shows "looking..."; do
+  if [ $((SECONDS - t_checks)) -ge 30 ]; then
+    screen checks
+    fail "setup: its checks never finished (\"looking...\" still on screen after 30 s; the screen is in $last_screen)"
+  fi
   sleep 0.2
 done
 screen checks

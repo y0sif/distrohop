@@ -5,8 +5,9 @@
 # The NixOS manual's UEFI install: GPT with an ext4 root, an 8 GB swap partition (a Rust
 # build from source, whisrs's Nix install, does not fit in the VM's 4 GiB without it) and a
 # 512 MB ESP, nixos-generate-config, the recipe's configuration.nix, nixos-install from the
-# ISO's own nixos channel (its packages from cache.nixos.org). `distrohop build` fills the
-# @...@ placeholders. Prints DISTROHOP-LATE-END and powers off when it all went through.
+# ISO's own nixos channel (its packages from cache.nixos.org). Prints DISTROHOP-LATE-START
+# once its checks pass (`distrohop build` fails when that does not show soon after typing),
+# then DISTROHOP-LATE-END and powers off when it all went through.
 set -Eeuo pipefail
 trap 'echo "DISTROHOP-NIXOS-""FAILED at line $LINENO"; exit 1' ERR
 export PS4='+ $(date -u +%T) '
@@ -17,11 +18,17 @@ if ! { [ -e /etc/NIXOS ] && [ -e /iso/nix-store.squashfs ] &&
   echo "DISTROHOP-NIXOS-""FAILED: not the NixOS live ISO; refusing" >&2
   exit 1
 fi
+# And only onto a blank disk: distrohop creates the install disk empty, so a partition table
+# (or any other signature) on it means this is not distrohop's install VM.
+disk=/dev/vda
+if found=$(blkid -p "$disk" 2>&1) || [ ! -b "$disk" ]; then
+  echo "DISTROHOP-NIXOS-""FAILED: $disk is not a blank disk (${found:-not a block device}); refusing" >&2
+  exit 1
+fi
 set -x
 echo "DISTROHOP-LATE-START $(date -u +%FT%TZ)"
 cat /proc/net/dev > /tmp/netdev-start.txt
 seed=$(cd "$(dirname "$0")" && pwd)
-disk=/dev/vda
 channel=/nix/var/nix/profiles/per-user/root/channels/nixos
 { nixos-version; cat "$channel/.git-revision" || true; echo; } | tee /tmp/iso.txt
 

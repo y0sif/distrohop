@@ -122,6 +122,13 @@ autoinstall:
       install -d -o @USER@ -g @USER@ -m 0755 /home/@USER@/.config/autostart
       printf '[Desktop Entry]\nHidden=true\n' > /home/@USER@/.config/autostart/update-notifier.desktop
       chown @USER@:@USER@ /home/@USER@/.config/autostart/update-notifier.desktop
+      # The new-release prompt also comes from root's login message: once the base is a day
+      # old, each run's first ssh login (pam_motd) checks again and rewrites the stamp below,
+      # and the session's update-notifier-release.path opens check-new-release-gtk: an
+      # upgrade dialog, or a crash report when it crashes. Prompt=never: no check, no prompt.
+      sed -i 's/^Prompt=.*/Prompt=never/' /etc/update-manager/release-upgrades
+      grep -qx 'Prompt=never' /etc/update-manager/release-upgrades
+      rm -f /var/lib/ubuntu-release-upgrader/release-upgrade-available
       for p in ubuntu-desktop-minimal gdm3 gnome-shell openssh-server network-manager cloud-init; do
         [ "$(dpkg-query -W -f '${db:Status-Status}' "$p")" = installed ]
       done

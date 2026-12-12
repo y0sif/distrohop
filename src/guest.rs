@@ -169,6 +169,49 @@ pub fn key(t: &Target, keys: &[String]) -> Result<()> {
     libvirt::run(&args).map(drop)
 }
 
+/// tmux on the private server `socket` (`distrohop-...`), never the user's own.
+pub fn tmux(socket: &str) -> Command {
+    let mut cmd = Command::new("tmux");
+    // -f /dev/null: none of the user's tmux config; TMUX unset: never their server.
+    // TMUX_TMPDIR unset: the same socket from a scenario (which has its own) and
+    // from the runner or `stop`.
+    cmd.env_remove("TMUX")
+        .env_remove("TMUX_TMPDIR")
+        .args(["-L", socket, "-f", "/dev/null"])
+        .stdin(Stdio::null())
+        // As virsh: the cleanup after a Ctrl+C closes the terminal.
+        .process_group(0);
+    cmd
+}
+
+/// Runs a tmux command on the private server `socket`; its stdout, or fails with its stderr.
+pub fn tmux_run(socket: &str, args: &[&str]) -> Result<String> {
+    let out = tmux(socket)
+        .args(args)
+        .output()
+        .context("running tmux (is it installed?)")?;
+    if !out.status.success() {
+        bail!(
+            "tmux {}: {}",
+            args.first().unwrap_or(&""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Kills the private tmux server `socket` and removes its socket, which tmux leaves
+/// behind.
+pub fn tmux_kill(socket: &str) -> Result<()> {
+    let path = tmux_run(socket, &["display-message", "-p", "#{socket_path}"])?;
+    tmux_run(socket, &["kill-server"])?;
+    let path = path.trim();
+    if !path.is_empty() {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(())
+}
+
 /// The interactive terminal of a target: `ssh -tt` in a private tmux server.
 pub struct Tty {
     socket: String,
@@ -183,38 +226,12 @@ impl Tty {
         }
     }
 
-    fn tmux(&self) -> Command {
-        let mut cmd = Command::new("tmux");
-        // -f /dev/null: none of the user's tmux config; TMUX unset: never their server.
-        // TMUX_TMPDIR unset: the same socket from a scenario (which has its own) and
-        // from the runner or `stop`.
-        cmd.env_remove("TMUX")
-            .env_remove("TMUX_TMPDIR")
-            .args(["-L", &self.socket, "-f", "/dev/null"])
-            .stdin(Stdio::null())
-            // As virsh: the cleanup after a Ctrl+C closes the terminal.
-            .process_group(0);
-        cmd
-    }
-
     fn run(&self, args: &[&str]) -> Result<String> {
-        let out = self
-            .tmux()
-            .args(args)
-            .output()
-            .context("running tmux (is it installed?)")?;
-        if !out.status.success() {
-            bail!(
-                "tmux {}: {}",
-                args.first().unwrap_or(&""),
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        tmux_run(&self.socket, args)
     }
 
     pub fn running(&self) -> bool {
-        self.tmux()
+        tmux(&self.socket)
             .args(["has-session", "-t", TTY_SESSION])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -371,17 +388,11 @@ impl Tty {
         }
     }
 
-    /// Kills the private tmux server and removes its socket, which tmux leaves
-    /// behind; `true` when one was running.
+    /// Kills the private tmux server ([`tmux_kill`]); `true` when one was running.
     pub fn stop(&self) -> Result<bool> {
         let was = self.running();
         if was {
-            let socket = self.run(&["display-message", "-p", "#{socket_path}"])?;
-            self.run(&["kill-server"])?;
-            let socket = socket.trim();
-            if !socket.is_empty() {
-                let _ = std::fs::remove_file(socket);
-            }
+            tmux_kill(&self.socket)?;
         }
         Ok(was)
     }

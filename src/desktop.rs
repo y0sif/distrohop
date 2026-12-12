@@ -334,3 +334,24 @@ fn wait_frame(domain: &str, scratch: &Path, started: Instant) -> Result<Option<D
     let _ = std::fs::remove_file(&file);
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pattern matches the main process's name, or the kernel's 15-byte comm of
+    /// NixOS's `.<name>-wrapped`, dots escaped: one row per desktop.
+    #[test]
+    fn process_pattern_matches_the_wrapped_comm() {
+        let rows = [
+            ("gnome", "gnome-shell|\\.gnome-shell-wr"),
+            ("sway", "sway|\\.sway-wrapped"),
+            ("cinnamon", "cinnamon|\\.cinnamon-wrapp"),
+        ];
+        assert_eq!(rows.len(), DESKTOPS.len(), "one row per desktop");
+        for (name, want) in rows {
+            let d = lookup(name).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            assert_eq!(d.process_pattern(), want, "{name}");
+        }
+    }
+}

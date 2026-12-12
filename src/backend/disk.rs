@@ -9,7 +9,6 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -19,16 +18,19 @@ use anyhow::{Context, Result, bail};
 use super::sealed::{BuildDomain, QEMU_IMG, Sealed, need, run_tool};
 use super::{Backend, BaseState, Booted, human_bytes};
 use crate::desktop::{self, secs};
-use crate::interrupt;
 use crate::libvirt::{self, DomainSpec, KernelBoot};
 use crate::ssh::{Reply, Ssh, sh_quote};
 use crate::targets::{Catalog, DiskSpec, Installer, Target};
+use crate::{guest, interrupt};
 use crate::{onevm, paths};
 
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(120 * 60);
 const SSH_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// From the install VM's start to the shell prompt a [`Typed`] command waits for.
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// From typing a [`Typed`] command to its `started` marker on the console; a few seconds
+/// when the console took the line.
+const STARTED_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 
 /// Installer specifics.
 struct InstallerKind {
@@ -73,6 +75,9 @@ struct Typed {
     prompt: &'static str,
     /// Typed, then Enter.
     line: &'static str,
+    /// Starts a console line once the command has started the install: a line the
+    /// console lost would otherwise idle until [`INSTALL_TIMEOUT`].
+    started: &'static str,
 }
 
 /// How the installer gets the recipe's files.
@@ -174,6 +179,7 @@ fn installer(kind: Installer) -> InstallerKind {
                 line: "sudo mkdir -p /run/distrohop && \
                        sudo mount -o ro /dev/disk/by-label/DISTROHOP /run/distrohop && \
                        sudo -i bash /run/distrohop/install.sh || echo DISTROHOP-NIXOS-\"\"FAILED: the typed command",
+                started: "DISTROHOP-LATE-START",
             }),
             failed_marker: "DISTROHOP-NIXOS-FAILED",
             done_marker: "DISTROHOP-LATE-END",
@@ -250,7 +256,8 @@ impl<'a> Disk<'a> {
     }
 
     /// The install seed: the recipe's files with their placeholders filled, on a
-    /// CIDATA ISO ([`Seed::Cidata`]) or in a cpio for the initrd ([`Seed::Initrd`]).
+    /// CIDATA ISO ([`Seed::Cidata`]), in a cpio for the initrd ([`Seed::Initrd`]), or
+    /// on a CD labelled [`SEED_LABEL`] ([`Seed::Cd`]).
     fn make_seed(&self, public_key: &str, kind: &InstallerKind) -> Result<PathBuf> {
         let b = &self.base.dirs.build;
         let hash = password_hash(&self.target().password)?;
@@ -425,6 +432,8 @@ impl<'a> Disk<'a> {
         ));
         let mut rounds = 0u32;
         let mut to_type = kind.typed.as_ref();
+        // The typed command and when it was typed, until its `started` marker shows.
+        let mut to_start: Option<(&Typed, Instant)> = None;
         loop {
             interrupt::sleep(Duration::from_secs(10))?;
             if !libvirt::is_running(&name)? {
@@ -438,6 +447,7 @@ impl<'a> Disk<'a> {
                     self.base
                         .log("typed the install command on the serial console");
                     to_type = None;
+                    to_start = Some((typed, Instant::now()));
                 } else if t0.elapsed() > PROMPT_TIMEOUT {
                     self.base.shot(&name, "install-noprompt.png");
                     bail!(
@@ -453,6 +463,21 @@ impl<'a> Disk<'a> {
                     "the unattended install failed; see {} and logs/install-failed.png",
                     console_log.display()
                 );
+            }
+            if let Some((typed, at)) = to_start {
+                if marker_line(&console, typed.started) {
+                    to_start = None;
+                } else if at.elapsed() > STARTED_TIMEOUT {
+                    self.base.shot(&name, "install-notstarted.png");
+                    bail!(
+                        "the install did not start: no {} on the installer's serial console {} \
+                         after the install command was typed there (the console lost the line?); \
+                         see {} and logs/install-notstarted.png",
+                        typed.started,
+                        secs(STARTED_TIMEOUT),
+                        console_log.display()
+                    );
+                }
             }
             rounds += 1;
             if rounds.is_multiple_of(12) {
@@ -470,12 +495,8 @@ impl<'a> Disk<'a> {
         }
         let took = t0.elapsed();
         guard.done()?;
-        // The marker as the command printed it, not the installer's echo of the command.
         let console = String::from_utf8_lossy(&fs::read(&console_log)?).into_owned();
-        if !console
-            .lines()
-            .any(|l| l.trim_start().starts_with(kind.done_marker))
-        {
+        if !marker_line(&console, kind.done_marker) {
             bail!(
                 "the install VM stopped before the install's last step; see {}",
                 console_log.display()
@@ -621,57 +642,55 @@ impl Backend for Disk<'_> {
     }
 }
 
-/// Types `line` and Enter on a running domain's serial console: `virsh console` in a
-/// private tmux server (`tmux -L socket`, no config file), never the user's own; the
-/// server is gone when this returns.
+/// Types `line` and Enter on a running domain's serial console: `virsh console` in the
+/// private tmux server `socket` ([`guest::tmux`]); the server is gone when this returns.
 fn type_on_serial(domain: &str, socket: &str, line: &str) -> Result<()> {
     need(&["tmux"])?;
-    let tmux = || {
-        let mut cmd = Command::new("tmux");
-        cmd.env_remove("TMUX")
-            .env_remove("TMUX_TMPDIR")
-            .args(["-L", socket, "-f", "/dev/null"])
-            .process_group(0);
-        cmd
-    };
-    run_tool(
-        tmux()
-            .args(["new-session", "-d", "-s", "serial", "-x", "200", "-y", "50"])
-            .args(["virsh", "-c", libvirt::URI, "console", "--force", domain]),
-    )?;
+    let tmux = |args: &[&str]| guest::tmux_run(socket, args);
+    // LC_ALL=C: virsh's messages in English, the one this waits for too.
+    tmux(&[
+        "new-session",
+        "-d",
+        "-s",
+        "serial",
+        "-x",
+        "200",
+        "-y",
+        "50",
+        "env",
+        "LC_ALL=C",
+        "virsh",
+        "-c",
+        libvirt::URI,
+        "console",
+        "--force",
+        domain,
+    ])?;
     let typed = (|| {
         // virsh prints its escape character once it holds the console.
         let t0 = Instant::now();
-        loop {
-            let out = tmux()
-                .args(["capture-pane", "-p", "-t", "serial"])
-                .stdin(Stdio::null())
-                .output()?;
-            if String::from_utf8_lossy(&out.stdout).contains("Escape character") {
-                break;
-            }
+        while !tmux(&["capture-pane", "-p", "-t", "serial"])
+            .with_context(|| format!("`virsh console {domain}` ended before it connected"))?
+            .contains("Escape character")
+        {
             if t0.elapsed() > Duration::from_secs(30) {
                 bail!("`virsh console {domain}` did not connect in 30 s");
             }
             interrupt::sleep(Duration::from_millis(200))?;
         }
-        run_tool(tmux().args(["send-keys", "-t", "serial", "-l", line]))?;
-        run_tool(tmux().args(["send-keys", "-t", "serial", "Enter"]))?;
+        tmux(&["send-keys", "-t", "serial", "-l", line])?;
+        tmux(&["send-keys", "-t", "serial", "Enter"])?;
         // Until the guest has read it.
         interrupt::sleep(Duration::from_secs(2))
     })();
-    let socket_path = tmux()
-        .args(["display-message", "-p", "#{socket_path}"])
-        .stdin(Stdio::null())
-        .output();
-    let _ = tmux().args(["kill-server"]).stdin(Stdio::null()).output();
-    if let Ok(out) = socket_path {
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !path.is_empty() {
-            let _ = fs::remove_file(path);
-        }
-    }
+    let _ = guest::tmux_kill(socket);
     typed
+}
+
+/// A console line starts with `marker`: the marker as a command printed it, not a
+/// console's echo of the command that prints it.
+fn marker_line(console: &str, marker: &str) -> bool {
+    console.lines().any(|l| l.trim_start().starts_with(marker))
 }
 
 /// The kernel, initrd and APPEND line of the `label` entry in an isolinux config.
@@ -821,6 +840,116 @@ fn sha256(path: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An isolinux entry is the lines from its `LABEL` to the next `LABEL`, keys in
+    /// any case, `KERNEL` as `LINUX`; `MENU LABEL` is not a label; an entry without
+    /// LINUX or INITRD, or no such label, is an error.
+    #[test]
+    fn isolinux_entry_reads_one_label() {
+        // From the NixOS 26.11 minimal ISO's /isolinux/isolinux.cfg, its other entries cut.
+        const NIXOS: &str = "SERIAL 0 115200
+TIMEOUT 100
+UI vesamenu.c32
+MENU TITLE NixOS
+
+DEFAULT boot
+
+LABEL boot
+MENU LABEL NixOS 26.11.2099.66c57d832198 Installer (Linux LTS)
+LINUX /boot//nix/store/11lfb72yd5l6kwdsab5v761yh2rvlf8f-linux-6.18.67/bzImage
+APPEND init=/nix/store/1ss9pmxp4iz9fsipxg7h2nhnd3w57srg-nixos-system-nixos-26.11.2099.66c57d832198/init nohibernate root=fstab loglevel=4 lsm=landlock,yama,bpf
+INITRD /boot//nix/store/a3vqkrl2c66nzlj6f6j43f6l6i34rqzh-initrd-linux-6.18.67/initrd
+
+
+LABEL boot-latest_kernel
+MENU LABEL NixOS 26.11.2099.66c57d832198 Installer (Linux 7.3.8)
+LINUX /boot//nix/store/j6mgx8xys7yvsnmr46k9hipcygfy3s9v-linux-7.3.8/bzImage
+APPEND init=/nix/store/f8a9dxpdwpjrz9ks1amzvk10yxn651ad-nixos-system-nixos-26.11.2099.66c57d832198/init root=fstab loglevel=4 lsm=landlock,yama,bpf
+INITRD /boot//nix/store/l6hakqyz0gs66076b0g34404s7axii2v-initrd-linux-7.3.8/initrd
+
+MENU BEGIN Options
+MENU END
+
+LABEL memtest
+MENU LABEL Memtest86+
+LINUX /boot/memtest.bin
+APPEND
+";
+        // (row, cfg, label, kernel, initrd, append); no kernel: an error.
+        let rows = [
+            (
+                "the ISO's boot entry, before boot-latest_kernel",
+                NIXOS,
+                "boot",
+                Some("/boot//nix/store/11lfb72yd5l6kwdsab5v761yh2rvlf8f-linux-6.18.67/bzImage"),
+                "/boot//nix/store/a3vqkrl2c66nzlj6f6j43f6l6i34rqzh-initrd-linux-6.18.67/initrd",
+                "init=/nix/store/1ss9pmxp4iz9fsipxg7h2nhnd3w57srg-nixos-system-nixos-26.11.2099.66c57d832198/init \
+                 nohibernate root=fstab loglevel=4 lsm=landlock,yama,bpf",
+            ),
+            (
+                "the ISO's boot-latest_kernel entry, not boot's",
+                NIXOS,
+                "boot-latest_kernel",
+                Some("/boot//nix/store/j6mgx8xys7yvsnmr46k9hipcygfy3s9v-linux-7.3.8/bzImage"),
+                "/boot//nix/store/l6hakqyz0gs66076b0g34404s7axii2v-initrd-linux-7.3.8/initrd",
+                "init=/nix/store/f8a9dxpdwpjrz9ks1amzvk10yxn651ad-nixos-system-nixos-26.11.2099.66c57d832198/init \
+                 root=fstab loglevel=4 lsm=landlock,yama,bpf",
+            ),
+            (
+                "lowercase keys, indented",
+                "label live\n  linux /k\n  initrd /i\n  append quiet\nlabel other\n  linux /x\n",
+                "live",
+                Some("/k"),
+                "/i",
+                "quiet",
+            ),
+            (
+                "KERNEL for LINUX, no APPEND",
+                "LABEL live\nKERNEL /k\nINITRD /i\n",
+                "live",
+                Some("/k"),
+                "/i",
+                "",
+            ),
+            (
+                "no INITRD (the ISO's memtest)",
+                NIXOS,
+                "memtest",
+                None,
+                "",
+                "",
+            ),
+            (
+                "a MENU LABEL's text",
+                NIXOS,
+                "NixOS 26.11.2099.66c57d832198 Installer (Linux LTS)",
+                None,
+                "",
+                "",
+            ),
+            ("no such label", NIXOS, "boot-serial", None, "", ""),
+        ];
+        for (row, cfg, label, kernel, initrd, append) in rows {
+            let got = isolinux_entry(cfg, label);
+            match kernel {
+                Some(kernel) => {
+                    let got = got.unwrap_or_else(|e| panic!("{row}: {e:#}"));
+                    assert_eq!(
+                        got,
+                        (kernel.to_string(), initrd.to_string(), append.to_string()),
+                        "{row}"
+                    );
+                }
+                None => {
+                    let e = got.expect_err(row);
+                    assert!(
+                        e.to_string().contains(&format!("`LABEL {label}`")),
+                        "{row}: {e:#}"
+                    );
+                }
+            }
+        }
+    }
 
     /// The seed cpio reads back as newc: every header and every file's data start
     /// 4-aligned, namesize counts the NUL, each file comes back byte for byte, root
