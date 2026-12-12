@@ -33,7 +33,7 @@ use super::sealed::{Sealed, need, run_tool};
 use super::{Backend, BaseState, Booted, human_bytes};
 use crate::desktop::secs;
 use crate::interrupt;
-use crate::libvirt::{MEMORY_MIB, OVMF_VARS, VCPUS};
+use crate::libvirt::{MEMORY_MIB, OVMF_VARS, Spice, VCPUS};
 use crate::onevm;
 use crate::ssh::{Ssh, sh_quote};
 use crate::targets::{BootcSpec, Catalog, Target};
@@ -191,7 +191,7 @@ S hostnamectl set-hostname {}
 df -h /sysroot | tail -n 1
 ",
             self.base.sudo_prelude(),
-            sh_quote(&self.base.target.domain())
+            sh_quote(&self.base.target.main_domain())
         );
         let out = fb.ssh.script(&script)?;
         fs::write(self.base.dirs.logs.join("firstboot-info.txt"), &out)?;
@@ -214,7 +214,7 @@ impl Backend for Bootc<'_> {
         let image = self.build_images(&public_key)?;
         let images_took = t0.elapsed();
         onevm::ensure_alone(&[])?;
-        self.base.drop_run();
+        self.base.drop_all_runs();
         let t_install = Instant::now();
         self.install(&image)?;
         let install_took = t_install.elapsed();
@@ -237,8 +237,12 @@ impl Backend for Bootc<'_> {
         Ok(self.base.base_state())
     }
 
-    fn boot(&self, fresh: bool, console: bool) -> Result<Booted> {
-        self.base.boot(fresh, console, "a few minutes")
+    fn boot(&self, fresh: bool, spice: Spice) -> Result<Booted> {
+        self.base.boot(fresh, spice, "a few minutes")
+    }
+
+    fn drop_run(&self) {
+        self.base.drop_run();
     }
 
     fn stop(&self) -> Result<()> {

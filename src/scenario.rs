@@ -27,7 +27,9 @@
 //! `DISTROHOP_PARAM_<NAME>` for every param, given or default (name upper-cased, `-`
 //! as `_`), and with `--local`, `DISTROHOP_LOCAL` (the checkout, an absolute path:
 //! [`local_var`]) and `DISTROHOP_LOCAL_BUILD` (the build: `local/` in the run's
-//! directory). Nothing in it reaches the user's desktop: no X or Wayland display,
+//! directory). `DISTROHOP_TEST` (the scenario's name) and `DISTROHOP_SET` (the test's
+//! `--set` values) make its own distrohop calls test use, on the test's VM
+//! ([`crate::config`]). Nothing in it reaches the user's desktop: no X or Wayland display,
 //! sound server, session bus or tmux ([`isolate`]). It runs in its own process
 //! group, stopped as a whole when it ends, times out or the test is interrupted.
 //!

@@ -1,12 +1,15 @@
 # Sway (Wayland, wlroots) with greetd as the login manager. The test kit sets up
-# the autologin into it.
+# the autologin into it. spice-vdagent gives a SPICE viewer clipboard and resize: its
+# udev rule starts the daemon when the VM has the agent channel, and Sway starts the
+# session agent (Sway runs no XDG autostart).
 ARG BASE
 FROM ${BASE}
 
 RUN --mount=type=tmpfs,dst=/tmp \
     --mount=type=tmpfs,dst=/usr/lib/sysimage/cache/pacman/pkg \
     pacman -Syu --noconfirm --needed --ignore linux \
-      sway swaybg greetd polkit xorg-xwayland ttf-dejavu mesa && \
+      sway swaybg greetd polkit xorg-xwayland ttf-dejavu mesa spice-vdagent && \
     rm -rf /usr/lib/sysimage/log/* /var/log/* /var/cache/* && \
     systemctl enable greetd.service && \
-    systemctl set-default graphical.target
+    systemctl set-default graphical.target && \
+    printf 'exec spice-vdagent\n' > /etc/sway/config.d/50-spice-vdagent.conf

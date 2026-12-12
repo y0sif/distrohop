@@ -2,7 +2,8 @@
 //!
 //! A backend builds a target's base; both then run it the same way
 //! ([`sealed`]): a throwaway overlay on the sealed base, booted as one libvirt
-//! domain in `qemu:///session` named by [`Target::domain`]. What is common to any
+//! domain in `qemu:///session` named by [`Target::domain`] (the target's own, or its
+//! test VM's: [`crate::targets::Instance`]). What is common to any
 //! domain lives outside the trait: the one-VM-at-a-time check ([`crate::onevm`]), the safety check
 //! of the defined XML ([`crate::libvirt::check_domain`], run again by the caller
 //! after every boot), waiting for the desktop, screenshots.
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 
+use crate::libvirt::Spice;
 use crate::ssh::Ssh;
 use crate::targets::{BackendSpec, Catalog, Target};
 
@@ -47,11 +49,13 @@ pub trait Backend {
 
     /// Starts the target's domain and returns once it has started; the caller
     /// waits for the desktop. `fresh` first throws away all state of the last run
-    /// (a reset); otherwise the last run's disk is kept. `console` adds a SPICE
-    /// console on 127.0.0.1, else the domain has no graphics at all. The caller
-    /// has already checked that no other domain runs, and that this one is not
-    /// running unless `fresh`.
-    fn boot(&self, fresh: bool, console: bool) -> Result<Booted>;
+    /// (a reset); otherwise the last run's disk is kept. The domain has a SPICE
+    /// display on 127.0.0.1 with `spice`'s extras. The caller has already checked
+    /// that no other domain runs, and that this one is not running unless `fresh`.
+    fn boot(&self, fresh: bool, spice: Spice) -> Result<Booted>;
+
+    /// Deletes the run's disk and UEFI variables (the domain is not running).
+    fn drop_run(&self);
 
     /// Shuts the target's domain down cleanly (a hard stop after a timeout).
     fn stop(&self) -> Result<()>;

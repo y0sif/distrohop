@@ -37,6 +37,22 @@
   # The terminal distrohop opens windows with (GNOME on NixOS ships Console).
   programs.gnome-terminal.enable = true;
 
+  # spice-vdagent: clipboard and resize with a SPICE viewer. The module runs the daemon only;
+  # GNOME starts no autostart entry marked X-systemd-skip, as the agent's is.
+  services.spice-vdagentd.enable = true;
+  systemd.user.services.spice-vdagent = {
+    description = "Spice guest session agent";
+    wantedBy = [ "graphical-session.target" ];
+    partOf = [ "graphical-session.target" ];
+    after = [ "graphical-session.target" ];
+    unitConfig.ConditionPathExists = "/dev/virtio-ports/com.redhat.spice.0";
+    serviceConfig = {
+      ExecStart = "${pkgs.spice-vdagent}/bin/spice-vdagent -x";
+      Restart = "on-failure";
+      RestartSec = 2;
+    };
+  };
+
   # Sound: PipeWire with its PulseAudio server (the fake microphone is a pipewire-pulse module).
   services.pipewire = {
     enable = true;

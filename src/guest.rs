@@ -97,9 +97,10 @@ pub const MIC_FEED: &str = "distrohop-mic-feed";
 /// A fake microphone in the guest's PipeWire (through pipewire-pulse, so no extra
 /// package): a null sink to play into, a source remapping its monitor as the
 /// default input, and a second null sink as the default output, so an app's own
-/// sounds do not reach the microphone. Kept in the user's PipeWire config, so it
-/// survives a restart of the same run. pipewire-pulse restarts to load it, as a
-/// systemd user unit or an OpenRC user service.
+/// sounds do not reach the microphone. Both defaults are the user's choice in
+/// WirePlumber, so they hold over a sound card's own (sound = "viewer"). Kept in the
+/// user's PipeWire config, so it survives a restart of the same run. pipewire-pulse
+/// restarts to load it, as a systemd user unit or an OpenRC user service.
 pub fn mic_setup(ssh: &Ssh) -> Result<()> {
     let script = format!(
         r#"if systemctl --user cat pipewire-pulse.service >/dev/null 2>&1; then
@@ -111,7 +112,7 @@ else
 fi
 mkdir -p ~/.config/pipewire/pipewire-pulse.conf.d
 cat > ~/.config/pipewire/pipewire-pulse.conf.d/90-distrohop-mic.conf <<'EOF'
-# distrohop's fake microphone (no sound card): play into {feed}; the default input
+# distrohop's fake microphone: play into {feed}; the default input
 # distrohop-mic hears it. distrohop-speakers is the default output.
 pulse.cmd = [
   {{ cmd = "load-module" args = "module-null-sink sink_name=distrohop-speakers sink_properties=device.description=distrohop-speakers" }}
@@ -220,10 +221,9 @@ pub struct Tty {
 const TTY_SESSION: &str = "tty";
 
 impl Tty {
+    /// The terminal of `t`'s VM: the server is named after its domain.
     pub fn new(t: &Target) -> Tty {
-        Tty {
-            socket: format!("distrohop-{}", t.name),
-        }
+        Tty { socket: t.domain() }
     }
 
     fn run(&self, args: &[&str]) -> Result<String> {

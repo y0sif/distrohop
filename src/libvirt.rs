@@ -1,14 +1,18 @@
 //! libvirt through `virsh`, always in `qemu:///session` (rootless).
 //!
-//! Domains are hand-written XML, not virt-install (which adds sound, a SPICE
-//! channel and USB redirection). The invariants every domain keeps, checked by
-//! [`check_domain`] on what libvirt actually defined:
-//! - no `<sound>` device, and every `<audio>` backend is `type='none'`;
-//! - no `<graphics>` unless a console was asked for (`distrohop view`), and then only
-//!   SPICE or VNC listening on 127.0.0.1;
+//! Domains are hand-written XML, not virt-install. A run's domain has a SPICE display
+//! on 127.0.0.1 with what its settings ask for ([`Spice`]); build domains have no
+//! display. The invariants every domain keeps, checked by [`check_domain`] on what
+//! libvirt actually defined:
+//! - no host audio: every `<audio>` backend is `none`, or `spice` with SPICE graphics,
+//!   and a `<sound>` device only with SPICE graphics: its sound reaches the host only
+//!   through a SPICE client the user opens;
+//! - no `<graphics>` in a build domain; elsewhere only SPICE or VNC on 127.0.0.1;
 //! - the network is distrohop's own passt only (qemu's `user` network and libvirt's
 //!   `<interface>` both map the host's 127.0.0.1 into the guest); see [`Passt`];
-//! - no host devices: no `<hostdev>`, `<redirdev>`, evdev or passthrough input;
+//! - no host devices: no `<hostdev>`, evdev or passthrough input, usb-host or
+//!   input-linux; `<redirdev>` only of type spicevmc (a slot a SPICE client fills with a
+//!   device its user picks), and `<channel>` only SPICE's agent channel;
 //! - at most 4 GiB of memory.
 //!
 //! `virsh define` refuses to replace a domain of the same name with a different
@@ -97,12 +101,22 @@ pub fn uuid(name: &str) -> Result<Option<String>> {
         .map(|l| l.trim().to_string()))
 }
 
-/// Writes `xml` to `path`, defines it, and checks what libvirt defined.
-pub fn define(name: &str, xml: &str, path: &Path, console: bool) -> Result<()> {
+/// Writes `xml` to `path`, defines it, and checks what libvirt defined; `graphics`:
+/// a run's domain, with its SPICE display.
+pub fn define(name: &str, xml: &str, path: &Path, graphics: bool) -> Result<()> {
     std::fs::write(path, xml).with_context(|| format!("writing {}", path.display()))?;
     run(&["define", &path.to_string_lossy()])?;
-    check_domain(&run(&["dumpxml", "--inactive", name])?, console)
+    check_domain(&run(&["dumpxml", "--inactive", name])?, graphics)
         .with_context(|| format!("domain {name} as libvirt defined it"))
+}
+
+/// The address a running domain's display listens on (`spice://127.0.0.1:5900`).
+pub fn display(name: &str) -> Result<String> {
+    let uri = run(&["domdisplay", name])?.trim().to_string();
+    if uri.is_empty() {
+        bail!("{name} has no display");
+    }
+    Ok(uri)
 }
 
 pub fn start(name: &str) -> Result<()> {
@@ -166,6 +180,44 @@ pub struct KernelBoot<'a> {
     pub cmdline: &'a str,
 }
 
+/// What a run's SPICE display on 127.0.0.1 offers a client, besides the screen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Spice {
+    /// An ich9 HDA sound card with SPICE audio: heard only in a SPICE client.
+    pub sound: bool,
+    /// The spice-vdagent channel: clipboard and resize.
+    pub agent: bool,
+    /// Two USB redirection slots a client fills with a device its user picks.
+    pub usb_redirect: bool,
+}
+
+impl Spice {
+    /// The devices, in `<devices>`; with the agent or redirection, a USB tablet too.
+    fn devices(&self) -> String {
+        let mut out = String::from(
+            "\n    <graphics type='spice' autoport='yes'><listen type='address' address='127.0.0.1'/></graphics>",
+        );
+        if self.sound {
+            out.push_str("\n    <sound model='ich9'><audio id='1'/></sound>");
+        }
+        if self.agent {
+            out.push_str(
+                "\n    <channel type='spicevmc'><target type='virtio' name='com.redhat.spice.0'/></channel>",
+            );
+        }
+        if self.usb_redirect {
+            out.push_str("\n    <controller type='usb' model='qemu-xhci' ports='15'/>");
+            for _ in 0..2 {
+                out.push_str("\n    <redirdev bus='usb' type='spicevmc'/>");
+            }
+        }
+        if self.agent || self.usb_redirect {
+            out.push_str("\n    <input type='tablet' bus='usb'/>");
+        }
+        out
+    }
+}
+
 /// One libvirt domain as distrohop writes it.
 pub struct DomainSpec<'a> {
     pub name: &'a str,
@@ -181,8 +233,8 @@ pub struct DomainSpec<'a> {
     pub net_socket: &'a Path,
     pub kernel_boot: Option<KernelBoot<'a>>,
     pub cdroms: Vec<&'a Path>,
-    /// A SPICE console on 127.0.0.1, for `distrohop view`.
-    pub console: bool,
+    /// A run's SPICE display on 127.0.0.1 (`distrohop view`); `None` for a build's.
+    pub spice: Option<Spice>,
 }
 
 fn esc(s: &str) -> String {
@@ -231,10 +283,10 @@ impl DomainSpec<'_> {
                 p(c)
             ));
         }
-        let graphics = if self.console {
-            "\n    <graphics type='spice' autoport='yes'><listen type='address' address='127.0.0.1'/></graphics>"
-        } else {
-            ""
+        let display = self.spice.map(|s| s.devices()).unwrap_or_default();
+        let audio = match self.spice {
+            Some(Spice { sound: true, .. }) => "spice",
+            _ => "none",
         };
         // qemu's option syntax doubles a comma inside a value.
         let net_socket = self.net_socket.to_string_lossy().replace(',', ",,");
@@ -275,8 +327,8 @@ impl DomainSpec<'_> {
       <target type='isa-serial' port='0'><model name='isa-serial'/></target>
     </serial>
     <console type='pty'><target type='serial' port='0'/></console>
-    <video><model type='virtio' heads='1' primary='yes'/></video>{graphics}
-    <audio id='1' type='none'/>
+    <video><model type='virtio' heads='1' primary='yes'/></video>{display}
+    <audio id='1' type='{audio}'/>
     <memballoon model='virtio'/>
   </devices>
   <qemu:commandline>
@@ -484,26 +536,45 @@ fn is_passt_netdev(v: &str) -> bool {
         && passt
 }
 
-/// Checks a domain's XML (as `virsh dumpxml` prints it) against the safety rules.
-pub fn check_domain(xml: &str, console: bool) -> Result<()> {
-    let mut bad = Vec::new();
-    if !elements(xml, "sound").is_empty() {
-        bad.push("has a <sound> device".to_string());
+/// `xml` without its `tag` elements.
+fn without(xml: &str, tag: &str) -> String {
+    let mut out = xml.to_string();
+    for e in elements(xml, tag) {
+        out = out.replacen(e, "", 1);
     }
-    let audio = elements(xml, "audio");
+    out
+}
+
+/// Checks a domain's XML (as `virsh dumpxml` prints it) against the safety rules.
+/// `graphics`: a run's domain, which may have a display on 127.0.0.1.
+pub fn check_domain(xml: &str, graphics: bool) -> Result<()> {
+    let mut bad = Vec::new();
+    let displays = elements(xml, "graphics");
+    let spice = displays.iter().any(|g| attrs(head(g), "type") == ["spice"]);
+    // A <sound> names its backend with an <audio id> of its own: not one.
+    let audio_xml = without(xml, "sound");
+    let audio = elements(&audio_xml, "audio");
     if audio.is_empty() {
-        bad.push("has no <audio type='none'/>".to_string());
+        bad.push("has no <audio> backend (none, or spice with SPICE graphics)".to_string());
     }
     for a in &audio {
-        if attrs(head(a), "type") != ["none"] {
-            bad.push(format!("audio backend is not none: {a}"));
+        match attrs(head(a), "type").as_slice() {
+            ["none"] => {}
+            ["spice"] if spice => {}
+            ["spice"] => bad.push(format!("spice audio without SPICE graphics: {a}")),
+            _ => bad.push(format!(
+                "audio backend other than none or spice (host audio): {a}"
+            )),
         }
     }
-    let graphics = elements(xml, "graphics");
-    if !console && !graphics.is_empty() {
-        bad.push("has <graphics> but no console was asked for".to_string());
+    // Its audio is spice or none, as every backend is.
+    if !elements(xml, "sound").is_empty() && !spice {
+        bad.push("has a <sound> device without SPICE graphics".to_string());
     }
-    for g in &graphics {
+    if !graphics && !displays.is_empty() {
+        bad.push("has <graphics> in a build's domain".to_string());
+    }
+    for g in &displays {
         if !matches!(attrs(head(g), "type").as_slice(), ["spice"] | ["vnc"]) {
             bad.push(format!("graphics type other than spice or vnc: {g}"));
         }
@@ -515,9 +586,23 @@ pub fn check_domain(xml: &str, console: bool) -> Result<()> {
             bad.push(format!("graphics not bound to 127.0.0.1 only: {g}"));
         }
     }
-    for tag in ["hostdev", "redirdev"] {
-        if !elements(xml, tag).is_empty() {
-            bad.push(format!("has a host device (<{tag}>)"));
+    if !elements(xml, "hostdev").is_empty() {
+        bad.push("has a host device (<hostdev>)".to_string());
+    }
+    for r in elements(xml, "redirdev") {
+        if attrs(head(r), "type") != ["spicevmc"] {
+            bad.push(format!(
+                "a <redirdev> other than spicevmc (a host device or a network one): {r}"
+            ));
+        } else if !spice {
+            bad.push(format!("a spicevmc <redirdev> without SPICE graphics: {r}"));
+        }
+    }
+    for c in elements(xml, "channel") {
+        if attrs(head(c), "type") != ["spicevmc"] || !spice {
+            bad.push(format!(
+                "a <channel> other than SPICE's agent channel with SPICE graphics: {c}"
+            ));
         }
     }
     for input in elements(xml, "input") {
@@ -623,14 +708,20 @@ mod tests {
             net_socket: Path::new("/r/d.passt.sock"),
             kernel_boot: None,
             cdroms: Vec::new(),
-            console: false,
+            spice: None,
         }
     }
 
-    /// Every kind of domain distrohop defines passes [`check_domain`], has graphics
-    /// only with a console, its network through its passt (the ssh forward on
-    /// 127.0.0.1, the gateway not mapped to the host), and keeps its uuid on a
-    /// redefine.
+    const ALL: Spice = Spice {
+        sound: true,
+        agent: true,
+        usb_redirect: true,
+    };
+
+    /// Every kind of domain distrohop defines passes [`check_domain`], has graphics,
+    /// sound and SPICE's extras only in a run as its settings ask, its network through
+    /// its passt (the ssh forward on 127.0.0.1, the gateway not mapped to the host),
+    /// and keeps its uuid on a redefine.
     #[test]
     fn domain_xml_keeps_safety_invariants() {
         let kernel = KernelBoot {
@@ -650,35 +741,86 @@ mod tests {
         let run = DomainSpec {
             uuid: Some("3224e282-0000-4000-8000-000000000001"),
             ssh_port: Some(2297),
+            spice: Some(ALL),
             ..spec("distrohop-x")
         };
-        let view = DomainSpec {
-            console: true,
-            ..DomainSpec {
-                uuid: Some("3224e282-0000-4000-8000-000000000001"),
-                ssh_port: Some(2297),
-                ..spec("distrohop-x")
-            }
+        let run_plain = DomainSpec {
+            ssh_port: Some(2297),
+            spice: Some(Spice::default()),
+            ..spec("distrohop-x")
         };
+        let only = |s: Spice| DomainSpec {
+            ssh_port: Some(2297),
+            spice: Some(s),
+            ..spec("distrohop-x-test")
+        };
+        let agent_only = only(Spice {
+            agent: true,
+            ..Spice::default()
+        });
+        let usb_only = only(Spice {
+            usb_redirect: true,
+            ..Spice::default()
+        });
         let odd_path = DomainSpec {
             disk: Path::new("/home/a'b & <c>/o.qcow2"),
-            ssh_port: Some(2297),
-            ..spec("distrohop-x")
+            ..only(Spice {
+                sound: true,
+                ..Spice::default()
+            })
         };
         let rows = [
             ("install", install),
             ("first boot", firstboot),
-            ("run", run),
-            ("view", view),
-            ("path with xml characters", odd_path),
+            ("run, every SPICE extra", run),
+            ("run, sound and SPICE extras off", run_plain),
+            ("test run, clipboard only", agent_only),
+            ("test run, usb redirection only", usb_only),
+            ("path with xml characters, sound only", odd_path),
         ];
         for (row, spec) in rows {
             let xml = spec.to_xml();
-            let want_graphics = usize::from(spec.console);
+            let s = spec.spice.unwrap_or_default();
+            let count = |pat: &str| xml.matches(pat).count();
             assert_eq!(
-                xml.matches("<graphics").count(),
-                want_graphics,
+                count(
+                    "<graphics type='spice' autoport='yes'><listen type='address' address='127.0.0.1'/>"
+                ),
+                usize::from(spec.spice.is_some()),
+                "{row}: SPICE on 127.0.0.1 in a run only"
+            );
+            assert_eq!(
+                count("<graphics"),
+                usize::from(spec.spice.is_some()),
                 "{row}: graphics"
+            );
+            assert_eq!(
+                (
+                    count("<sound model='ich9'>"),
+                    count("<audio id='1' type='spice'/>")
+                ),
+                (usize::from(s.sound), usize::from(s.sound)),
+                "{row}: sound only with SPICE audio"
+            );
+            assert_eq!(
+                count("<audio id='1' type='none'/>"),
+                usize::from(!s.sound),
+                "{row}: no audio backend without sound"
+            );
+            assert_eq!(
+                count("<channel type='spicevmc'>"),
+                usize::from(s.agent),
+                "{row}: agent channel"
+            );
+            assert_eq!(
+                count("<redirdev bus='usb' type='spicevmc'/>"),
+                2 * usize::from(s.usb_redirect),
+                "{row}: redirection slots"
+            );
+            assert_eq!(
+                count("<input type='tablet' bus='usb'/>"),
+                usize::from(s.agent || s.usb_redirect),
+                "{row}: tablet"
             );
             assert!(
                 xml.contains(
@@ -703,7 +845,7 @@ mod tests {
                 None => assert!(!xml.contains("<uuid>"), "{row}: no uuid"),
             }
             assert!(!xml.contains("a'b &"), "{row}: path escaped");
-            check_domain(&xml, spec.console).unwrap_or_else(|e| panic!("{row}: {e:#}"));
+            check_domain(&xml, spec.spice.is_some()).unwrap_or_else(|e| panic!("{row}: {e:#}"));
         }
     }
 
@@ -718,19 +860,85 @@ mod tests {
         .to_xml();
         let with_console = DomainSpec {
             ssh_port: Some(2297),
-            console: true,
+            spice: Some(ALL),
             ..spec("distrohop-x")
         }
         .to_xml();
         let add =
             |s: &str, extra: &str| s.replace("<memballoon", &format!("{extra}\n    <memballoon"));
-        let rows: Vec<(&str, String, bool, &str)> = vec![
+        let spice_audio = "<audio id='1' type='spice'/>";
+        let no_display = |s: &str| {
+            s.replace(
+                "<graphics type='spice' autoport='yes'><listen type='address' address='127.0.0.1'/></graphics>",
+                "",
+            )
+        };
+        let mut rows: Vec<(String, String, bool, &str)> = vec![
             (
-                "sound device",
+                "sound device".into(),
                 add(&good, "<sound model='ich9'/>"),
                 false,
                 "<sound>",
             ),
+            (
+                "sound and spice audio without SPICE graphics".into(),
+                no_display(&with_console),
+                true,
+                "spice audio without SPICE graphics",
+            ),
+            (
+                "tcp usb redirection".into(),
+                add(
+                    &with_console,
+                    "<redirdev bus='usb' type='tcp'><source mode='connect' host='10.0.0.1' service='4000'/></redirdev>",
+                ),
+                true,
+                "<redirdev> other than spicevmc",
+            ),
+            (
+                "spicevmc usb redirection without SPICE graphics".into(),
+                add(&good, "<redirdev bus='usb' type='spicevmc'/>"),
+                false,
+                "spicevmc <redirdev> without SPICE",
+            ),
+            (
+                "a host channel".into(),
+                add(
+                    &with_console,
+                    "<channel type='tcp'><source mode='bind' host='0.0.0.0' service='4555'/><target type='virtio' name='x'/></channel>",
+                ),
+                true,
+                "<channel> other than SPICE's agent",
+            ),
+            (
+                "qemu usb-host".into(),
+                good.replace(
+                    "virtio-net-pci,netdev=net0,addr=0x3",
+                    "usb-host,vendorid=0x046d,productid=0xc52b",
+                ),
+                false,
+                "not allowed",
+            ),
+        ];
+        // Every backend that writes to the host's sound, under the HDA card.
+        for backend in [
+            "pulseaudio",
+            "pipewire",
+            "alsa",
+            "oss",
+            "jack",
+            "sdl",
+            "file",
+            "dbus",
+        ] {
+            rows.push((
+                format!("sound with {backend} audio"),
+                with_console.replace(spice_audio, &format!("<audio id='1' type='{backend}'/>")),
+                true,
+                "audio backend other than none or spice",
+            ));
+        }
+        let old: Vec<(&str, String, bool, &str)> = vec![
             (
                 "audio backend",
                 good.replace("type='none'/>", "type='pulseaudio'/>"),
@@ -750,7 +958,7 @@ mod tests {
                     "<graphics type='spice' autoport='yes' listen='127.0.0.1'/>",
                 ),
                 false,
-                "no console was asked",
+                "in a build's domain",
             ),
             (
                 "SPICE on all interfaces",
@@ -834,6 +1042,7 @@ mod tests {
                 "memory",
             ),
         ];
+        rows.extend(old.into_iter().map(|(r, x, c, w)| (r.to_string(), x, c, w)));
         for (row, xml, console, want) in rows {
             match check_domain(&xml, console) {
                 Ok(()) => panic!("{row}: accepted"),

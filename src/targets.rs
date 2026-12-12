@@ -217,6 +217,20 @@ struct RawTarget {
     bootc: Option<BootcSpec>,
 }
 
+/// Which VM of a target: its own, which `run`, `reset` and `view` boot, or the one
+/// `distrohop test` boots with test.overlay = "own" ([`crate::config`]), with a domain,
+/// disk and UEFI variables of its own. Both forward the target's `ssh_port`: one VM
+/// runs at a time. Several at once would give the test VM a port of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Instance {
+    Main,
+    Test,
+}
+
+/// Domain name suffixes distrohop adds to a target's domain: a target name may not end
+/// in one, or two targets' domains could share a name.
+pub const DOMAIN_SUFFIXES: [&str; 3] = ["-test", "-install", "-firstboot"];
+
 #[derive(Debug, Clone)]
 pub struct Target {
     pub name: String,
@@ -229,12 +243,38 @@ pub struct Target {
     pub user: String,
     pub password: String,
     pub backend: BackendSpec,
+    /// The VM a command works on; the catalog's targets are [`Instance::Main`].
+    pub instance: Instance,
 }
 
 impl Target {
-    /// The libvirt domain a run of this target boots in.
+    /// The libvirt domain this instance of the target boots in.
     pub fn domain(&self) -> String {
+        match self.instance {
+            Instance::Main => self.main_domain(),
+            Instance::Test => format!("{}-test", self.main_domain()),
+        }
+    }
+
+    /// The target's own domain; build domains are named after it.
+    pub fn main_domain(&self) -> String {
         format!("distrohop-{}", self.name)
+    }
+
+    /// This target, as `instance`.
+    pub fn as_instance(&self, instance: Instance) -> Target {
+        Target {
+            instance,
+            ..self.clone()
+        }
+    }
+
+    /// The VM, in messages: the target's name, or "NAME's test VM".
+    pub fn label(&self) -> String {
+        match self.instance {
+            Instance::Main => self.name.clone(),
+            Instance::Test => format!("{}'s test VM", self.name),
+        }
     }
 }
 
@@ -278,11 +318,15 @@ impl Catalog {
     pub fn get(&self, name: &str) -> Result<&Target> {
         match self.targets.iter().find(|t| t.name == name) {
             Some(t) => Ok(t),
-            None => {
-                let names: Vec<&str> = self.targets.iter().map(|t| t.name.as_str()).collect();
-                bail!("no target named {name:?}; targets: {}", names.join(", "))
-            }
+            None => bail!(
+                "no target named {name:?}; targets: {}",
+                self.names().join(", ")
+            ),
         }
+    }
+
+    pub fn names(&self) -> Vec<&str> {
+        self.targets.iter().map(|t| t.name.as_str()).collect()
     }
 
     /// Reads a file of the repo layout (`recipes/<recipe>/<file>`,
@@ -401,6 +445,9 @@ fn validate(t: RawTarget) -> Result<Target> {
     if !is_id(&t.name) {
         bail!("name must be lowercase letters, digits and '-', starting with a letter or digit");
     }
+    if let Some(s) = DOMAIN_SUFFIXES.iter().find(|s| t.name.ends_with(*s)) {
+        bail!("name must not end in {s:?}: distrohop names its own domains so");
+    }
     for (key, value) in [
         ("distro", &t.distro),
         ("version", &t.version),
@@ -445,6 +492,7 @@ fn validate(t: RawTarget) -> Result<Target> {
         user: t.user,
         password: t.password,
         backend,
+        instance: Instance::Main,
     })
 }
 
@@ -551,6 +599,11 @@ layers = ["arch", "sway", "testkit"]
                 "bad name",
                 UBUNTU.replace("\"ubuntu-gnome\"\ndistro", "\"Ubuntu_GNOME\"\ndistro"),
                 Some("name must be"),
+            ),
+            (
+                "name ending like a test VM's domain",
+                UBUNTU.replace("\"ubuntu-gnome\"\ndistro", "\"ubuntu-test\"\ndistro"),
+                Some("must not end in \"-test\""),
             ),
             (
                 "desktop with no readiness check",

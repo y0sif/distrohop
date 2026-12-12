@@ -24,22 +24,29 @@ cargo fmt --check
   on the shared path in `src/backend/sealed.rs`. Where bases, runs and logs live: `src/paths.rs`.
 - **Scenarios** live in `scenarios/<name>/`, embedded like `images/` (list each file in
   `EMBEDDED_SCENARIOS`, `src/targets.rs`). The contract is in `src/scenario.rs`; `distrohop test`
-  is in `src/runner.rs`.
+  is in `src/runner.rs`, on a test VM of its own.
+- **Settings** differ by use (a person, or a test): `src/config.rs`; the key reference is
+  `distrohop config --help`.
 
-## Safety rules (never break these)
+## Product invariants (enforced in code, for every user)
 
 - No sudo on the host. sudo inside a guest is fine.
-- No audio: no `<sound>` device in any domain, `<audio type='none'/>`. Check every domain XML.
-- No window on the user's screen unless they run `distrohop view` themselves. Domains are
-  headless by default; screenshots come from `virsh screenshot`.
-- Never pass host input devices to a guest. Never let a guest's uinput reach the host.
-- Sound only inside a guest: a scenario plays into the guest's fake microphone (`distrohop mic`).
-- The interactive terminal is a private tmux server (`tmux -L distrohop-<target> -f /dev/null`),
-  never the user's own server.
-- Forwarded ports and SPICE listen on 127.0.0.1 only. No guest reaches the host's 127.0.0.1: its
-  network is distrohop's passt (`src/libvirt.rs`). Never run a domain `bcvk libvirt run` makes.
-- One VM at a time (`src/onevm.rs`), 4 GiB, unless the user asks for more.
+- Ports and SPICE listen on 127.0.0.1 only. No guest reaches the host's 127.0.0.1: its network
+  is distrohop's passt. Never run a domain `bcvk libvirt run` makes.
+- No host device passthrough (hostdev, evdev, input-linux, usb-host); USB only through spicevmc
+  slots a SPICE client fills. A guest's uinput never reaches the host.
+- Host audio only through a SPICE client: a sound card has spice audio, nothing else.
+- `check_domain` (`src/libvirt.rs`) checks every domain against these rules.
 - Never write to a sealed base disk or its UEFI variables file.
+- The interactive terminal is a private tmux server (`tmux -L <domain> -f /dev/null`), never
+  the user's own.
+
+## Rules for agents on this machine
+
+- Never open a viewer: `distrohop view` only with `--uri`, never virt-manager or remote-viewer.
+- Keep the test defaults. Never edit the user's `config.toml`: use `DISTROHOP_CONFIG=<file>`,
+  never `XDG_CONFIG_HOME` (a libvirt session daemon virsh starts keeps its domains there).
+- One VM at a time (`src/onevm.rs`), 4 GiB, unless the user asks for more.
 - Never test hop mode on the user's machine.
 
 ## Gotchas
@@ -58,5 +65,6 @@ cargo fmt --check
 - Gentoo recipe: the Handbook's install, no updater at boot; in `recipes/gentoo-sway/install.sh.in`.
 - NixOS recipe: typed on the ISO's serial console (`Typed`, `src/backend/disk.rs`); in `recipes/nixos-gnome/`.
 - OpenRC guests have no systemd user manager: see `session_prelude` and `mic_setup`.
-- GNOME and Cinnamon blank, lock or sleep when idle: off per run (`per_run`, `src/desktop.rs`).
+- GNOME and Cinnamon blank, lock or sleep when idle: off under `desktop_tweaks` (`tweaks`,
+  `src/desktop.rs`).
 - GNOME Shell 46 can stall dark at start when a keyboard appears: see `wake` in `src/desktop.rs`.

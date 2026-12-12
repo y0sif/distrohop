@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use super::sealed::{BuildDomain, QEMU_IMG, Sealed, need, run_tool};
 use super::{Backend, BaseState, Booted, human_bytes};
 use crate::desktop::{self, secs};
-use crate::libvirt::{self, DomainSpec, KernelBoot};
+use crate::libvirt::{self, DomainSpec, KernelBoot, Spice};
 use crate::ssh::{Reply, Ssh, sh_quote};
 use crate::targets::{Catalog, DiskSpec, Installer, Target};
 use crate::{guest, interrupt};
@@ -261,7 +261,7 @@ impl<'a> Disk<'a> {
     fn make_seed(&self, public_key: &str, kind: &InstallerKind) -> Result<PathBuf> {
         let b = &self.base.dirs.build;
         let hash = password_hash(&self.target().password)?;
-        let hostname = self.target().domain();
+        let hostname = self.target().main_domain();
         let mut files = Vec::new();
         for (src, dst) in kind.files {
             let template = self
@@ -374,7 +374,7 @@ impl<'a> Disk<'a> {
     }
 
     fn install_domain(&self) -> String {
-        format!("{}-install", self.target().domain())
+        format!("{}-install", self.target().main_domain())
     }
 
     fn install(&self, iso: &Path, seed: &Path, kind: &InstallerKind) -> Result<Duration> {
@@ -415,7 +415,7 @@ impl<'a> Disk<'a> {
                 cmdline: &cmdline,
             }),
             cdroms,
-            console: false,
+            spice: None,
         };
         libvirt::define(
             &name,
@@ -578,7 +578,7 @@ impl Backend for Disk<'_> {
         let iso = self.fetch_iso()?;
         let public_key = self.base.ensure_key()?;
         onevm::ensure_alone(&[])?;
-        self.base.drop_run();
+        self.base.drop_all_runs();
         let installed = dirs.build.join("installed");
         let first_booted = dirs.build.join("first-booted");
         let mut install_took = None;
@@ -629,8 +629,12 @@ impl Backend for Disk<'_> {
         Ok(self.base.base_state())
     }
 
-    fn boot(&self, fresh: bool, console: bool) -> Result<Booted> {
-        self.base.boot(fresh, console, "about an hour")
+    fn boot(&self, fresh: bool, spice: Spice) -> Result<Booted> {
+        self.base.boot(fresh, spice, "about an hour")
+    }
+
+    fn drop_run(&self) {
+        self.base.drop_run();
     }
 
     fn stop(&self) -> Result<()> {

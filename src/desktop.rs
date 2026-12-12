@@ -32,8 +32,12 @@ pub struct Desktop {
     /// frame wait: makes the desktop draw. Empty: nothing to try.
     pub wake: &'static str,
     /// Run in the session (its environment, as [`session_prelude`] gives it) after
-    /// every boot: changes that live in the run, or its disk, only.
-    pub per_run: &'static str,
+    /// every boot, whoever uses the VM: what distrohop itself relies on.
+    pub per_boot: &'static str,
+    /// Run in the session after [`Desktop::per_boot`] when the settings ask for
+    /// desktop tweaks (`desktop_tweaks`, on for tests): nothing idles, blanks or locks.
+    /// Changes that live in the run's disk only.
+    pub tweaks: &'static str,
     /// Shell that opens a terminal window titled `$title` running `sh -c "$cmd"`,
     /// detached; run with the session's environment.
     pub terminal: &'static str,
@@ -56,10 +60,11 @@ const DESKTOPS: &[Desktop] = &[
         // empty, and input goes nowhere, until that keyboard is gone. Leaving its VT
         // and coming back makes it set the mode again and draw.
         wake: "vt=$(S fgconsole) && S chvt $((vt == 3 ? 4 : 3)) && sleep 1 && S chvt \"$vt\"",
+        per_boot: "",
         // GNOME blanks and locks after 5 min idle; a test run must not. Upstream GNOME
         // starts in the overview, where keys go to its search and not to a window opened
         // later: leave it when it is open (Ubuntu's starts on the desktop).
-        per_run: "gsettings set org.gnome.desktop.session idle-delay 0 && \
+        tweaks: "gsettings set org.gnome.desktop.session idle-delay 0 && \
                   gsettings set org.gnome.desktop.screensaver lock-enabled false && \
                   if gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell \
                   --method org.freedesktop.DBus.Properties.Get org.gnome.Shell OverviewActive | \
@@ -82,8 +87,9 @@ const DESKTOPS: &[Desktop] = &[
                   sed -n 's/.*\"human_readable\": *\"\\([^\"]*\\)\".*/\\1/p')\"",
         frame_check: true,
         wake: "",
+        per_boot: "",
         // Sway has no idle blanking or lock unless configured.
-        per_run: "",
+        tweaks: "",
         terminal: "foot --title=\"$title\" -- sh -c \"$cmd\"",
         focus: "swaymsg \"[title=\\\"^$title\\$\\\"] focus\" >/dev/null 2>&1",
     },
@@ -95,14 +101,15 @@ const DESKTOPS: &[Desktop] = &[
                   detail=\"Cinnamon $(printf '%s' \"$v\" | tr -dc '0-9.')\"",
         frame_check: true,
         wake: "",
+        // The power button (`distrohop stop`) asks what to do, and nobody answers: it
+        // shuts down instead.
+        per_boot: "gsettings set org.cinnamon.settings-daemon.plugins.power button-power shutdown",
         // Cinnamon starts its screensaver (blank, then lock) after 5 min idle, its
         // power plugin puts the display to sleep after 30 min, and the X server's own
-        // screensaver, left on, blanks it after 10 min. The power button (`distrohop
-        // stop`) asks what to do, and nobody answers: it shuts down instead.
-        per_run: "gsettings set org.cinnamon.desktop.session idle-delay 0 && \
+        // screensaver, left on, blanks it after 10 min.
+        tweaks: "gsettings set org.cinnamon.desktop.session idle-delay 0 && \
                   gsettings set org.cinnamon.desktop.screensaver lock-enabled false && \
                   gsettings set org.cinnamon.settings-daemon.plugins.power sleep-display-ac 0 && \
-                  gsettings set org.cinnamon.settings-daemon.plugins.power button-power shutdown && \
                   xset s off",
         terminal: "gnome-terminal --title=\"$title\" -- sh -c \"$cmd\"",
         focus: "",
@@ -237,14 +244,15 @@ pub fn secs(d: Duration) -> String {
     format!("{:.1} s", d.as_secs_f64())
 }
 
-/// Waits for the desktop of a started domain, then applies the per-run settings.
-/// `scratch` is a directory for screenshots.
+/// Waits for the desktop of a started domain, then applies the per-boot settings, and
+/// the desktop tweaks when `tweaks`. `scratch` is a directory for screenshots.
 pub fn wait_ready(
     t: &Target,
     ssh: &Ssh,
     started: Instant,
     scratch: &Path,
     timeout: Duration,
+    tweaks: bool,
 ) -> Result<Ready> {
     let d = lookup(&t.desktop)?;
     let domain = t.domain();
@@ -303,11 +311,15 @@ pub fn wait_ready(
             );
         }
     }
-    if !d.per_run.is_empty()
-        && let Err(e) = ssh.output(&format!("{}{}", session_prelude(t), d.per_run))
+    let settings: Vec<&str> = [d.per_boot, if tweaks { d.tweaks } else { "" }]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !settings.is_empty()
+        && let Err(e) = ssh.output(&format!("{}{}", session_prelude(t), settings.join(" && ")))
     {
         interrupt::check()?;
-        eprintln!("warning: per-run desktop settings failed: {e:#}");
+        eprintln!("warning: per-boot desktop settings failed: {e:#}");
     }
     Ok(Ready {
         ssh: ssh_at.unwrap_or(answered),

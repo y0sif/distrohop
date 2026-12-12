@@ -1,8 +1,13 @@
 //! `distrohop test`: a scenario on each target in turn, one VM at a time.
 //!
-//! Per target: snapshot the host's `/proc/bus/input/devices`, reset to a fresh
-//! overlay and wait for the desktop, run the scenario ([`crate::scenario`]),
-//! snapshot again, stop the VM. The artifacts of a run go to
+//! Per target: snapshot the host's `/proc/bus/input/devices`, reset the target's test
+//! VM and wait for the desktop, run the scenario ([`crate::scenario`]), snapshot
+//! again, stop the VM and delete its disk. The test VM ([`Instance::Test`]) has its own
+//! domain, disk and UEFI variables, so the target's own run is never touched; with
+//! test.overlay = "shared" the test resets and uses the target's own run instead. A
+//! listed target's own VM running is the user's: the test refuses unless `--force`,
+//! which shuts it down first. Settings are test use's ([`crate::config`]), and the
+//! scenario's own distrohop calls get them, on the same VM. The artifacts of a run go to
 //! `$XDG_STATE_HOME/distrohop/runs/<UTC time>/`: the scenario as it ran, with
 //! `--local` its build in `local/` and `local-build.log` (built once, before any VM;
 //! when it fails, no VM starts and every target fails), then one directory per
@@ -17,11 +22,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 
 use crate::backend::{for_target, require_base};
+use crate::config::{self, Config, Settings, Use};
 use crate::guest::Tty;
 use crate::image;
 use crate::libvirt;
 use crate::scenario::{self, Outcome};
-use crate::targets::{Catalog, Target};
+use crate::targets::{Catalog, Instance, Target};
 use crate::{interrupt, onevm, paths};
 
 /// How long a scenario may run on one target: whisrs-dictation on NixOS builds whisrs
@@ -43,6 +49,11 @@ pub struct TestArgs<'a> {
     pub targets_file: Option<&'a Path>,
     /// `--local`: the checkout the scenario installs instead of the release.
     pub local: Option<&'a Path>,
+    /// Stop a listed target's own VM when it runs.
+    pub force: bool,
+    pub config: &'a Config,
+    /// The `--set` values, passed on to the scenario's own distrohop calls.
+    pub sets: &'a [String],
 }
 
 struct Row {
@@ -84,9 +95,40 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
     for t in &targets {
         require_base(t, for_target(t, catalog)?.as_ref())?;
     }
+    let vms: Vec<(Target, Settings)> = targets
+        .iter()
+        .map(|t| {
+            let s = a.config.settings(&t.name, Use::Test);
+            (crate::test_vm(t, &s), s)
+        })
+        .collect();
     let _lock = onevm::lock(&format!("distrohop test {}", a.scenario))?;
-    // One VM at a time: the listed targets are reset anyway, anything else is the user's.
-    let ours: Vec<String> = targets.iter().map(|t| t.domain()).collect();
+    // A listed target's own VM, running, is the user's.
+    let mut theirs = Vec::new();
+    for (t, (_, s)) in targets.iter().zip(&vms) {
+        if libvirt::is_running(&t.main_domain())? {
+            theirs.push((t.name.as_str(), s.own_overlay));
+        }
+    }
+    if !theirs.is_empty() && !a.force {
+        let names: Vec<&str> = theirs.iter().map(|(n, _)| *n).collect();
+        bail!(
+            "{} {} running for you (its own VM, not a test's); a test does not stop it. Stop \
+             it first (`distrohop stop NAME`), or add --force to have the test shut it down{}",
+            names.join(", "),
+            if names.len() == 1 { "is" } else { "are" },
+            if theirs.iter().all(|(_, own)| *own) {
+                " (its disk is kept: the test runs on a VM of its own)"
+            } else {
+                "; with test.overlay = \"shared\" the test then resets its disk"
+            }
+        );
+    }
+    // One VM at a time: the listed targets' VMs are stopped below, anything else is the user's.
+    let ours: Vec<String> = targets
+        .iter()
+        .flat_map(|t| [t.main_domain(), t.as_instance(Instance::Test).domain()])
+        .collect();
     onevm::ensure_alone(&ours)?;
     let root = run_dir()?;
     let scenario_dir = root.join("scenario");
@@ -117,6 +159,9 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
             onevm::HOLDER_VAR.to_string(),
             std::process::id().to_string(),
         ),
+        // Its own distrohop calls are test use, on the test's VM, with its --set values.
+        (config::TEST_VAR.to_string(), a.scenario.to_string()),
+        (config::SET_VAR.to_string(), a.sets.join("\n")),
     ];
     if let Some(file) = a.targets_file {
         let abs = fs::canonicalize(file).with_context(|| format!("{}", file.display()))?;
@@ -139,10 +184,19 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
     }
 
     let names: Vec<&str> = targets.iter().map(|t| t.name.as_str()).collect();
+    let mut overlays: Vec<&str> = vms
+        .iter()
+        .map(|(vm, _)| match vm.instance {
+            Instance::Test => "own",
+            Instance::Main => "shared",
+        })
+        .collect();
+    overlays.dedup();
     println!(
-        "test {} on {}{}{}; artifacts in {}",
+        "test {} on {} (test.overlay {}){}{}; artifacts in {}",
         a.scenario,
         names.join(", "),
+        overlays.join(", "),
         if params.is_empty() {
             String::new()
         } else {
@@ -156,8 +210,11 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
         root.display()
     );
     for t in &targets {
-        if libvirt::is_running(&t.domain())? {
-            crate::stop(catalog, Some(&t.name))?;
+        if libvirt::is_running(&t.main_domain())? {
+            println!("{}: shutting your VM down (--force)", t.name);
+        }
+        for vm in [t.as_instance(Instance::Main), t.as_instance(Instance::Test)] {
+            crate::stop_vm(catalog, &vm)?;
         }
     }
     let unbuilt = match &local {
@@ -165,7 +222,7 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
         None => None,
     };
     let mut rows = Vec::new();
-    for (i, t) in targets.iter().enumerate() {
+    for (i, (t, s)) in vms.iter().enumerate() {
         let keep = a.keep && i + 1 == targets.len();
         let row = match &unbuilt {
             // No VM boots after a failed build.
@@ -177,7 +234,7 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
                 dir: build.clone(),
             },
             None if interrupt::interrupted() => break,
-            None => one_target(catalog, t, &scenario_dir, &env, &root, keep)?,
+            None => one_target(catalog, t, s, &scenario_dir, &env, &root, keep)?,
         };
         println!(
             "{}: {} in {}: {}",
@@ -193,9 +250,15 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
     print!("\n{table}");
     fs::write(root.join("summary.txt"), &table)?;
     interrupt::check()?;
-    if a.keep && unbuilt.is_none() {
-        let last = targets.last().map(|t| t.name.as_str()).unwrap_or("");
-        println!("{last} is still running (--keep); `distrohop stop {last}` when done");
+    if a.keep
+        && unbuilt.is_none()
+        && let Some((last, _)) = vms.last()
+    {
+        println!(
+            "{} is still running (--keep); `distrohop stop {}` when done",
+            last.label(),
+            last.name
+        );
     }
     Ok(rows.iter().all(|r| r.pass))
 }
@@ -268,9 +331,11 @@ fn host_input() -> Result<String> {
     fs::read_to_string(HOST_INPUT).with_context(|| format!("reading {HOST_INPUT}"))
 }
 
+/// The test on the VM `t`, set up as `s`.
 fn one_target(
     catalog: &Catalog,
     t: &Target,
+    s: &Settings,
     scenario_dir: &Path,
     env: &[(String, String)],
     root: &Path,
@@ -288,7 +353,7 @@ fn one_target(
         let _ = image::shot(&domain, &dir.join("shot.img"), &dir.join(name));
     };
 
-    let ran: Result<Outcome, String> = match crate::boot(catalog, t, true, false) {
+    let ran: Result<Outcome, String> = match crate::boot(catalog, t, true, s) {
         Err(e) => Err(format!("reset failed: {e:#}")),
         Ok(()) => {
             shot("desktop.png");
@@ -333,8 +398,12 @@ fn one_target(
     let changes = scenario::input_changes(&before, &after);
     let (pass, reason) = scenario::verdict(ran.as_ref().map_err(String::as_str), &changes);
 
-    if !keep && libvirt::is_running(&domain).unwrap_or(false) {
-        crate::stop(catalog, Some(&t.name))?;
+    if !keep {
+        crate::stop_vm(catalog, t)?;
+        // Nothing boots a test VM's disk again: the next test resets it.
+        if t.instance == Instance::Test {
+            for_target(t, catalog)?.drop_run();
+        }
     }
     let took = t0.elapsed();
     fs::write(

@@ -1,6 +1,7 @@
 //! distrohop: switch Linux distros and desktops in a VM, and reset them in seconds.
 
 mod backend;
+mod config;
 mod desktop;
 mod guest;
 mod image;
@@ -22,9 +23,10 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 use backend::{BaseState, for_target, require_base};
+use config::{Config, Settings, Use};
 use desktop::{Ready, secs};
 use paths::TargetDirs;
-use targets::{Catalog, Target};
+use targets::{Catalog, Instance, Target};
 
 /// How long a boot may take to reach the desktop.
 const DESKTOP_TIMEOUT: Duration = Duration::from_secs(300);
@@ -50,14 +52,38 @@ enum Cmd {
     /// Build a target's base (minutes for a bootc target, about an hour for a disk one)
     Build { target: String },
     /// Boot a target and wait for its desktop; keeps the disk of its last run
-    Run { target: String },
+    Run {
+        target: String,
+        #[command(flatten)]
+        set: SetArgs,
+    },
     /// Throw away a target's last run, boot it fresh and wait for its desktop
-    Reset { target: String },
-    /// Shut a target down cleanly; with no target, every running one
+    Reset {
+        target: String,
+        #[command(flatten)]
+        set: SetArgs,
+    },
+    /// Shut a target down cleanly (its own VM and its test VM); with no target, every
+    /// running one
     Stop { target: Option<String> },
-    /// Boot a target with a console and open it in virt-manager; the console
-    /// stays on across resets until `stop`
-    View { target: String },
+    /// Open a target's display (SPICE on 127.0.0.1) in the `viewer` setting's program,
+    /// booting it first when it is not running
+    View {
+        target: String,
+        /// Print the display's address (spice://127.0.0.1:PORT) and open nothing
+        #[arg(long)]
+        uri: bool,
+        #[command(flatten)]
+        set: SetArgs,
+    },
+    /// Print the settings a target's VM gets and where each comes from
+    #[command(long_about = config::REFERENCE)]
+    Config {
+        /// With a target, its own values ([target.NAME.*]) too
+        target: Option<String>,
+        #[command(flatten)]
+        set: SetArgs,
+    },
     /// ssh into a running target as its test user, or run a command there
     Ssh {
         target: String,
@@ -67,7 +93,7 @@ enum Cmd {
     },
     /// Save a screenshot of a running target as PNG
     Shot { target: String, file: PathBuf },
-    /// Run a scenario on each target in turn: reset, run, judge, stop
+    /// Run a scenario on each target in turn, on a test VM of its own: reset, run, judge, stop
     Test {
         /// A scenario under scenarios/
         scenario: String,
@@ -84,6 +110,11 @@ enum Cmd {
         /// by the scenario's local-build
         #[arg(long, value_name = "CHECKOUT")]
         local: Option<PathBuf>,
+        /// Stop a listed target's own VM when it is running (else the test refuses)
+        #[arg(long)]
+        force: bool,
+        #[command(flatten)]
+        set: SetArgs,
     },
     /// Run a command in the test user's graphical session of a running target
     Session {
@@ -108,7 +139,7 @@ enum Cmd {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// A fake microphone in a running target, with no sound card
+    /// A fake microphone in a running target, the default input whether or not it has a sound card
     Mic {
         target: String,
         #[command(subcommand)]
@@ -120,6 +151,13 @@ enum Cmd {
         #[arg(required = true)]
         keys: Vec<String>,
     },
+}
+
+#[derive(clap::Args)]
+struct SetArgs {
+    /// A setting for this command only (repeatable); keys in `distrohop config --help`
+    #[arg(long = "set", value_name = "SECTION.KEY=VALUE")]
+    set: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -179,11 +217,13 @@ fn main() {
 
 fn run(cli: Cli) -> Result<()> {
     let catalog = Catalog::load(cli.targets.as_deref())?;
+    let load = |sets: &[String]| Config::load(&catalog.names(), sets);
     // The commands a scenario drives a running target with.
-    let running = |name: &str| -> Result<(&Target, ssh::Ssh)> {
-        let t = catalog.get(name)?;
-        require_running(t)?;
-        Ok((t, for_target(t, &catalog)?.ssh()?))
+    let running = |name: &str| -> Result<(Target, ssh::Ssh)> {
+        let t = running_vm(&catalog, name)?;
+        require_running(&t)?;
+        let ssh = for_target(&t, &catalog)?.ssh()?;
+        Ok((t, ssh))
     };
     match cli.command {
         Cmd::Ls => ls(&catalog),
@@ -192,19 +232,33 @@ fn run(cli: Cli) -> Result<()> {
             let _lock = onevm::lock(&format!("distrohop build {target}"))?;
             b.build()
         }
-        Cmd::Run { target } => boot(&catalog, catalog.get(&target)?, false, true),
-        Cmd::Reset { target } => boot(&catalog, catalog.get(&target)?, true, true),
+        Cmd::Run { target, set } => {
+            let (t, s) = booted_vm(&catalog, &load(&set.set)?, &target)?;
+            boot(&catalog, &t, false, &s)
+        }
+        Cmd::Reset { target, set } => {
+            let (t, s) = booted_vm(&catalog, &load(&set.set)?, &target)?;
+            boot(&catalog, &t, true, &s)
+        }
         Cmd::Stop { target } => stop(&catalog, target.as_deref()),
-        Cmd::View { target } => view(&catalog, catalog.get(&target)?),
+        Cmd::View { target, uri, set } => view(&catalog, &load(&set.set)?, &target, uri),
+        Cmd::Config { target, set } => {
+            let c = load(&set.set)?;
+            if let Some(t) = &target {
+                catalog.get(t)?;
+            }
+            print!("{}", c.report(target.as_deref()));
+            Ok(())
+        }
         Cmd::Ssh { target, command } => {
-            let t = catalog.get(&target)?;
-            require_running(t)?;
-            Err(for_target(t, &catalog)?.ssh()?.exec(&command))
+            let t = running_vm(&catalog, &target)?;
+            require_running(&t)?;
+            Err(for_target(&t, &catalog)?.ssh()?.exec(&command))
         }
         Cmd::Shot { target, file } => {
-            let t = catalog.get(&target)?;
-            require_running(t)?;
-            let dirs = TargetDirs::new(&t.name)?;
+            let t = running_vm(&catalog, &target)?;
+            require_running(&t)?;
+            let dirs = TargetDirs::of(&t)?;
             fs::create_dir_all(&dirs.run)?;
             image::shot(&t.domain(), &dirs.run.join("shot.img"), &file)?;
             println!("{}", file.display());
@@ -216,7 +270,10 @@ fn run(cli: Cli) -> Result<()> {
             params,
             keep,
             local,
+            force,
+            set,
         } => {
+            let config = load(&set.set)?;
             let args = runner::TestArgs {
                 scenario: &scenario,
                 on: &on,
@@ -224,6 +281,9 @@ fn run(cli: Cli) -> Result<()> {
                 keep,
                 targets_file: cli.targets.as_deref(),
                 local: local.as_deref(),
+                force,
+                config: &config,
+                sets: &set.set,
             };
             if !runner::test(&catalog, &args)? {
                 std::process::exit(1);
@@ -232,7 +292,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Session { target, command } => {
             let (t, ssh) = running(&target)?;
-            Err(guest::session(t, &ssh, &command))
+            Err(guest::session(&t, &ssh, &command))
         }
         Cmd::Tty { target, action } => tty(&catalog, &target, action),
         Cmd::Window {
@@ -241,7 +301,7 @@ fn run(cli: Cli) -> Result<()> {
             command,
         } => {
             let (t, ssh) = running(&target)?;
-            guest::window(t, &ssh, &title, &command.join(" "))
+            guest::window(&t, &ssh, &title, &command.join(" "))
         }
         Cmd::Mic { target, action } => {
             let (_, ssh) = running(&target)?;
@@ -252,13 +312,53 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Key { target, keys } => {
             let (t, _) = running(&target)?;
-            guest::key(t, &keys)
+            guest::key(&t, &keys)
         }
     }
 }
 
+/// Under `distrohop test`: the test's VM of `t`, its own unless test.overlay = "shared".
+fn test_vm(t: &Target, s: &Settings) -> Target {
+    t.as_instance(if s.own_overlay {
+        Instance::Test
+    } else {
+        Instance::Main
+    })
+}
+
+/// The VM `run`, `reset` and `view` boot, and its settings: the target's own, for
+/// interactive use; under `distrohop test` the test's, for test use.
+fn booted_vm(catalog: &Catalog, config: &Config, name: &str) -> Result<(Target, Settings)> {
+    let t = catalog.get(name)?;
+    match Use::current(Use::Interactive) {
+        Use::Interactive => Ok((t.clone(), config.settings(&t.name, Use::Interactive))),
+        Use::Test => {
+            let s = config.settings(&t.name, Use::Test);
+            Ok((test_vm(t, &s), s))
+        }
+    }
+}
+
+/// The VM of `name` a command drives: under `distrohop test` the test's; otherwise
+/// the one running (the target's own, or the test VM `test --keep` left), else the
+/// target's own.
+fn running_vm(catalog: &Catalog, name: &str) -> Result<Target> {
+    let t = catalog.get(name)?;
+    if Use::current(Use::Interactive) == Use::Test {
+        let config = Config::load(&catalog.names(), &[])?;
+        return Ok(test_vm(t, &config.settings(&t.name, Use::Test)));
+    }
+    for i in [Instance::Main, Instance::Test] {
+        let vm = t.as_instance(i);
+        if libvirt::is_running(&vm.domain())? {
+            return Ok(vm);
+        }
+    }
+    Ok(t.clone())
+}
+
 fn tty(catalog: &Catalog, target: &str, action: TtyAction) -> Result<()> {
-    let t = catalog.get(target)?;
+    let t = &running_vm(catalog, target)?;
     let tty = guest::Tty::new(t);
     match action {
         TtyAction::Start { size, log } => {
@@ -313,7 +413,8 @@ fn tty(catalog: &Catalog, target: &str, action: TtyAction) -> Result<()> {
 fn require_running(t: &Target) -> Result<()> {
     if !libvirt::is_running(&t.domain())? {
         bail!(
-            "{0} is not running; start it with `distrohop run {0}`",
+            "{} is not running; start it with `distrohop run {}`",
+            t.label(),
             t.name
         );
     }
@@ -366,45 +467,47 @@ fn ls(catalog: &Catalog) -> Result<()> {
 }
 
 fn vm_state(t: &Target) -> Result<String> {
-    let domain = t.domain();
+    let domain = t.main_domain();
     for (suffix, what) in BUILD_DOMAINS {
         if libvirt::is_running(&format!("{domain}{suffix}"))? {
             return Ok(format!("building ({what})"));
         }
     }
+    if libvirt::is_running(&t.as_instance(Instance::Test).domain())? {
+        return Ok("test VM running".to_string());
+    }
     Ok(libvirt::state(&domain)?.unwrap_or_else(|| "-".to_string()))
 }
 
-/// `run` (keep the last run's disk) and `reset` (fresh). `keep_console`: a reset of
-/// a domain running with `view`'s console keeps it; `test` always boots headless.
-fn boot(catalog: &Catalog, t: &Target, fresh: bool, keep_console: bool) -> Result<()> {
+/// `run` (keep the last run's disk) and `reset` (fresh) of the VM `t`, set up as `s`.
+fn boot(catalog: &Catalog, t: &Target, fresh: bool, s: &Settings) -> Result<()> {
     let domain = t.domain();
     let b = for_target(t, catalog)?;
     require_base(t, b.as_ref())?;
-    let dirs = TargetDirs::new(&t.name)?;
+    let dirs = TargetDirs::of(t)?;
     if !fresh && libvirt::is_running(&domain)? {
-        println!("{} is already running", t.name);
-        let ready = desktop::wait_ready(t, &b.ssh()?, Instant::now(), &dirs.run, DESKTOP_TIMEOUT)?;
-        println!("{}: desktop up ({})", t.name, ready.detail);
+        println!("{} is already running", t.label());
+        let ready = desktop::wait_ready(
+            t,
+            &b.ssh()?,
+            Instant::now(),
+            &dirs.run,
+            DESKTOP_TIMEOUT,
+            s.desktop_tweaks,
+        )?;
+        println!("{}: desktop up ({})", t.label(), ready.detail);
         return Ok(());
     }
     let _lock = onevm::lock(&format!(
         "distrohop {} {}",
         if fresh { "reset" } else { "run" },
-        t.name
+        t.label()
     ))?;
     onevm::ensure_alone(std::slice::from_ref(&domain))?;
-    // The console marker counts while its domain runs: a guest that shut itself
-    // down after `view` boots headless again.
-    let marker = dirs.console_marker();
-    let console = keep_console && marker.exists() && libvirt::is_running(&domain)?;
-    if !console {
-        let _ = fs::remove_file(&marker);
-    }
     let ssh = b.ssh()?;
     let t0 = Instant::now();
-    let booted = b.boot(fresh, console)?;
-    let ready = match after_start(t, &ssh, booted.started, &dirs, console) {
+    let booted = b.boot(fresh, s.spice())?;
+    let ready = match after_start(t, &ssh, booted.started, &dirs, s.desktop_tweaks) {
         Err(e) if interrupt::interrupted() => {
             let _ = libvirt::destroy(&domain);
             return Err(e.context(format!("{domain} was stopped")));
@@ -414,20 +517,17 @@ fn boot(catalog: &Catalog, t: &Target, fresh: bool, keep_console: bool) -> Resul
     match booted.reset_took {
         Some(reset) => println!(
             "{}: reset in {}, desktop up {} after the reset command ({})",
-            t.name,
+            t.label(),
             secs(reset),
             secs(booted.started.duration_since(t0) + ready.up()),
             ready.describe()
         ),
         None => println!(
             "{}: desktop up {} after VM start ({})",
-            t.name,
+            t.label(),
             secs(ready.up()),
             ready.describe()
         ),
-    }
-    if console {
-        println!("console on: `distrohop view {}` opens it", t.name);
     }
     Ok(())
 }
@@ -438,15 +538,15 @@ fn after_start(
     ssh: &ssh::Ssh,
     started: Instant,
     dirs: &TargetDirs,
-    console: bool,
+    tweaks: bool,
 ) -> Result<Ready> {
     let domain = t.domain();
-    if let Err(e) = libvirt::check_domain(&libvirt::dumpxml(&domain)?, console) {
+    if let Err(e) = libvirt::check_domain(&libvirt::dumpxml(&domain)?, true) {
         let _ = libvirt::destroy(&domain);
         return Err(e.context(format!("{domain} was stopped")));
     }
     fs::create_dir_all(&dirs.run)?;
-    desktop::wait_ready(t, ssh, started, &dirs.run, DESKTOP_TIMEOUT)
+    desktop::wait_ready(t, ssh, started, &dirs.run, DESKTOP_TIMEOUT, tweaks)
 }
 
 fn stop(catalog: &Catalog, name: Option<&str>) -> Result<()> {
@@ -456,15 +556,22 @@ fn stop(catalog: &Catalog, name: Option<&str>) -> Result<()> {
     };
     let mut stopped = 0;
     for t in chosen {
-        let dirs = TargetDirs::new(&t.name)?;
-        let _ = fs::remove_file(dirs.console_marker());
         let before = stopped;
-        if guest::Tty::new(t).stop().unwrap_or(false) {
-            println!("{}: closed its terminal", t.name);
+        // Under a test, its own VM only; else the target's own VM and its test VM.
+        let vms = match name {
+            Some(n) if Use::current(Use::Interactive) == Use::Test => {
+                vec![running_vm(catalog, n)?]
+            }
+            _ => vec![t.clone(), t.as_instance(Instance::Test)],
+        };
+        for vm in &vms {
+            if guest::Tty::new(vm).stop().unwrap_or(false) {
+                println!("{}: closed its terminal", vm.label());
+            }
         }
         // A build's VM, left by a build that was killed: it holds no state to keep.
         for (suffix, _) in BUILD_DOMAINS {
-            let build = format!("{}{suffix}", t.domain());
+            let build = format!("{}{suffix}", t.main_domain());
             if libvirt::is_running(&build)? {
                 libvirt::destroy(&build)?;
                 println!("{}: stopped its build VM {build}", t.name);
@@ -478,16 +585,19 @@ fn stop(catalog: &Catalog, name: Option<&str>) -> Result<()> {
             println!("{}: stopped its install VM (bcvk)", t.name);
             stopped += 1;
         }
-        let running = libvirt::is_running(&t.domain())?;
-        if running {
-            let t0 = Instant::now();
-            for_target(t, catalog)?.stop()?;
-            println!("{}: stopped in {}", t.name, secs(t0.elapsed()));
-            stopped += 1;
+        let mut running = false;
+        for vm in &vms {
+            if stop_vm(catalog, vm)? {
+                running = true;
+                stopped += 1;
+            }
         }
         // A passt whose domain never started (its start was killed in between).
-        for suffix in std::iter::once("").chain(BUILD_DOMAINS.map(|(s, _)| s)) {
-            let domain = format!("{}{suffix}", t.domain());
+        let domains = vms
+            .iter()
+            .map(|vm| vm.domain())
+            .chain(BUILD_DOMAINS.map(|(s, _)| format!("{}{s}", t.main_domain())));
+        for domain in domains {
             if libvirt::stop_passt(&domain)? {
                 println!("{}: stopped a leftover passt of {domain}", t.name);
                 stopped += 1;
@@ -503,46 +613,52 @@ fn stop(catalog: &Catalog, name: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn view(catalog: &Catalog, t: &Target) -> Result<()> {
+/// Shuts the VM `vm` down when it runs; `true` when it did.
+fn stop_vm(catalog: &Catalog, vm: &Target) -> Result<bool> {
+    if !libvirt::is_running(&vm.domain())? {
+        return Ok(false);
+    }
+    let t0 = Instant::now();
+    for_target(vm, catalog)?.stop()?;
+    println!("{}: stopped in {}", vm.label(), secs(t0.elapsed()));
+    Ok(true)
+}
+
+/// Opens the display of `name`'s running VM (booted first as `run` boots it), or with
+/// `uri_only` prints its address.
+fn view(catalog: &Catalog, config: &Config, name: &str, uri_only: bool) -> Result<()> {
+    let mut t = running_vm(catalog, name)?;
     let domain = t.domain();
-    let dirs = TargetDirs::new(&t.name)?;
     if libvirt::is_running(&domain)? {
         if !libvirt::dumpxml(&domain)?.contains("<graphics") {
             bail!(
-                "{0} is running without a console; `distrohop stop {0}`, then `distrohop view {0}` \
-                 (the run's disk is kept)",
+                "{} is running without a display (an older distrohop started it); \
+                 `distrohop stop {1}`, then `distrohop view {1}` (the run's disk is kept)",
+                t.label(),
                 t.name
             );
         }
     } else {
-        let b = for_target(t, catalog)?;
-        require_base(t, b.as_ref())?;
-        let _lock = onevm::lock(&format!("distrohop view {}", t.name))?;
-        onevm::ensure_alone(&[])?;
-        let ssh = b.ssh()?;
-        let booted = b.boot(false, true)?;
-        let ready = match after_start(t, &ssh, booted.started, &dirs, true) {
-            Err(e) if interrupt::interrupted() => {
-                let _ = libvirt::destroy(&domain);
-                return Err(e.context(format!("{domain} was stopped")));
-            }
-            r => r?,
-        };
-        println!(
-            "{}: desktop up {} after VM start ({})",
-            t.name,
-            secs(ready.up()),
-            ready.describe()
-        );
+        let (vm, s) = booted_vm(catalog, config, name)?;
+        boot(catalog, &vm, false, &s)?;
+        t = vm;
     }
-    fs::create_dir_all(&dirs.run)?;
-    fs::write(dirs.console_marker(), "")?;
-    let status = Command::new("virt-manager")
-        .args(["-c", libvirt::URI, "--show-domain-console", &domain])
-        .status()
-        .context("running virt-manager (is it installed?)")?;
+    let domain = t.domain();
+    let uri = libvirt::display(&domain)?;
+    if uri_only {
+        println!("{uri}");
+        return Ok(());
+    }
+    let viewer = config.settings(&t.name, Use::Interactive).viewer;
+    let status = match viewer.as_str() {
+        "remote-viewer" => Command::new("remote-viewer").arg(&uri).status(),
+        _ => Command::new("virt-manager")
+            .args(["-c", libvirt::URI, "--show-domain-console", &domain])
+            .status(),
+    }
+    .with_context(|| format!("running {viewer} (is it installed?)"))?;
     if !status.success() {
-        bail!("virt-manager failed");
+        bail!("{viewer} failed");
     }
     Ok(())
 }

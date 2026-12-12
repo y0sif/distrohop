@@ -2,8 +2,10 @@
 //!
 //! Per target, under `$XDG_DATA_HOME/distrohop/<target>/`:
 //! `base/` the sealed base (never written after the seal), `key/` the target's ssh
-//! key, `run/` the throwaway state of the current run, `build/` the files a build
-//! makes on the way, `logs/` console logs and build logs.
+//! key, `run/` the throwaway state of the target's own run, `run-test/` that of its
+//! test VM ([`Instance::Test`]), `build/` the files a build makes on the way, `logs/`
+//! console logs and build logs.
+//! The settings file is `$XDG_CONFIG_HOME/distrohop/config.toml` ([`crate::config`]).
 //! Downloads go to `$XDG_CACHE_HOME/distrohop/`, the artifacts of `distrohop test`
 //! runs to `$XDG_STATE_HOME/distrohop/runs/`, the VM lock and passt's sockets to
 //! `$XDG_RUNTIME_DIR/distrohop/`.
@@ -13,6 +15,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
+
+use crate::targets::{Instance, Target};
 
 fn xdg(var: &str, fallback: &str) -> Result<PathBuf> {
     if let Some(v) = std::env::var_os(var) {
@@ -39,6 +43,10 @@ pub fn state_root() -> Result<PathBuf> {
     Ok(xdg("XDG_STATE_HOME", ".local/state")?.join("distrohop"))
 }
 
+pub fn config_root() -> Result<PathBuf> {
+    Ok(xdg("XDG_CONFIG_HOME", ".config")?.join("distrohop"))
+}
+
 pub fn uid() -> Result<u32> {
     Ok(fs::metadata("/proc/self")
         .context("reading /proc/self")?
@@ -57,7 +65,7 @@ pub fn runtime_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// The directories of one target.
+/// The directories of one target's VM: `run` and `console_log` are its instance's.
 #[derive(Debug, Clone)]
 pub struct TargetDirs {
     pub base: PathBuf,
@@ -65,17 +73,27 @@ pub struct TargetDirs {
     pub run: PathBuf,
     pub build: PathBuf,
     pub logs: PathBuf,
+    /// The serial console's log of a run.
+    pub console_log: PathBuf,
+    root: PathBuf,
 }
 
 impl TargetDirs {
-    pub fn new(target: &str) -> Result<TargetDirs> {
-        let root = data_root()?.join(target);
+    /// The directories of `t`'s VM ([`Target::instance`]).
+    pub fn of(t: &Target) -> Result<TargetDirs> {
+        let root = data_root()?.join(&t.name);
+        let (run, console) = match t.instance {
+            Instance::Main => ("run", "console.log"),
+            Instance::Test => ("run-test", "console-test.log"),
+        };
         Ok(TargetDirs {
             base: root.join("base"),
             key: root.join("key"),
-            run: root.join("run"),
+            run: root.join(run),
             build: root.join("build"),
             logs: root.join("logs"),
+            console_log: root.join("logs").join(console),
+            root,
         })
     }
 
@@ -84,8 +102,8 @@ impl TargetDirs {
         self.key.join("id_ed25519")
     }
 
-    /// Present while `distrohop view` has asked for a console; `stop` removes it.
-    pub fn console_marker(&self) -> PathBuf {
-        self.run.join("console")
+    /// The run directories of every instance.
+    pub fn all_runs(&self) -> [PathBuf; 2] {
+        [self.root.join("run"), self.root.join("run-test")]
     }
 }

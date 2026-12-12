@@ -24,9 +24,10 @@ printf '#!/bin/sh\nexit 101\n' > /target/usr/sbin/policy-rc.d
 chmod 755 /target/usr/sbin/policy-rc.d
 export DEBIAN_FRONTEND=noninteractive
 
-# ssh for distrohop: Mint installs no ssh server.
+# ssh for distrohop: Mint installs no ssh server. spice-vdagent: clipboard and resize
+# with a SPICE viewer (Ubuntu's desktop has it, Mint's does not).
 in_target apt-get update
-in_target apt-get install -y openssh-server
+in_target apt-get install -y openssh-server spice-vdagent
 install -d -m 0700 /target/home/@USER@/.ssh
 # Untraced, here and at usermod: the key and the hash stay out of the install log.
 { set +x; } 2>/dev/null

@@ -8,6 +8,7 @@
 //! copied per run). The run's own UEFI variables are a copy of the base's, never the
 //! libvirt `<nvram template>`: with firmware autoselection libvirt refuses a
 //! template no firmware descriptor names. A reset deletes the overlay and that copy.
+//! Each instance of a target ([`crate::targets::Instance`]) has its own run.
 
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -21,7 +22,7 @@ use super::{BaseState, Booted};
 use crate::desktop::secs;
 use crate::image;
 use crate::interrupt;
-use crate::libvirt::{self, DomainSpec};
+use crate::libvirt::{self, DomainSpec, Spice};
 use crate::onevm;
 use crate::paths::TargetDirs;
 use crate::ssh::{Reply, Ssh};
@@ -42,7 +43,7 @@ impl<'a> Sealed<'a> {
     pub fn new(target: &'a Target) -> Result<Sealed<'a>> {
         Ok(Sealed {
             target,
-            dirs: TargetDirs::new(&target.name)?,
+            dirs: TargetDirs::of(target)?,
         })
     }
 
@@ -129,10 +130,19 @@ impl<'a> Sealed<'a> {
             .to_string())
     }
 
-    /// Removes the last run's overlay: it points at the base being replaced.
+    /// Removes this instance's run: its overlay and UEFI variables copy.
     pub fn drop_run(&self) {
         for f in [self.overlay(), self.run_vars()] {
             let _ = fs::remove_file(f);
+        }
+    }
+
+    /// Removes every instance's run: they point at the base being replaced.
+    pub fn drop_all_runs(&self) {
+        for dir in self.dirs.all_runs() {
+            for f in ["overlay.qcow2", "VARS.fd"] {
+                let _ = fs::remove_file(dir.join(f));
+            }
         }
     }
 
@@ -145,7 +155,7 @@ impl<'a> Sealed<'a> {
     /// waits for ssh. The domain is stopped and forgotten when the caller fails
     /// before [`FirstBoot::finish`].
     pub fn first_boot(&self, ssh_timeout: Duration) -> Result<FirstBoot> {
-        let name = format!("{}-firstboot", self.target.domain());
+        let name = format!("{}-firstboot", self.target.main_domain());
         let ssh = self.ssh()?;
         let base = self.base_disk();
         let vars = self.base_vars();
@@ -163,7 +173,7 @@ impl<'a> Sealed<'a> {
             net_socket: &net_socket,
             kernel_boot: None,
             cdroms: Vec::new(),
-            console: false,
+            spice: None,
         };
         libvirt::define(
             &name,
@@ -281,7 +291,7 @@ impl<'a> Sealed<'a> {
 
     /// Boots the run's overlay, made first when missing; `fresh` throws the last
     /// run away first. `build_time` goes into the hint when there is no base.
-    pub fn boot(&self, fresh: bool, console: bool, build_time: &str) -> Result<Booted> {
+    pub fn boot(&self, fresh: bool, spice: Spice, build_time: &str) -> Result<Booted> {
         if !self.sealed() {
             bail!(
                 "{0} has no base yet; build it with `distrohop build {0}` ({build_time})",
@@ -306,9 +316,9 @@ impl<'a> Sealed<'a> {
             self.new_overlay()?;
         }
         fs::create_dir_all(&self.dirs.logs)?;
-        let console_log = self.dirs.logs.join("console.log");
+        let console_log = &self.dirs.console_log;
         if fresh {
-            fs::write(&console_log, "")?;
+            fs::write(console_log, "")?;
         }
         let uuid = libvirt::uuid(&domain)?;
         let overlay = self.overlay();
@@ -319,18 +329,18 @@ impl<'a> Sealed<'a> {
             uuid: uuid.as_deref(),
             disk: &overlay,
             nvram: &vars,
-            serial_log: &console_log,
+            serial_log: console_log,
             ssh_port: Some(self.target.ssh_port),
             net_socket: &net_socket,
             kernel_boot: None,
             cdroms: Vec::new(),
-            console,
+            spice: Some(spice),
         };
         libvirt::define(
             &domain,
             &spec.to_xml(),
             &self.dirs.run.join("domain.xml"),
-            console,
+            true,
         )?;
         let reset_took = fresh.then(|| t0.elapsed());
         let started = Instant::now();

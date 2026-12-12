@@ -9,7 +9,7 @@ ARG BASE
 FROM ${BASE}
 
 # foot is the terminal Sway opens. PipeWire with its PulseAudio and ALSA ends (and
-# pactl) runs with no sound card, so a test can add a virtual microphone.
+# pactl) runs with or without a sound card, so a test can add a virtual microphone.
 RUN --mount=type=tmpfs,dst=/tmp \
     --mount=type=tmpfs,dst=/usr/lib/sysimage/cache/pacman/pkg \
     pacman -Syu --noconfirm --needed --ignore linux \
