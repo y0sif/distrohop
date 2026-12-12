@@ -21,7 +21,10 @@ fi
 # And only onto a blank disk: distrohop creates the install disk empty, so a partition table
 # (or any other signature) on it means this is not distrohop's install VM.
 disk=/dev/vda
-if found=$(blkid -p "$disk" 2>&1) || [ ! -b "$disk" ]; then
+# blkid -p exits 2 only when it finds nothing; 0 is a signature, 4 an error, 8 a clash.
+rc=0
+found=$(blkid -p "$disk" 2>&1) || rc=$?
+if [ ! -b "$disk" ] || [ "$rc" -ne 2 ]; then
   echo "DISTROHOP-NIXOS-""FAILED: $disk is not a blank disk (${found:-not a block device}); refusing" >&2
   exit 1
 fi

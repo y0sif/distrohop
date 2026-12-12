@@ -53,6 +53,13 @@ fn verdict_judges_the_typed_text() {
             "typed \"k round-foc-stump, so the lazy dog.\", not the sentence",
         ),
         (
+            "all but its last words lost",
+            "the lazy dog.",
+            journal(&[START, WAYLAND]),
+            false,
+            "typed \"the lazy dog.\", not the sentence",
+        ),
+        (
             "nothing typed, uinput denied",
             "",
             journal(&[START, UINPUT_OK, DENIED]),

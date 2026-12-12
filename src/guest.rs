@@ -203,7 +203,7 @@ pub fn tmux_run(socket: &str, args: &[&str]) -> Result<String> {
 /// Kills the private tmux server `socket` and removes its socket, which tmux leaves
 /// behind.
 pub fn tmux_kill(socket: &str) -> Result<()> {
-    let path = tmux_run(socket, &["display-message", "-p", "#{socket_path}"])?;
+    let path = tmux_run(socket, &["display-message", "-p", "#{socket_path}"]).unwrap_or_default();
     tmux_run(socket, &["kill-server"])?;
     let path = path.trim();
     if !path.is_empty() {
