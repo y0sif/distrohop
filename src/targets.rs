@@ -50,6 +50,18 @@ const EMBEDDED_FILES: &[(&str, &str)] = &[
         include_str!("../recipes/gentoo-sway/firstboot-info.sh"),
     ),
     (
+        "recipes/nixos-gnome/install.sh.in",
+        include_str!("../recipes/nixos-gnome/install.sh.in"),
+    ),
+    (
+        "recipes/nixos-gnome/configuration.nix.in",
+        include_str!("../recipes/nixos-gnome/configuration.nix.in"),
+    ),
+    (
+        "recipes/nixos-gnome/firstboot-info.sh",
+        include_str!("../recipes/nixos-gnome/firstboot-info.sh"),
+    ),
+    (
         "images/arch/Containerfile",
         include_str!("../images/arch/Containerfile"),
     ),
@@ -132,6 +144,10 @@ pub enum Installer {
     /// (the Handbook's steps) copied into the live root from the initrd's `/updates`
     /// and started by OpenRC's `local` service.
     GentooLivecd,
+    /// NixOS minimal ISO: its own boot entry, then a command typed on the live system's
+    /// serial console (the nixos user's autologin shell) runs the recipe's install script
+    /// (the manual's steps, `nixos-install`) from a second CD.
+    NixosInstall,
 }
 
 #[derive(Debug, Clone, Deserialize)]

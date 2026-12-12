@@ -7,6 +7,9 @@
 #    Typing step from the `backend` param), the optional modes skipped, the uinput and
 #    service rows done, finish. Every setup screen is saved. The tiny.en model is copied in
 #    from the host cache first (downloaded there once), so setup finds it on disk.
+#    On NixOS: the README's Nix line instead (`nix profile install`, a build from source),
+#    then `whisrs setup`; its uinput row names configuration instead of running commands,
+#    so that configuration goes in after setup, with `nixos-rebuild switch`.
 # 2. relogin=true restarts the guest after setup, as a user logs out and back in.
 # 3. A fake microphone, a terminal window writing what it receives to ~/dictated.txt,
 #    `whisrs toggle`, speech.wav played into the microphone (inside the guest), then the
@@ -62,7 +65,10 @@ collect() {
   g 'cat ~/.config/whisrs/config.toml' > "$A/whisrs-config.toml" 2>/dev/null
   g 'whisrs --version; sha256sum /usr/local/bin/whisrs /usr/local/bin/whisrsd; id
      ls -l /dev/uinput /etc/udev/rules.d; getfacl -p /dev/uinput 2>/dev/null; echo; cat /proc/bus/input/devices; loginctl
-     [ -d /run/systemd/system ] || { rc-status --user; ls -l ~/.config/rc/init.d ~/.config/rc/conf.d; }' \
+     [ -d /run/systemd/system ] || { rc-status --user; ls -l ~/.config/rc/init.d ~/.config/rc/conf.d; }
+     [ ! -e /etc/NIXOS ] || { nix --extra-experimental-features "nix-command flakes" profile list
+       readlink -f "$(command -v whisrs)" "$(command -v whisrsd)"; cat ~/.config/systemd/user/whisrs.service
+       getent group uinput; cat /etc/nixos/whisrs-uinput.nix; }' \
     > "$A/guest-state.txt" 2>&1
   [ -z "$build" ] || g "cat ~/$guest_local/curl.log" > "$A/local-curl.log" 2>/dev/null
   g "if [ -d /run/systemd/system ]; then
@@ -81,6 +87,8 @@ fail() {
 
 case $backend in auto | uinput) ;; *) fail "param backend must be auto or uinput, not \"$backend\"" ;; esac
 case $relogin in true | false) ;; *) fail "param relogin must be true or false, not \"$relogin\"" ;; esac
+[ "$DISTROHOP_DISTRO" != nixos ] || [ -z "$build" ] ||
+  fail "--local on NixOS: not supported yet (it needs a Nix build of the checkout)"
 
 # --- the interactive terminal and the setup screens
 
@@ -165,12 +173,40 @@ if [ -n "$build" ]; then
   # PATH in a subshell: the shim is curl for this one command only.
   oneliner="(PATH=\$HOME/$guest_local/bin:\$PATH; $oneliner)"
 fi
-say "installing whisrs with the README one-liner"
-dh tty "$T" start --log "$A/tty-raw.log" || fail "the interactive terminal did not start"
-type_in "$oneliner"
-keys Enter
-await_sudo 300 "setup 1/12" "Download failed" "Could not" "Unsupported"
-[ "$got" = "setup 1/12" ] || { screen installer; fail "installer: \"$got\" (the screen is in $last_screen)"; }
+if [ "$DISTROHOP_DISTRO" = nixos ]; then
+  # The README's Nix block: `nix profile install github:y0sif/whisrs`, then `whisrs setup`.
+  # Stock NixOS has Nix's `nix` command and flakes off; a user adds the flags its error names.
+  # The flake builds whisrs from source.
+  nixline='nix profile install github:y0sif/whisrs'
+  say "installing whisrs with the README's Nix line (a build from source)"
+  dh tty "$T" start --log "$A/tty-raw.log" || fail "the interactive terminal did not start"
+  type_in "$nixline && whisrs setup"
+  keys Enter
+  t_nix=$SECONDS
+  await 2700 "setup 1/12" "experimental Nix feature" "error:"
+  if [ "$got" = "experimental Nix feature" ]; then
+    screen nix-experimental
+    say "Nix: the nix command and flakes are off; again with --extra-experimental-features"
+    type_in "clear; nix --extra-experimental-features 'nix-command flakes' ${nixline#nix } && whisrs setup"
+    keys Enter
+    t_nix=$SECONDS
+    # Until `clear` has taken the old error off the screen.
+    for _ in $(seq 1 50); do
+      shows "experimental Nix feature" || break
+      sleep 0.2
+    done
+    await 2700 "setup 1/12" "error:"
+  fi
+  [ "$got" = "setup 1/12" ] || { screen installer; fail "nix profile install: \"$got\" (the screen is in $last_screen)"; }
+  say "nix profile install and whisrs setup's first screen after $((SECONDS - t_nix)) s"
+else
+  say "installing whisrs with the README one-liner"
+  dh tty "$T" start --log "$A/tty-raw.log" || fail "the interactive terminal did not start"
+  type_in "$oneliner"
+  keys Enter
+  await_sudo 300 "setup 1/12" "Download failed" "Could not" "Unsupported"
+  [ "$got" = "setup 1/12" ] || { screen installer; fail "installer: \"$got\" (the screen is in $last_screen)"; }
+fi
 
 # --- whisrs setup, step by step
 
@@ -231,12 +267,19 @@ screen review
 keys Enter
 
 await 20 "setup 12/12"
+# Until the checks have run and their rows are on screen.
+for _ in $(seq 1 150); do
+  shows "looking..." || break
+  sleep 0.2
+done
 screen checks
 if shows "permission denied: space installs"; then
   keys Space
   await_sudo 60 "the rule is in" "/dev/uinput can be written"
   screen uinput-row
 fi
+nixos_uinput=
+! shows "hardware.uinput.enable" || nixos_uinput=1
 keys j
 await 10 "▌ ○ service" "▌ ● service"
 if [ "$got" = "▌ ○ service" ]; then
@@ -245,7 +288,12 @@ if [ "$got" = "▌ ○ service" ]; then
 fi
 screen service-row
 keys Enter
-await 120 "Installation complete!"
+# install.sh's last line after setup; on NixOS (no install.sh) setup's own.
+if [ "$DISTROHOP_DISTRO" = nixos ]; then
+  await 120 "You're all set."
+else
+  await 120 "Installation complete!"
+fi
 screen finished
 "$D" tty "$T" screen --all > "$A/setup-scrollback.txt" 2>/dev/null
 dh tty "$T" stop
@@ -253,6 +301,27 @@ dh tty "$T" stop
 if [ -n "$build" ]; then
   g 'cd /usr/local/bin && sha256sum -c' < "$build/binaries.sha256" > "$A/local-installed.txt" 2>&1 ||
     fail "the installed whisrs is not the local build: $A/local-installed.txt"
+fi
+
+# NixOS: the uinput row's advice, as a user follows it: a module with its two settings,
+# imported from configuration.nix, then `nixos-rebuild switch`; the login after it counts.
+if [ -n "$nixos_uinput" ]; then
+  say "NixOS: setup's uinput advice (hardware.uinput.enable, the uinput group), nixos-rebuild switch"
+  g "bash -s -- $(printf %q "$DISTROHOP_PASSWORD") $DISTROHOP_USER" > "$A/nixos-uinput.txt" 2>&1 <<'EOF' ||
+set -eu
+pw=$1 user=$2
+S() { echo "$pw" | sudo -S -p '' "$@"; }
+S sh -c "printf '%s\n' '{ hardware.uinput.enable = true; users.users.$user.extraGroups = [ \"uinput\" ]; }' \
+  > /etc/nixos/whisrs-uinput.nix"
+S sed -i 's|\./hardware-configuration\.nix|& ./whisrs-uinput.nix|' /etc/nixos/configuration.nix
+cat /etc/nixos/whisrs-uinput.nix
+grep -n 'whisrs-uinput.nix' /etc/nixos/configuration.nix
+t0=$(date +%s)
+S -i nixos-rebuild switch 2>&1
+echo "nixos-rebuild switch took $(($(date +%s) - t0)) s"
+ls -l /dev/uinput; getent group uinput
+EOF
+    fail "NixOS: nixos-rebuild switch with setup's uinput advice failed (see $A/nixos-uinput.txt)"
 fi
 
 # --- relogin

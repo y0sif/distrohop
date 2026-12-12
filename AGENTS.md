@@ -56,6 +56,7 @@ cargo fmt --check
 - Mint recipe: no updater runs at boot; how, in `recipes/mint-cinnamon/late.sh.in`.
 - Mint boots `degraded`: stock `casper-md5check.service` fails every boot; leave it.
 - Gentoo recipe: the Handbook's install, no updater at boot; in `recipes/gentoo-sway/install.sh.in`.
+- NixOS recipe: typed on the ISO's serial console (`Typed`, `src/backend/disk.rs`); in `recipes/nixos-gnome/`.
 - OpenRC guests have no systemd user manager: see `session_prelude` and `mic_setup`.
 - GNOME and Cinnamon blank, lock or sleep when idle: off per run (`per_run`, `src/desktop.rs`).
 - GNOME Shell 46 can stall dark at start when a keyboard appears: see `wake` in `src/desktop.rs`.

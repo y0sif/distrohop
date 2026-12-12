@@ -1,0 +1,59 @@
+# distrohop's NixOS GNOME base: /etc/nixos/configuration.nix as install.sh puts it before
+# nixos-install, next to the hardware-configuration.nix nixos-generate-config writes. The
+# NixOS manual's UEFI install with GNOME, plus the test kit: GDM autologin, ssh with
+# distrohop's key, PipeWire, GNOME Terminal. `distrohop build` fills the @...@ placeholders.
+#
+# No updater or GC runs at boot: NixOS's defaults leave system.autoUpgrade, nix.gc and
+# nix.optimise off, and GNOME Software (PackageKit) comes only with flatpak.
+{ config, lib, pkgs, ... }:
+
+{
+  imports = [ ./hardware-configuration.nix ];
+
+  # systemd-boot without a menu wait; the kernel's messages on the serial console too.
+  boot.loader.systemd-boot.enable = true;
+  boot.loader.efi.canTouchEfiVariables = true;
+  boot.loader.timeout = 0;
+  boot.kernelParams = [ "console=tty1" "console=ttyS0,115200n8" ];
+
+  networking.hostName = "@HOSTNAME@";
+  networking.networkmanager.enable = true;
+  time.timeZone = "UTC";
+  i18n.defaultLocale = "en_US.UTF-8";
+
+  # GNOME (Wayland only), GDM logging the test user in. The getty on tty1 races GDM's
+  # autologin (the NixOS wiki's GNOME page).
+  services.displayManager.gdm.enable = true;
+  services.desktopManager.gnome.enable = true;
+  services.displayManager.autoLogin = {
+    enable = true;
+    user = "@USER@";
+  };
+  systemd.services."getty@tty1".enable = false;
+  systemd.services."autovt@tty1".enable = false;
+  # No first-login wizard or welcome tour over the test session.
+  services.gnome.gnome-initial-setup.enable = false;
+  environment.gnome.excludePackages = [ pkgs.gnome-tour ];
+  # The terminal distrohop opens windows with (GNOME on NixOS ships Console).
+  programs.gnome-terminal.enable = true;
+
+  # Sound: PipeWire with its PulseAudio server (the fake microphone is a pipewire-pulse module).
+  services.pipewire = {
+    enable = true;
+    pulse.enable = true;
+  };
+
+  # The test user: sudo through wheel, its password and distrohop's ssh key.
+  users.users.@USER@ = {
+    isNormalUser = true;
+    uid = 1000;
+    extraGroups = [ "wheel" ];
+    hashedPassword = "@PASSWORD_HASH@";
+    openssh.authorizedKeys.keys = [ "@SSH_PUBKEY@" ];
+  };
+  services.openssh.enable = true;
+
+  environment.systemPackages = with pkgs; [ acl curl ];
+
+  system.stateVersion = "26.11";
+}

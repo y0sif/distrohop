@@ -9,6 +9,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -26,22 +27,52 @@ use crate::{onevm, paths};
 
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(120 * 60);
 const SSH_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// From the install VM's start to the shell prompt a [`Typed`] command waits for.
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Installer specifics.
 struct InstallerKind {
-    kernel: &'static str,
-    initrd: &'static str,
-    cmdline: &'static str,
+    boot: Boot,
     /// The recipe's files the installer gets, placeholders filled: (file in the
     /// recipe, name the installer sees).
     files: &'static [(&'static str, &'static str)],
     seed: Seed,
+    /// Typed on the live system's serial console to start the install; `None` when
+    /// the installer starts it by itself.
+    typed: Option<Typed>,
     /// Printed on the serial console when the install fails.
     failed_marker: &'static str,
     /// Printed on the serial console as the install's last step.
     done_marker: &'static str,
     /// Waits, in the guest, for the work the installer left to the first boot.
     first_boot_wait: &'static str,
+}
+
+/// The installer's kernel, initrd and command line.
+enum Boot {
+    /// At fixed paths in the ISO.
+    Fixed {
+        kernel: &'static str,
+        initrd: &'static str,
+        cmdline: &'static str,
+    },
+    /// The ISO's own isolinux entry `label` (its paths change with every ISO), with
+    /// `extra` after its command line.
+    Isolinux {
+        label: &'static str,
+        extra: &'static str,
+    },
+}
+
+/// The ISO's isolinux config, where [`Boot::Isolinux`] reads its entry.
+const ISOLINUX_CFG: &str = "/isolinux/isolinux.cfg";
+
+/// A command line typed on the live system's serial console.
+struct Typed {
+    /// On the console once the shell there waits for input.
+    prompt: &'static str,
+    /// Typed, then Enter.
+    line: &'static str,
 }
 
 /// How the installer gets the recipe's files.
@@ -51,54 +82,69 @@ enum Seed {
     Cidata,
     /// In the installer's initrd: a cpio appended to it.
     Initrd,
+    /// On a second CD labelled [`SEED_LABEL`], which the typed command mounts.
+    Cd,
 }
+
+const SEED_LABEL: &str = "DISTROHOP";
+
+/// Nothing is left to the first boot: wait for systemd to settle.
+const SYSTEMD_SETTLED: &str = "s=$(timeout 600 systemctl is-system-running --wait); echo \"system $s\"; \
+                               [ \"$s\" = running ] || [ \"$s\" = degraded ]";
 
 fn installer(kind: Installer) -> InstallerKind {
     match kind {
         Installer::UbuntuAutoinstall => InstallerKind {
-            kernel: "/casper/vmlinuz",
-            initrd: "/casper/initrd",
-            // noprompt: no "remove the installation medium" prompt at poweroff.
-            cmdline: "autoinstall ds=nocloud noprompt console=tty1 console=ttyS0,115200n8",
+            boot: Boot::Fixed {
+                kernel: "/casper/vmlinuz",
+                initrd: "/casper/initrd",
+                // noprompt: no "remove the installation medium" prompt at poweroff.
+                cmdline: "autoinstall ds=nocloud noprompt console=tty1 console=ttyS0,115200n8",
+            },
             files: &[("user-data.in", "user-data")],
             seed: Seed::Cidata,
+            typed: None,
             failed_marker: "DISTROHOP-AUTOINSTALL-FAILED",
             done_marker: "DISTROHOP-LATE-END",
             // Exit 2: done, with recoverable errors (warnings); 1 is an error.
             first_boot_wait: "timeout 2400 cloud-init status --wait --long; rc=$?; [ $rc = 0 ] || [ $rc = 2 ]",
         },
         Installer::MintUbiquity => InstallerKind {
-            kernel: "/casper/vmlinuz",
-            initrd: "/casper/initrd.lz",
-            // As the ISO's own boot entry, plus automatic-ubiquity: the installer
-            // instead of the live desktop, every page whose questions are all
-            // preseeded skipped. casper loads /preseed.cfg from the initrd's root.
-            cmdline: "boot=casper username=mint hostname=mint automatic-ubiquity noprompt \
-                      console=tty1 console=ttyS0,115200n8",
+            boot: Boot::Fixed {
+                kernel: "/casper/vmlinuz",
+                initrd: "/casper/initrd.lz",
+                // As the ISO's own boot entry, plus automatic-ubiquity: the installer
+                // instead of the live desktop, every page whose questions are all
+                // preseeded skipped. casper loads /preseed.cfg from the initrd's root.
+                cmdline: "boot=casper username=mint hostname=mint automatic-ubiquity noprompt \
+                          console=tty1 console=ttyS0,115200n8",
+            },
             files: &[
                 ("preseed.cfg.in", "preseed.cfg"),
                 ("late.sh.in", "distrohop-late.sh"),
             ],
             seed: Seed::Initrd,
+            typed: None,
             failed_marker: "DISTROHOP-UBIQUITY-FAILED",
             done_marker: "DISTROHOP-LATE-END",
-            // Nothing is left to the first boot: wait for the boot to settle.
-            first_boot_wait: "s=$(timeout 600 systemctl is-system-running --wait); echo \"system $s\"; \
-                              [ \"$s\" = running ] || [ \"$s\" = degraded ]",
+            first_boot_wait: SYSTEMD_SETTLED,
         },
         Installer::GentooLivecd => InstallerKind {
-            kernel: "/boot/gentoo",
-            initrd: "/boot/gentoo.igz",
-            // As the ISO's own boot entry, without `dokeymap` (it asks for a keymap), and
-            // the ISO by device (the only CD), not by its dated label. dracut's
-            // live-updates hook copies the initrd's /updates into the live root.
-            cmdline: "nodhcp root=live:/dev/sr0 rd.live.dir=/ \
-                      rd.live.squashimg=image.squashfs cdroot console=tty1 console=ttyS0,115200n8",
+            boot: Boot::Fixed {
+                kernel: "/boot/gentoo",
+                initrd: "/boot/gentoo.igz",
+                // As the ISO's own boot entry, without `dokeymap` (it asks for a keymap), and
+                // the ISO by device (the only CD), not by its dated label. dracut's
+                // live-updates hook copies the initrd's /updates into the live root.
+                cmdline: "nodhcp root=live:/dev/sr0 rd.live.dir=/ \
+                          rd.live.squashimg=image.squashfs cdroot console=tty1 console=ttyS0,115200n8",
+            },
             files: &[
                 ("install.sh.in", "updates/root/distrohop-install.sh"),
                 ("distrohop.start.in", "updates/etc/local.d/distrohop.start"),
             ],
             seed: Seed::Initrd,
+            typed: None,
             failed_marker: "DISTROHOP-GENTOO-FAILED",
             done_marker: "DISTROHOP-LATE-END",
             // Nothing is left to the first boot: wait until OpenRC has started the
@@ -106,6 +152,32 @@ fn installer(kind: Installer) -> InstallerKind {
             first_boot_wait: "timeout 600 sh -c 'until [ \"$(rc-status --runlevel)\" = default ] && \
                               ! rc-status --all 2>/dev/null | grep -q starting; do sleep 2; done'; s=$?; \
                               rc-status default; [ $s = 0 ]",
+        },
+        Installer::NixosInstall => InstallerKind {
+            // The ISO's default entry, its stage 2 messages and a getty on the serial
+            // console too (the last console= is /dev/console).
+            boot: Boot::Isolinux {
+                label: "boot",
+                extra: "console=tty1 console=ttyS0,115200n8",
+            },
+            files: &[
+                ("install.sh.in", "install.sh"),
+                ("configuration.nix.in", "configuration.nix"),
+            ],
+            seed: Seed::Cd,
+            // The ISO logs the nixos user in on every getty, the serial one included;
+            // its sudo takes no password. `sudo -i`: root's login environment, as the
+            // manual installs (NIX_PATH names the ISO's channel). The marker is split so
+            // the console's echo of this line does not hold it.
+            typed: Some(Typed {
+                prompt: "nixos@nixos:~]$",
+                line: "sudo mkdir -p /run/distrohop && \
+                       sudo mount -o ro /dev/disk/by-label/DISTROHOP /run/distrohop && \
+                       sudo -i bash /run/distrohop/install.sh || echo DISTROHOP-NIXOS-\"\"FAILED: the typed command",
+            }),
+            failed_marker: "DISTROHOP-NIXOS-FAILED",
+            done_marker: "DISTROHOP-LATE-END",
+            first_boot_wait: SYSTEMD_SETTLED,
         },
     }
 }
@@ -204,24 +276,33 @@ impl<'a> Disk<'a> {
             fs::write(local, &text)?;
             files.push((*dst, text));
         }
+        // A seed CD holding the files, plus `more` (in the build directory).
+        let seed_cd = |label: &str, more: &[&str]| -> Result<PathBuf> {
+            let seed = b.join("seed.iso");
+            let _ = fs::remove_file(&seed);
+            let mut cmd = Command::new("xorriso");
+            cmd.args(["-as", "mkisofs", "-quiet", "-o"])
+                .arg(&seed)
+                .args(["-V", label, "-J", "-r"]);
+            for dst in files
+                .iter()
+                .map(|(dst, _)| *dst)
+                .chain(more.iter().copied())
+            {
+                cmd.arg(b.join(dst));
+            }
+            run_tool(&mut cmd)?;
+            Ok(seed)
+        };
         match kind.seed {
             Seed::Cidata => {
                 fs::write(
                     b.join("meta-data"),
                     format!("instance-id: {hostname}-install\nlocal-hostname: {hostname}\n"),
                 )?;
-                let seed = b.join("seed.iso");
-                let _ = fs::remove_file(&seed);
-                let mut cmd = Command::new("xorriso");
-                cmd.args(["-as", "mkisofs", "-quiet", "-o"])
-                    .arg(&seed)
-                    .args(["-V", "CIDATA", "-J", "-r"]);
-                for (dst, _) in &files {
-                    cmd.arg(b.join(dst));
-                }
-                run_tool(cmd.arg(b.join("meta-data")))?;
-                Ok(seed)
+                seed_cd("CIDATA", &["meta-data"])
             }
+            Seed::Cd => seed_cd(SEED_LABEL, &[]),
             Seed::Initrd => {
                 let seed = b.join("seed.cpio");
                 let entries: Vec<(&str, &[u8])> =
@@ -232,26 +313,46 @@ impl<'a> Disk<'a> {
         }
     }
 
-    /// The installer's kernel and initrd, out of the ISO (rootless, no mount).
-    fn extract_boot(&self, iso: &Path, kind: &InstallerKind) -> Result<(PathBuf, PathBuf)> {
-        let kernel = self.base.dirs.build.join("vmlinuz");
-        let initrd = self.base.dirs.build.join("initrd");
-        for f in [&kernel, &initrd] {
+    /// The installer's kernel and initrd, out of the ISO (rootless, no mount), and its
+    /// command line.
+    fn extract_boot(&self, iso: &Path, kind: &InstallerKind) -> Result<(PathBuf, PathBuf, String)> {
+        let b = &self.base.dirs.build;
+        let kernel = b.join("vmlinuz");
+        let initrd = b.join("initrd");
+        let cfg = b.join("isolinux.cfg");
+        for f in [&kernel, &initrd, &cfg] {
             let _ = fs::remove_file(f);
         }
-        run_tool(
-            Command::new("xorriso")
-                .args(["-osirrox", "on", "-indev"])
+        let extract = |from: &str, to: &Path| {
+            let mut cmd = Command::new("xorriso");
+            cmd.args(["-osirrox", "on", "-indev"])
                 .arg(iso)
-                .args(["-extract", kind.kernel])
-                .arg(&kernel)
-                .args(["-extract", kind.initrd])
+                .args(["-extract", from])
+                .arg(to);
+            cmd
+        };
+        let (from_kernel, from_initrd, cmdline) = match kind.boot {
+            Boot::Fixed {
+                kernel,
+                initrd,
+                cmdline,
+            } => (kernel.to_string(), initrd.to_string(), cmdline.to_string()),
+            Boot::Isolinux { label, extra } => {
+                run_tool(&mut extract(ISOLINUX_CFG, &cfg))?;
+                let (k, i, append) = isolinux_entry(&fs::read_to_string(&cfg)?, label)
+                    .with_context(|| format!("{ISOLINUX_CFG} in {}", iso.display()))?;
+                (k, i, format!("{append} {extra}").trim().to_string())
+            }
+        };
+        run_tool(
+            extract(&from_kernel, &kernel)
+                .args(["-extract", &from_initrd])
                 .arg(&initrd),
         )?;
         for f in [&kernel, &initrd] {
             fs::set_permissions(f, fs::Permissions::from_mode(0o644))?;
         }
-        Ok((kernel, initrd))
+        Ok((kernel, initrd, cmdline))
     }
 
     /// Appends a cpio to the extracted initrd. The kernel unpacks concatenated
@@ -270,10 +371,10 @@ impl<'a> Disk<'a> {
     }
 
     fn install(&self, iso: &Path, seed: &Path, kind: &InstallerKind) -> Result<Duration> {
-        let (kernel, initrd) = self.extract_boot(iso, kind)?;
+        let (kernel, initrd, cmdline) = self.extract_boot(iso, kind)?;
         let mut cdroms = vec![iso];
         match kind.seed {
-            Seed::Cidata => cdroms.push(seed),
+            Seed::Cidata | Seed::Cd => cdroms.push(seed),
             Seed::Initrd => Self::append_to_initrd(&initrd, seed)?,
         }
         let base = self.base.base_disk();
@@ -304,7 +405,7 @@ impl<'a> Disk<'a> {
             kernel_boot: Some(KernelBoot {
                 kernel: &kernel,
                 initrd: &initrd,
-                cmdline: kind.cmdline,
+                cmdline: &cmdline,
             }),
             cdroms,
             console: false,
@@ -323,6 +424,7 @@ impl<'a> Disk<'a> {
             console_log.display()
         ));
         let mut rounds = 0u32;
+        let mut to_type = kind.typed.as_ref();
         loop {
             interrupt::sleep(Duration::from_secs(10))?;
             if !libvirt::is_running(&name)? {
@@ -330,6 +432,21 @@ impl<'a> Disk<'a> {
             }
             let console =
                 String::from_utf8_lossy(&fs::read(&console_log).unwrap_or_default()).into_owned();
+            if let Some(typed) = to_type {
+                if console.contains(typed.prompt) {
+                    type_on_serial(&name, &format!("{name}-serial"), typed.line)?;
+                    self.base
+                        .log("typed the install command on the serial console");
+                    to_type = None;
+                } else if t0.elapsed() > PROMPT_TIMEOUT {
+                    self.base.shot(&name, "install-noprompt.png");
+                    bail!(
+                        "no shell prompt on the installer's serial console after {}; see {}",
+                        secs(PROMPT_TIMEOUT),
+                        console_log.display()
+                    );
+                }
+            }
             if console.contains(kind.failed_marker) {
                 self.base.shot(&name, "install-failed.png");
                 bail!(
@@ -384,9 +501,10 @@ impl<'a> Disk<'a> {
         let user = sh_quote(&self.target().user);
         let t_desktop = Instant::now();
         loop {
-            if let Reply::Ran { ok: true, .. } =
-                ssh.run(&format!("pgrep -u {user} -x {}", sh_quote(d.process)))?
-            {
+            if let Reply::Ran { ok: true, .. } = ssh.run(&format!(
+                "pgrep -u {user} -x {}",
+                sh_quote(&d.process_pattern())
+            ))? {
                 break;
             }
             if !libvirt::is_running(&name)? {
@@ -500,6 +618,83 @@ impl Backend for Disk<'_> {
 
     fn ssh(&self) -> Result<Ssh> {
         self.base.ssh()
+    }
+}
+
+/// Types `line` and Enter on a running domain's serial console: `virsh console` in a
+/// private tmux server (`tmux -L socket`, no config file), never the user's own; the
+/// server is gone when this returns.
+fn type_on_serial(domain: &str, socket: &str, line: &str) -> Result<()> {
+    need(&["tmux"])?;
+    let tmux = || {
+        let mut cmd = Command::new("tmux");
+        cmd.env_remove("TMUX")
+            .env_remove("TMUX_TMPDIR")
+            .args(["-L", socket, "-f", "/dev/null"])
+            .process_group(0);
+        cmd
+    };
+    run_tool(
+        tmux()
+            .args(["new-session", "-d", "-s", "serial", "-x", "200", "-y", "50"])
+            .args(["virsh", "-c", libvirt::URI, "console", "--force", domain]),
+    )?;
+    let typed = (|| {
+        // virsh prints its escape character once it holds the console.
+        let t0 = Instant::now();
+        loop {
+            let out = tmux()
+                .args(["capture-pane", "-p", "-t", "serial"])
+                .stdin(Stdio::null())
+                .output()?;
+            if String::from_utf8_lossy(&out.stdout).contains("Escape character") {
+                break;
+            }
+            if t0.elapsed() > Duration::from_secs(30) {
+                bail!("`virsh console {domain}` did not connect in 30 s");
+            }
+            interrupt::sleep(Duration::from_millis(200))?;
+        }
+        run_tool(tmux().args(["send-keys", "-t", "serial", "-l", line]))?;
+        run_tool(tmux().args(["send-keys", "-t", "serial", "Enter"]))?;
+        // Until the guest has read it.
+        interrupt::sleep(Duration::from_secs(2))
+    })();
+    let socket_path = tmux()
+        .args(["display-message", "-p", "#{socket_path}"])
+        .stdin(Stdio::null())
+        .output();
+    let _ = tmux().args(["kill-server"]).stdin(Stdio::null()).output();
+    if let Ok(out) = socket_path {
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !path.is_empty() {
+            let _ = fs::remove_file(path);
+        }
+    }
+    typed
+}
+
+/// The kernel, initrd and APPEND line of the `label` entry in an isolinux config.
+fn isolinux_entry(cfg: &str, label: &str) -> Result<(String, String, String)> {
+    let (mut kernel, mut initrd, mut append) = (None, None, String::new());
+    let mut inside = false;
+    for line in cfg.lines() {
+        let line = line.trim();
+        let (key, rest) = line
+            .split_once(char::is_whitespace)
+            .map_or((line, ""), |(k, r)| (k, r.trim()));
+        match key.to_ascii_uppercase().as_str() {
+            "LABEL" if inside => break,
+            "LABEL" => inside = rest == label,
+            "LINUX" | "KERNEL" if inside => kernel = Some(rest.to_string()),
+            "INITRD" if inside => initrd = Some(rest.to_string()),
+            "APPEND" if inside => append = rest.to_string(),
+            _ => {}
+        }
+    }
+    match (kernel, initrd) {
+        (Some(k), Some(i)) => Ok((k, i, append)),
+        _ => bail!("no `LABEL {label}` entry with LINUX and INITRD"),
     }
 }
 

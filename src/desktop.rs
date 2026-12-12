@@ -56,9 +56,16 @@ const DESKTOPS: &[Desktop] = &[
         // empty, and input goes nowhere, until that keyboard is gone. Leaving its VT
         // and coming back makes it set the mode again and draw.
         wake: "vt=$(S fgconsole) && S chvt $((vt == 3 ? 4 : 3)) && sleep 1 && S chvt \"$vt\"",
-        // GNOME blanks and locks after 5 min idle; a test run must not.
+        // GNOME blanks and locks after 5 min idle; a test run must not. Upstream GNOME
+        // starts in the overview, where keys go to its search and not to a window opened
+        // later: leave it when it is open (Ubuntu's starts on the desktop).
         per_run: "gsettings set org.gnome.desktop.session idle-delay 0 && \
-                  gsettings set org.gnome.desktop.screensaver lock-enabled false",
+                  gsettings set org.gnome.desktop.screensaver lock-enabled false && \
+                  if gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell \
+                  --method org.freedesktop.DBus.Properties.Get org.gnome.Shell OverviewActive | \
+                  grep -q true; then gdbus call --session --dest org.gnome.Shell \
+                  --object-path /org/gnome/Shell --method org.freedesktop.DBus.Properties.Set \
+                  org.gnome.Shell OverviewActive '<false>' >/dev/null; fi",
         terminal: "gnome-terminal --title=\"$title\" -- sh -c \"$cmd\"",
         // GNOME Shell takes no focus requests from clients (Shell.Eval is locked
         // since GNOME 41); a window launched from the session gets the focus.
@@ -102,6 +109,18 @@ const DESKTOPS: &[Desktop] = &[
     },
 ];
 
+impl Desktop {
+    /// A `pgrep -x` pattern for the main process: its name, or the name it runs under on
+    /// NixOS, where makeWrapper starts `.<name>-wrapped` (the kernel keeps 15 bytes of it).
+    pub fn process_pattern(&self) -> String {
+        let wrapped: String = format!(".{}-wrapped", self.process)
+            .chars()
+            .take(15)
+            .collect();
+        format!("{}|{}", self.process, wrapped.replace('.', "\\."))
+    }
+}
+
 pub fn lookup(name: &str) -> Result<&'static Desktop> {
     DESKTOPS
         .iter()
@@ -117,7 +136,9 @@ pub fn lookup(name: &str) -> Result<&'static Desktop> {
 /// desktop's main process started; the session type, and no trace of ssh. Fails
 /// when there is no graphical session.
 pub fn session_prelude(t: &Target) -> String {
-    let process = lookup(&t.desktop).map(|d| d.process).unwrap_or("");
+    let (process, pattern) = lookup(&t.desktop)
+        .map(|d| (d.process, d.process_pattern()))
+        .unwrap_or_default();
     format!(
         r#"distrohop_keep() {{
   case ${{1%%=*}} in
@@ -136,7 +157,7 @@ if distrohop_env=$(systemctl --user show-environment 2>/dev/null); then
 $distrohop_env
 DISTROHOP_ENV
 else
-  distrohop_pid=$(pgrep -u "$(id -u)" -xo {process})
+  distrohop_pid=$(pgrep -u "$(id -u)" -xo {pattern})
   distrohop_pid=$(pgrep -u "$(id -u)" -o -P "${{distrohop_pid:-0}}" || echo "$distrohop_pid")
   distrohop_from="the environment of the first process {name} started (no systemd user manager)"
   # Values come raw, one per NUL-ended line.
@@ -155,7 +176,7 @@ if [ -z "${{WAYLAND_DISPLAY:-}}${{DISPLAY:-}}" ]; then
 fi
 unset distrohop_from
 "#,
-        process = sh_quote(process),
+        pattern = sh_quote(&pattern),
         name = process,
         session = t.session,
     )
@@ -170,11 +191,11 @@ for s in $(loginctl list-sessions --no-legend | awk -v u={user} '$3==u {{print $
 done
 [ -n \"$sid\" ] || exit 1
 state=$(loginctl show-session \"$sid\" -p State --value)
-pgrep -u {user} -x {process} >/dev/null || exit 1
+pgrep -u {user} -x {pattern} >/dev/null || exit 1
 {answers}
 echo \"$detail, {session} session $sid $state\"",
         session = t.session,
-        process = sh_quote(d.process),
+        pattern = sh_quote(&d.process_pattern()),
         answers = d.answers,
     )
 }

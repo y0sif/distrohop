@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# distrohop's unattended NixOS install, run as root (`sudo -i`) in the minimal ISO's live
+# system from the DISTROHOP seed CD: `distrohop build` types the command on the live
+# system's serial console, where the ISO logs the nixos user in. Output on that console.
+# The NixOS manual's UEFI install: GPT with an ext4 root, an 8 GB swap partition (a Rust
+# build from source, whisrs's Nix install, does not fit in the VM's 4 GiB without it) and a
+# 512 MB ESP, nixos-generate-config, the recipe's configuration.nix, nixos-install from the
+# ISO's own nixos channel (its packages from cache.nixos.org). `distrohop build` fills the
+# @...@ placeholders. Prints DISTROHOP-LATE-END and powers off when it all went through.
+set -Eeuo pipefail
+trap 'echo "DISTROHOP-NIXOS-""FAILED at line $LINENO"; exit 1' ERR
+export PS4='+ $(date -u +%T) '
+# Only ever in the NixOS live ISO (it wipes $disk): a NixOS whose root is a tmpfs and whose
+# store comes from the ISO mounted at /iso. Never a copy run anywhere else.
+if ! { [ -e /etc/NIXOS ] && [ -e /iso/nix-store.squashfs ] &&
+  [ "$(findmnt -n -o FSTYPE /)" = tmpfs ]; }; then
+  echo "DISTROHOP-NIXOS-""FAILED: not the NixOS live ISO; refusing" >&2
+  exit 1
+fi
+set -x
+echo "DISTROHOP-LATE-START $(date -u +%FT%TZ)"
+cat /proc/net/dev > /tmp/netdev-start.txt
+seed=$(cd "$(dirname "$0")" && pwd)
+disk=/dev/vda
+channel=/nix/var/nix/profiles/per-user/root/channels/nixos
+{ nixos-version; cat "$channel/.git-revision" || true; echo; } | tee /tmp/iso.txt
+
+# The live system's DHCP (NetworkManager; passt answers it), then DNS.
+for _ in $(seq 1 90); do
+  getent hosts cache.nixos.org >/dev/null && break
+  sleep 2
+done
+getent hosts cache.nixos.org
+
+# Partitioning, formatting and swap, the manual's UEFI (GPT) steps; nixos-generate-config
+# records the swap that is on.
+parted -s "$disk" -- mklabel gpt
+parted -s "$disk" -- mkpart root ext4 512MB -8GB
+parted -s "$disk" -- mkpart swap linux-swap -8GB 100%
+parted -s "$disk" -- mkpart ESP fat32 1MB 512MB
+parted -s "$disk" -- set 3 esp on
+udevadm settle
+mkfs.ext4 -q -F -L nixos "${disk}1"
+mkswap -L swap "${disk}2"
+mkfs.fat -F 32 -n boot "${disk}3"
+udevadm settle
+mount /dev/disk/by-label/nixos /mnt
+mkdir -p /mnt/boot
+mount -o umask=077 /dev/disk/by-label/boot /mnt/boot
+swapon "${disk}2"
+
+nixos-generate-config --root /mnt
+cp "$seed/configuration.nix" /mnt/etc/nixos/configuration.nix
+cat /mnt/etc/nixos/hardware-configuration.nix
+
+nixos-install --no-root-passwd
+
+swapoff "${disk}2"
+install -d -m 0700 /mnt/root
+cp /tmp/netdev-start.txt /mnt/root/distrohop-netdev-start.txt
+cat /proc/net/dev > /mnt/root/distrohop-netdev-end.txt
+cp /tmp/iso.txt /mnt/root/distrohop-iso.txt
+umount -R /mnt
+echo "DISTROHOP-LATE-END $(date -u +%FT%TZ)"
+sync
+poweroff

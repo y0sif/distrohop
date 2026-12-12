@@ -24,8 +24,9 @@ use crate::scenario::{self, Outcome};
 use crate::targets::{Catalog, Target};
 use crate::{interrupt, onevm, paths};
 
-/// How long a scenario may run on one target.
-const SCENARIO_LIMIT: Duration = Duration::from_secs(30 * 60);
+/// How long a scenario may run on one target: whisrs-dictation on NixOS builds whisrs
+/// from source in the guest (its documented Nix install), about 25 min of it.
+const SCENARIO_LIMIT: Duration = Duration::from_secs(60 * 60);
 /// `--local`'s build: a cold whisrs build, builder image included, took 20 min; a
 /// stalled download must not hold the VM lock forever.
 const LOCAL_BUILD_LIMIT: Duration = Duration::from_secs(60 * 60);
