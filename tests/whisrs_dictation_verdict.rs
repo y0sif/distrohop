@@ -39,6 +39,13 @@ fn verdict_judges_the_typed_text() {
             "via uinput",
         ),
         (
+            "the middle misheard another way (less silence before the speech)",
+            "The Wic Round Foc Stump Sover Lazy Dog.",
+            journal(&[START, WAYLAND]),
+            true,
+            "via the Wayland virtual keyboard",
+        ),
+        (
             "the start lost",
             "k round-foc-stump, so the lazy dog.",
             journal(&[START, WAYLAND]),
