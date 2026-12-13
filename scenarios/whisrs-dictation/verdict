@@ -26,10 +26,11 @@ message() { sed -E 's/^.*[0-9]Z +(TRACE|DEBUG|INFO|WARN|ERROR) +[A-Za-z0-9_:]+: 
 
 # The newest entry stamped after SINCE: serde's one line, "timestamp" then "text", whose
 # escapes are \" \\ and the two control characters whisrs keeps (\n, \t).
-found= said=
+found= said= parsed=0
 since=$(date -d "@$4" +%s%N 2>/dev/null) || since=
 while IFS=$'\t' read -r stamp text; do
   ns=$(date -d "$stamp" +%s%N 2>/dev/null) || continue
+  parsed=$((parsed + 1))
   if [ -n "$since" ] && ((ns >= since)); then
     found=1 said=$text
   fi
@@ -53,7 +54,16 @@ if [ -z "$typed" ]; then
   exit 1
 fi
 if [ -z "$found" ]; then
-  echo "typed \"$typed\", but no history entry from this dictation (history off, or an older whisrs)"
+  if [ -z "$since" ]; then
+    why="the dictation's start time is missing"
+  elif [ ! -s "$3" ]; then
+    why="no history entries (history off, or an older whisrs)"
+  elif ((parsed == 0)); then
+    why="no history entry in a form this verdict reads"
+  else
+    why="no history entry from this dictation, only older ones"
+  fi
+  echo "typed \"$typed\", but $why"
   exit 1
 fi
 if [ "$typed" != "$said" ]; then
