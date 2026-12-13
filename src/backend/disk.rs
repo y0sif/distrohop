@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use super::sealed::{BuildDomain, QEMU_IMG, Sealed, need, run_tool};
 use super::{Backend, BaseState, Booted, human_bytes};
 use crate::desktop::{self, secs};
-use crate::libvirt::{self, DomainSpec, KernelBoot, Spice};
+use crate::libvirt::{self, BUILD_SIZE, DomainSpec, KernelBoot, Size, Spice};
 use crate::ssh::{Reply, Ssh, sh_quote};
 use crate::targets::{Catalog, DiskSpec, Installer, Target};
 use crate::{guest, interrupt};
@@ -403,6 +403,7 @@ impl<'a> Disk<'a> {
         let net_socket = libvirt::net_socket(&name)?;
         let spec = DomainSpec {
             name: &name,
+            size: BUILD_SIZE,
             uuid: uuid.as_deref(),
             disk: &base,
             nvram: &vars,
@@ -417,12 +418,7 @@ impl<'a> Disk<'a> {
             cdroms,
             spice: None,
         };
-        libvirt::define(
-            &name,
-            &spec.to_xml(),
-            &self.base.dirs.build.join("install.xml"),
-            false,
-        )?;
+        libvirt::define(&spec, &self.base.dirs.build.join("install.xml"))?;
         let t0 = Instant::now();
         onevm::start(&spec)?;
         let mut guard = BuildDomain::new(name.clone());
@@ -577,7 +573,7 @@ impl Backend for Disk<'_> {
         self.base.log("build started");
         let iso = self.fetch_iso()?;
         let public_key = self.base.ensure_key()?;
-        onevm::ensure_alone(&[])?;
+        onevm::check()?;
         self.base.drop_all_runs();
         let installed = dirs.build.join("installed");
         let first_booted = dirs.build.join("first-booted");
@@ -629,8 +625,8 @@ impl Backend for Disk<'_> {
         Ok(self.base.base_state())
     }
 
-    fn boot(&self, fresh: bool, spice: Spice) -> Result<Booted> {
-        self.base.boot(fresh, spice, "about an hour")
+    fn boot(&self, fresh: bool, spice: Spice, size: Size) -> Result<Booted> {
+        self.base.boot(fresh, spice, size, "about an hour")
     }
 
     fn drop_run(&self) {

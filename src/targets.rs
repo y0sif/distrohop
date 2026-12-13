@@ -219,8 +219,8 @@ struct RawTarget {
 
 /// Which VM of a target: its own, which `run`, `reset` and `view` boot, or the one
 /// `distrohop test` boots with test.overlay = "own" ([`crate::config`]), with a domain,
-/// disk and UEFI variables of its own. Both forward the target's `ssh_port`: one VM
-/// runs at a time. Several at once would give the test VM a port of its own.
+/// disk and UEFI variables of its own. Both forward the target's `ssh_port`, so the two
+/// never run together ([`crate::onevm`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Instance {
     Main,

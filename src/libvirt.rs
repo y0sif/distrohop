@@ -13,7 +13,7 @@
 //! - no host devices: no `<hostdev>`, evdev or passthrough input, usb-host or
 //!   input-linux; `<redirdev>` only of type spicevmc (a slot a SPICE client fills with a
 //!   device its user picks), and `<channel>` only SPICE's agent channel;
-//! - at most 4 GiB of memory.
+//! - the memory and vCPUs distrohop asked for ([`Size`]).
 //!
 //! `virsh define` refuses to replace a domain of the same name with a different
 //! `<uuid>`, so a redefine reuses the uuid libvirt already has.
@@ -28,8 +28,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 pub const URI: &str = "qemu:///session";
-pub const MEMORY_MIB: u32 = 4096;
-pub const VCPUS: u32 = 4;
 pub const OVMF_CODE: &str = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
 pub const OVMF_VARS: &str = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
 const EMULATOR: &str = "/usr/bin/qemu-system-x86_64";
@@ -101,13 +99,17 @@ pub fn uuid(name: &str) -> Result<Option<String>> {
         .map(|l| l.trim().to_string()))
 }
 
-/// Writes `xml` to `path`, defines it, and checks what libvirt defined; `graphics`:
-/// a run's domain, with its SPICE display.
-pub fn define(name: &str, xml: &str, path: &Path, graphics: bool) -> Result<()> {
-    std::fs::write(path, xml).with_context(|| format!("writing {}", path.display()))?;
+/// Writes the domain's XML to `path`, defines it, and checks what libvirt defined.
+pub fn define(spec: &DomainSpec, path: &Path) -> Result<()> {
+    std::fs::write(path, spec.to_xml()).with_context(|| format!("writing {}", path.display()))?;
     run(&["define", &path.to_string_lossy()])?;
-    check_domain(&run(&["dumpxml", "--inactive", name])?, graphics)
-        .with_context(|| format!("domain {name} as libvirt defined it"))
+    let name = spec.name;
+    check_domain(
+        &run(&["dumpxml", "--inactive", name])?,
+        spec.spice.is_some(),
+        spec.size,
+    )
+    .with_context(|| format!("domain {name} as libvirt defined it"))
 }
 
 /// The address a running domain's display listens on (`spice://127.0.0.1:5900`).
@@ -218,9 +220,23 @@ impl Spice {
     }
 }
 
+/// A domain's memory and virtual CPUs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Size {
+    pub memory_mib: u32,
+    pub vcpus: u32,
+}
+
+/// What a build's domains get (bcvk's install VM too), whatever the settings say.
+pub const BUILD_SIZE: Size = Size {
+    memory_mib: 4096,
+    vcpus: 4,
+};
+
 /// One libvirt domain as distrohop writes it.
 pub struct DomainSpec<'a> {
     pub name: &'a str,
+    pub size: Size,
     /// The uuid libvirt already has for `name`, if defined.
     pub uuid: Option<&'a str>,
     pub disk: &'a Path,
@@ -293,9 +309,9 @@ impl DomainSpec<'_> {
         format!(
             "<domain type='kvm' xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'>
   <name>{name}</name>{uuid}
-  <memory unit='MiB'>{MEMORY_MIB}</memory>
-  <currentMemory unit='MiB'>{MEMORY_MIB}</currentMemory>
-  <vcpu placement='static'>{VCPUS}</vcpu>
+  <memory unit='MiB'>{memory}</memory>
+  <currentMemory unit='MiB'>{memory}</currentMemory>
+  <vcpu placement='static'>{vcpus}</vcpu>
   <os firmware='efi'>
     <type arch='x86_64' machine='q35'>hvm</type>
     <firmware>
@@ -340,6 +356,8 @@ impl DomainSpec<'_> {
 </domain>
 ",
             name = esc(self.name),
+            memory = self.size.memory_mib,
+            vcpus = self.size.vcpus,
             nvram = p(self.nvram),
             disk = p(self.disk),
             serial_log = p(self.serial_log),
@@ -546,8 +564,9 @@ fn without(xml: &str, tag: &str) -> String {
 }
 
 /// Checks a domain's XML (as `virsh dumpxml` prints it) against the safety rules.
-/// `graphics`: a run's domain, which may have a display on 127.0.0.1.
-pub fn check_domain(xml: &str, graphics: bool) -> Result<()> {
+/// `graphics`: a run's domain, which may have a display on 127.0.0.1; `size`: what
+/// distrohop asked for.
+pub fn check_domain(xml: &str, graphics: bool, size: Size) -> Result<()> {
     let mut bad = Vec::new();
     let displays = elements(xml, "graphics");
     let spice = displays.iter().any(|g| attrs(head(g), "type") == ["spice"]);
@@ -661,12 +680,25 @@ pub fn check_domain(xml: &str, graphics: bool) -> Result<()> {
         }
     }
     match memory_kib(xml) {
-        Some(kib) if kib <= u64::from(MEMORY_MIB) * 1024 => {}
+        Some(kib) if kib == u64::from(size.memory_mib) * 1024 => {}
         Some(kib) => bad.push(format!(
-            "memory {} MiB is over {MEMORY_MIB} MiB",
-            kib / 1024
+            "memory {}, not the {} MiB distrohop asked for",
+            if kib % 1024 == 0 {
+                format!("{} MiB", kib / 1024)
+            } else {
+                format!("{kib} KiB")
+            },
+            size.memory_mib
         )),
         None => bad.push("no <memory> size".to_string()),
+    }
+    let vcpus = elements(xml, "vcpu").first().and_then(|e| number(e));
+    if vcpus != Some(u64::from(size.vcpus)) {
+        bad.push(format!(
+            "{} vCPUs, not the {} distrohop asked for",
+            vcpus.map_or("no".to_string(), |n| n.to_string()),
+            size.vcpus
+        ));
     }
     if bad.is_empty() {
         Ok(())
@@ -675,14 +707,19 @@ pub fn check_domain(xml: &str, graphics: bool) -> Result<()> {
     }
 }
 
-fn memory_kib(xml: &str) -> Option<u64> {
-    let elem = elements(xml, "memory").into_iter().next()?;
-    let value: u64 = elem[elem.find('>')? + 1..]
+/// The number an element holds (`<vcpu placement='static'>4</vcpu>`).
+fn number(elem: &str) -> Option<u64> {
+    elem[elem.find('>')? + 1..]
         .split('<')
         .next()?
         .trim()
         .parse()
-        .ok()?;
+        .ok()
+}
+
+fn memory_kib(xml: &str) -> Option<u64> {
+    let elem = elements(xml, "memory").into_iter().next()?;
+    let value = number(elem)?;
     let unit = attrs(head(elem), "unit").first().copied().unwrap_or("KiB");
     match unit {
         "KiB" | "k" | "K" => Some(value),
@@ -700,6 +737,7 @@ mod tests {
     fn spec<'a>(name: &'a str) -> DomainSpec<'a> {
         DomainSpec {
             name,
+            size: BUILD_SIZE,
             uuid: None,
             disk: Path::new("/d/base.qcow2"),
             nvram: Path::new("/d/VARS.fd"),
@@ -718,10 +756,10 @@ mod tests {
         usb_redirect: true,
     };
 
-    /// Every kind of domain distrohop defines passes [`check_domain`], has graphics,
-    /// sound and SPICE's extras only in a run as its settings ask, its network through
-    /// its passt (the ssh forward on 127.0.0.1, the gateway not mapped to the host),
-    /// and keeps its uuid on a redefine.
+    /// Every kind of domain distrohop defines passes [`check_domain`], has the size,
+    /// graphics, sound and SPICE's extras its settings ask for (graphics only in a run),
+    /// its network through its passt (the ssh forward on 127.0.0.1, the gateway not
+    /// mapped to the host), and keeps its uuid on a redefine.
     #[test]
     fn domain_xml_keeps_safety_invariants() {
         let kernel = KernelBoot {
@@ -762,6 +800,13 @@ mod tests {
             usb_redirect: true,
             ..Spice::default()
         });
+        let big = DomainSpec {
+            size: Size {
+                memory_mib: 8192,
+                vcpus: 8,
+            },
+            ..only(Spice::default())
+        };
         let odd_path = DomainSpec {
             disk: Path::new("/home/a'b & <c>/o.qcow2"),
             ..only(Spice {
@@ -776,12 +821,22 @@ mod tests {
             ("run, sound and SPICE extras off", run_plain),
             ("test run, clipboard only", agent_only),
             ("test run, usb redirection only", usb_only),
+            ("test run, 8 GiB and 8 vCPUs", big),
             ("path with xml characters, sound only", odd_path),
         ];
         for (row, spec) in rows {
             let xml = spec.to_xml();
             let s = spec.spice.unwrap_or_default();
             let count = |pat: &str| xml.matches(pat).count();
+            let Size { memory_mib, vcpus } = spec.size;
+            assert_eq!(
+                (
+                    count(&format!("<memory unit='MiB'>{memory_mib}</memory>")),
+                    count(&format!("<vcpu placement='static'>{vcpus}</vcpu>"))
+                ),
+                (1, 1),
+                "{row}: size"
+            );
             assert_eq!(
                 count(
                     "<graphics type='spice' autoport='yes'><listen type='address' address='127.0.0.1'/>"
@@ -845,7 +900,8 @@ mod tests {
                 None => assert!(!xml.contains("<uuid>"), "{row}: no uuid"),
             }
             assert!(!xml.contains("a'b &"), "{row}: path escaped");
-            check_domain(&xml, spec.spice.is_some()).unwrap_or_else(|e| panic!("{row}: {e:#}"));
+            check_domain(&xml, spec.spice.is_some(), spec.size)
+                .unwrap_or_else(|e| panic!("{row}: {e:#}"));
         }
     }
 
@@ -1036,15 +1092,21 @@ mod tests {
                 "not allowed",
             ),
             (
-                "8 GiB of memory",
+                "memory changed behind distrohop's back",
                 good.replace("unit='MiB'>4096</memory>", "unit='MiB'>8192</memory>"),
                 false,
-                "memory",
+                "memory 8192 MiB, not the 4096 MiB distrohop asked for",
+            ),
+            (
+                "vCPUs changed behind distrohop's back",
+                good.replace("'static'>4</vcpu>", "'static'>16</vcpu>"),
+                false,
+                "16 vCPUs, not the 4",
             ),
         ];
         rows.extend(old.into_iter().map(|(r, x, c, w)| (r.to_string(), x, c, w)));
         for (row, xml, console, want) in rows {
-            match check_domain(&xml, console) {
+            match check_domain(&xml, console, BUILD_SIZE) {
                 Ok(()) => panic!("{row}: accepted"),
                 Err(e) => {
                     let msg = format!("{e:#}");

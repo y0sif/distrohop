@@ -44,9 +44,9 @@ cargo fmt --check
 ## Rules for agents on this machine
 
 - Never open a viewer: `distrohop view` only with `--uri`, never virt-manager or remote-viewer.
-- Keep the test defaults. Never edit the user's `config.toml`: use `DISTROHOP_CONFIG=<file>`,
-  never `XDG_CONFIG_HOME` (a libvirt session daemon virsh starts keeps its domains there).
-- One VM at a time (`src/onevm.rs`), 4 GiB, unless the user asks for more.
+- Keep the defaults (one VM at a time, 4 GiB) unless the user asks. Never edit the user's
+  `config.toml`: use `DISTROHOP_CONFIG=<file>`, never `XDG_CONFIG_HOME` (a libvirt session
+  daemon virsh starts keeps its domains there).
 - Never test hop mode on the user's machine.
 
 ## Gotchas

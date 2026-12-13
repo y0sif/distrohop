@@ -33,7 +33,7 @@ use super::sealed::{Sealed, need, run_tool};
 use super::{Backend, BaseState, Booted, human_bytes};
 use crate::desktop::secs;
 use crate::interrupt;
-use crate::libvirt::{MEMORY_MIB, OVMF_VARS, Spice, VCPUS};
+use crate::libvirt::{BUILD_SIZE, OVMF_VARS, Size, Spice};
 use crate::onevm;
 use crate::ssh::{Ssh, sh_quote};
 use crate::targets::{BootcSpec, Catalog, Target};
@@ -129,8 +129,8 @@ impl<'a> Bootc<'a> {
                 "--composefs-backend",
                 "--bootloader=systemd",
             ])
-            .arg(format!("--memory={MEMORY_MIB}M"))
-            .arg(format!("--vcpus={VCPUS}"))
+            .arg(format!("--memory={}M", BUILD_SIZE.memory_mib))
+            .arg(format!("--vcpus={}", BUILD_SIZE.vcpus))
             // Kernel and systemd messages also go to the serial console, which
             // each run logs to logs/console.log.
             .args(["--karg=console=tty0", "--karg=console=ttyS0,115200n8"])
@@ -213,7 +213,7 @@ impl Backend for Bootc<'_> {
         let public_key = self.base.ensure_key()?;
         let image = self.build_images(&public_key)?;
         let images_took = t0.elapsed();
-        onevm::ensure_alone(&[])?;
+        onevm::check()?;
         self.base.drop_all_runs();
         let t_install = Instant::now();
         self.install(&image)?;
@@ -237,8 +237,8 @@ impl Backend for Bootc<'_> {
         Ok(self.base.base_state())
     }
 
-    fn boot(&self, fresh: bool, spice: Spice) -> Result<Booted> {
-        self.base.boot(fresh, spice, "a few minutes")
+    fn boot(&self, fresh: bool, spice: Spice, size: Size) -> Result<Booted> {
+        self.base.boot(fresh, spice, size, "a few minutes")
     }
 
     fn drop_run(&self) {

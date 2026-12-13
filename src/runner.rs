@@ -1,4 +1,4 @@
-//! `distrohop test`: a scenario on each target in turn, one VM at a time.
+//! `distrohop test`: a scenario on each target in turn, in one VM slot ([`crate::onevm`]).
 //!
 //! Per target: snapshot the host's `/proc/bus/input/devices`, reset the target's test
 //! VM and wait for the desktop, run the scenario ([`crate::scenario`]), snapshot
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 
 use crate::backend::{for_target, require_base};
-use crate::config::{self, Config, Settings, Use};
+use crate::config::{self, Config, Host, Settings, Use};
 use crate::guest::Tty;
 use crate::image;
 use crate::libvirt;
@@ -35,7 +35,7 @@ use crate::{interrupt, onevm, paths};
 /// from source in the guest (its documented Nix install), about 25 min of it.
 const SCENARIO_LIMIT: Duration = Duration::from_secs(60 * 60);
 /// `--local`'s build: a cold whisrs build, builder image included, took 20 min; a
-/// stalled download must not hold the VM lock forever.
+/// stalled download must not hold the VM slot forever.
 const LOCAL_BUILD_LIMIT: Duration = Duration::from_secs(60 * 60);
 
 const HOST_INPUT: &str = "/proc/bus/input/devices";
@@ -103,7 +103,23 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
             (crate::test_vm(t, &s), s)
         })
         .collect();
-    let _lock = onevm::lock(&format!("distrohop test {}", a.scenario))?;
+    // Before any wait for a slot: a VM bigger than the host never fits.
+    let host = Host::read()?;
+    for (vm, s) in &vms {
+        s.fits(&host).with_context(|| vm.name.clone())?;
+    }
+    // The listed targets' VMs: their own are stopped below (with --force), and their
+    // test VMs are this test's.
+    let ours: Vec<String> = targets
+        .iter()
+        .flat_map(|t| [t.main_domain(), t.as_instance(Instance::Test).domain()])
+        .collect();
+    let _slot = onevm::claim(
+        &format!("distrohop test {}", a.scenario),
+        &ours,
+        &[],
+        &a.config.queue(Use::Test),
+    )?;
     // A listed target's own VM is the user's: running, or under test.overlay = "shared"
     // its disk, running or not, which the test resets.
     let mut running = Vec::new();
@@ -135,12 +151,6 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
             if running.len() == 1 { "is" } else { "are" }
         );
     }
-    // One VM at a time: the listed targets' VMs are stopped below, anything else is the user's.
-    let ours: Vec<String> = targets
-        .iter()
-        .flat_map(|t| [t.main_domain(), t.as_instance(Instance::Test).domain()])
-        .collect();
-    onevm::ensure_alone(&ours)?;
     let root = run_dir()?;
     let scenario_dir = root.join("scenario");
     fs::create_dir_all(&scenario_dir)?;
@@ -165,7 +175,7 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
             "DISTROHOP_CACHE".to_string(),
             cache.to_string_lossy().into_owned(),
         ),
-        // The scenario's own `distrohop run` goes ahead under this test's lock.
+        // The scenario's own `distrohop run` goes ahead in this test's slot.
         (
             onevm::HOLDER_VAR.to_string(),
             std::process::id().to_string(),

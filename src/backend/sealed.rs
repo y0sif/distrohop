@@ -22,7 +22,7 @@ use super::{BaseState, Booted};
 use crate::desktop::secs;
 use crate::image;
 use crate::interrupt;
-use crate::libvirt::{self, DomainSpec, Spice};
+use crate::libvirt::{self, BUILD_SIZE, DomainSpec, Size, Spice};
 use crate::onevm;
 use crate::paths::TargetDirs;
 use crate::ssh::{Reply, Ssh};
@@ -165,6 +165,7 @@ impl<'a> Sealed<'a> {
         let net_socket = libvirt::net_socket(&name)?;
         let spec = DomainSpec {
             name: &name,
+            size: BUILD_SIZE,
             uuid: uuid.as_deref(),
             disk: &base,
             nvram: &vars,
@@ -175,12 +176,7 @@ impl<'a> Sealed<'a> {
             cdroms: Vec::new(),
             spice: None,
         };
-        libvirt::define(
-            &name,
-            &spec.to_xml(),
-            &self.dirs.build.join("firstboot.xml"),
-            false,
-        )?;
+        libvirt::define(&spec, &self.dirs.build.join("firstboot.xml"))?;
         let started = Instant::now();
         onevm::start(&spec)?;
         let fb = FirstBoot {
@@ -291,7 +287,7 @@ impl<'a> Sealed<'a> {
 
     /// Boots the run's overlay, made first when missing; `fresh` throws the last
     /// run away first. `build_time` goes into the hint when there is no base.
-    pub fn boot(&self, fresh: bool, spice: Spice, build_time: &str) -> Result<Booted> {
+    pub fn boot(&self, fresh: bool, spice: Spice, size: Size, build_time: &str) -> Result<Booted> {
         if !self.sealed() {
             bail!(
                 "{0} has no base yet; build it with `distrohop build {0}` ({build_time})",
@@ -326,6 +322,7 @@ impl<'a> Sealed<'a> {
         let net_socket = libvirt::net_socket(&domain)?;
         let spec = DomainSpec {
             name: &domain,
+            size,
             uuid: uuid.as_deref(),
             disk: &overlay,
             nvram: &vars,
@@ -336,12 +333,7 @@ impl<'a> Sealed<'a> {
             cdroms: Vec::new(),
             spice: Some(spice),
         };
-        libvirt::define(
-            &domain,
-            &spec.to_xml(),
-            &self.dirs.run.join("domain.xml"),
-            true,
-        )?;
+        libvirt::define(&spec, &self.dirs.run.join("domain.xml"))?;
         let reset_took = fresh.then(|| t0.elapsed());
         let started = Instant::now();
         onevm::start(&spec)?;

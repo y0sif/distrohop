@@ -230,8 +230,11 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Cmd::Ls => ls(&catalog),
         Cmd::Build { target } => {
-            let b = for_target(catalog.get(&target)?, &catalog)?;
-            let _lock = onevm::lock(&format!("distrohop build {target}"))?;
+            let t = catalog.get(&target)?;
+            let b = for_target(t, &catalog)?;
+            let q = load(&[])?.queue(Use::current(Use::Interactive));
+            let mine = BUILD_DOMAINS.map(|(suffix, _)| format!("{}{suffix}", t.main_domain()));
+            let _slot = onevm::claim(&format!("distrohop build {target}"), &mine, &[], &q)?;
             b.build()
         }
         Cmd::Run { target, set } => {
@@ -485,7 +488,8 @@ fn vm_state(t: &Target) -> Result<String> {
 fn sets_wait(t: &Target, sets: &[String]) {
     if !sets.is_empty() {
         eprintln!(
-            "{} is already running: sound, clipboard and usb_redirect from --set apply at its next boot",
+            "{} is already running: sound, clipboard, usb_redirect, memory and cpus from --set \
+             apply at its next boot",
             t.label()
         );
     }
@@ -512,16 +516,28 @@ fn boot(catalog: &Catalog, t: &Target, fresh: bool, s: &Settings, sets: &[String
         println!("{}: desktop up ({})", t.label(), ready.detail);
         return Ok(());
     }
-    let _lock = onevm::lock(&format!(
-        "distrohop {} {}",
-        if fresh { "reset" } else { "run" },
-        t.label()
-    ))?;
-    onevm::ensure_alone(std::slice::from_ref(&domain))?;
+    s.fits(&config::Host::read()?)?;
+    // A target's own VM and its test VM forward the same ssh port.
+    let sibling = t.as_instance(match t.instance {
+        Instance::Main => Instance::Test,
+        Instance::Test => Instance::Main,
+    });
+    let _slot = onevm::claim(
+        &format!(
+            "distrohop {} {}",
+            if fresh { "reset" } else { "run" },
+            t.label()
+        ),
+        std::slice::from_ref(&domain),
+        &[sibling.domain()],
+        &s.queue,
+    )?;
+    // Memory a VM that ran until now gave back counts as free.
+    s.check_host()?;
     let ssh = b.ssh()?;
     let t0 = Instant::now();
-    let booted = b.boot(fresh, s.spice())?;
-    let ready = match after_start(t, &ssh, booted.started, &dirs, s.desktop_tweaks) {
+    let booted = b.boot(fresh, s.spice(), s.size())?;
+    let ready = match after_start(t, &ssh, booted.started, &dirs, s) {
         Err(e) if interrupt::interrupted() => {
             let _ = libvirt::destroy(&domain);
             return Err(e.context(format!("{domain} was stopped")));
@@ -546,21 +562,29 @@ fn boot(catalog: &Catalog, t: &Target, fresh: bool, s: &Settings, sets: &[String
     Ok(())
 }
 
-/// Checks the running domain against the safety rules, then waits for the desktop.
+/// Checks the running domain against the safety rules and its settings `s`, then waits
+/// for the desktop.
 fn after_start(
     t: &Target,
     ssh: &ssh::Ssh,
     started: Instant,
     dirs: &TargetDirs,
-    tweaks: bool,
+    s: &Settings,
 ) -> Result<Ready> {
     let domain = t.domain();
-    if let Err(e) = libvirt::check_domain(&libvirt::dumpxml(&domain)?, true) {
+    if let Err(e) = libvirt::check_domain(&libvirt::dumpxml(&domain)?, true, s.size()) {
         let _ = libvirt::destroy(&domain);
         return Err(e.context(format!("{domain} was stopped")));
     }
     fs::create_dir_all(&dirs.run)?;
-    desktop::wait_ready(t, ssh, started, &dirs.run, DESKTOP_TIMEOUT, tweaks)
+    desktop::wait_ready(
+        t,
+        ssh,
+        started,
+        &dirs.run,
+        DESKTOP_TIMEOUT,
+        s.desktop_tweaks,
+    )
 }
 
 fn stop(catalog: &Catalog, name: Option<&str>) -> Result<()> {

@@ -8,30 +8,33 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
-use crate::libvirt::Spice;
+use crate::libvirt::{Size, Spice};
+use crate::onevm::{OtherVms, Queue};
 
 /// The key reference, shown by `distrohop config --help`.
 pub const REFERENCE: &str = "\
 Print the settings a target's VM gets, and where each value comes from.
 
-Settings depend on who uses the VM: a person (`run`, `reset`, `view`: interactive use)
-or a test (`distrohop test` and the scenario's own distrohop calls under it).
+Settings depend on who uses the VM: a person (`run`, `reset`, `view`, `build`:
+interactive use) or a test (`distrohop test` and the scenario's own distrohop calls).
 
 The file is $XDG_CONFIG_HOME/distrohop/config.toml (~/.config/distrohop/config.toml),
 optional; DISTROHOP_CONFIG=FILE reads another one instead. A value comes from the last of
 these that sets it:
   1. the built-in default;
-  2. [vm] (both uses), then [interactive] or [test];
+  2. [vm] (both uses), then [interactive] or [test]; [host] for the machine's keys;
   3. [target.NAME.vm], then [target.NAME.interactive] or [target.NAME.test];
   4. --set SECTION.KEY=VALUE on run, reset, view, test and config (SECTION: vm,
-     interactive or test; vm first, then the use's own).
+     interactive, test or host; vm first, then the use's own).
 An unknown key or a bad value is refused, naming the file and the key; a
 [target.NAME] section for a target that doesn't exist is skipped with a warning.
 
-Keys (interactive default, test default):
+Keys of a target's VM (interactive default, test default):
   sound = \"viewer\" | \"off\"                   (\"viewer\", \"viewer\")
       \"viewer\": an ich9 HDA sound card. Its sound and microphone reach the host only
       through a SPICE client you open (`distrohop view`); with none open, nothing is
@@ -51,6 +54,25 @@ Keys (interactive default, test default):
       \"own\": a test boots its own disk, UEFI variables and domain
       (distrohop-NAME-test), fresh every time, and never touches the target's own run.
       \"shared\": a test resets and uses the target's own run.
+  memory = 1024 or more                      (4096, 4096)
+      MiB of memory, at most the host's total; distrohop warns when less is free.
+  cpus = 1 or more                           (4, 4)
+      Virtual CPUs, at most the host's. A build's VMs get 4096 MiB and 4 CPUs.
+
+Keys of a use, for every target ([vm], [interactive], [test]; not [target.NAME.*]):
+  when_busy = \"wait\" | \"fail\"                (\"fail\", \"wait\")
+      When every VM slot (host.max_vms) is taken, or the target's own VM or test VM
+      runs (the two never run together): \"fail\" says what holds it and stops;
+      \"wait\" says so once and waits for it.
+  wait_limit = 1 or more                     (60, 60)
+      Minutes \"wait\" waits before it gives up. Ctrl+C stops waiting.
+  other_vms = \"busy\" | \"warn\" | \"ignore\"     (\"warn\", \"busy\")
+      Other tools' running VMs (another libvirt domain, any other qemu-system of
+      yours): \"busy\": each takes a slot; \"warn\": distrohop says so and goes on.
+
+Machine-wide keys ([host] only):
+  max_vms = 1 or more                        ([host] only: 1)
+      How many distrohop VMs may run at once, a build's included.
 
 Example:
   [vm]
@@ -60,7 +82,10 @@ Example:
   desktop_tweaks = false
 
   [target.ubuntu-gnome.interactive]
-  viewer = \"remote-viewer\"";
+  viewer = \"remote-viewer\"
+
+  [host]
+  max_vms = 2";
 
 /// Set by `distrohop test` for its scenario (the scenario's name): the scenario's own
 /// distrohop calls are test use, on the test's VM.
@@ -89,7 +114,7 @@ impl Use {
 
     fn describe(self) -> &'static str {
         match self {
-            Use::Interactive => "interactive (run, reset, view)",
+            Use::Interactive => "interactive (run, reset, view, build)",
             Use::Test => "test (distrohop test)",
         }
     }
@@ -100,9 +125,16 @@ enum Section {
     Vm,
     Interactive,
     Test,
+    /// The machine's own keys.
+    Host,
 }
 
-const SECTIONS: [Section; 3] = [Section::Vm, Section::Interactive, Section::Test];
+const SECTIONS: [Section; 4] = [
+    Section::Vm,
+    Section::Interactive,
+    Section::Test,
+    Section::Host,
+];
 
 impl Section {
     fn name(self) -> &'static str {
@@ -110,6 +142,7 @@ impl Section {
             Section::Vm => "vm",
             Section::Interactive => "interactive",
             Section::Test => "test",
+            Section::Host => "host",
         }
     }
 
@@ -127,9 +160,12 @@ impl Section {
     /// Whether `k` may be set in this section: [vm] holds the keys of both uses.
     fn holds(self, k: &Key) -> bool {
         match self {
-            Section::Vm => k.interactive.is_some() && k.test.is_some(),
-            Section::Interactive => k.interactive.is_some(),
-            Section::Test => k.test.is_some(),
+            Section::Vm => {
+                k.default_for(Use::Interactive).is_some() && k.default_for(Use::Test).is_some()
+            }
+            Section::Interactive => k.default_for(Use::Interactive).is_some(),
+            Section::Test => k.default_for(Use::Test).is_some(),
+            Section::Host => matches!(k.defaults, Defaults::Host(_)),
         }
     }
 }
@@ -138,60 +174,99 @@ impl Section {
 enum Kind {
     Bool,
     OneOf(&'static [&'static str]),
+    /// A whole number, at least this.
+    Int(u32),
+}
+
+/// Where a key is set, with its built-in defaults.
+#[derive(Clone, Copy)]
+enum Defaults {
+    /// A key of a target's VM, per use and per target: each use's default, `None` when
+    /// the key is not one of that use.
+    Vm(Option<&'static str>, Option<&'static str>),
+    /// A key of a use, for every target: [vm], [interactive] and [test] only.
+    Use(&'static str, &'static str),
+    /// Machine-wide: [host] only.
+    Host(&'static str),
 }
 
 struct Key {
     name: &'static str,
     kind: Kind,
-    /// The built-in default for each use; `None` when the key is not one of that use.
-    interactive: Option<&'static str>,
-    test: Option<&'static str>,
+    defaults: Defaults,
 }
 
 const KEYS: &[Key] = &[
     Key {
         name: "sound",
         kind: Kind::OneOf(&["viewer", "off"]),
-        interactive: Some("viewer"),
-        test: Some("viewer"),
+        defaults: Defaults::Vm(Some("viewer"), Some("viewer")),
     },
     Key {
         name: "clipboard",
         kind: Kind::Bool,
-        interactive: Some("true"),
-        test: Some("true"),
+        defaults: Defaults::Vm(Some("true"), Some("true")),
     },
     Key {
         name: "usb_redirect",
         kind: Kind::Bool,
-        interactive: Some("true"),
-        test: Some("true"),
+        defaults: Defaults::Vm(Some("true"), Some("true")),
     },
     Key {
         name: "desktop_tweaks",
         kind: Kind::Bool,
-        interactive: Some("false"),
-        test: Some("true"),
+        defaults: Defaults::Vm(Some("false"), Some("true")),
     },
     Key {
         name: "viewer",
         kind: Kind::OneOf(&["virt-manager", "remote-viewer"]),
-        interactive: Some("virt-manager"),
-        test: None,
+        defaults: Defaults::Vm(Some("virt-manager"), None),
     },
     Key {
         name: "overlay",
         kind: Kind::OneOf(&["own", "shared"]),
-        interactive: None,
-        test: Some("own"),
+        defaults: Defaults::Vm(None, Some("own")),
+    },
+    Key {
+        name: "memory",
+        kind: Kind::Int(1024),
+        defaults: Defaults::Vm(Some("4096"), Some("4096")),
+    },
+    Key {
+        name: "cpus",
+        kind: Kind::Int(1),
+        defaults: Defaults::Vm(Some("4"), Some("4")),
+    },
+    Key {
+        name: "when_busy",
+        kind: Kind::OneOf(&["wait", "fail"]),
+        defaults: Defaults::Use("fail", "wait"),
+    },
+    Key {
+        name: "wait_limit",
+        kind: Kind::Int(1),
+        defaults: Defaults::Use("60", "60"),
+    },
+    Key {
+        name: "other_vms",
+        kind: Kind::OneOf(&["busy", "warn", "ignore"]),
+        defaults: Defaults::Use("warn", "busy"),
+    },
+    Key {
+        name: "max_vms",
+        kind: Kind::Int(1),
+        defaults: Defaults::Host("1"),
     },
 ];
 
 impl Key {
     fn default_for(&self, u: Use) -> Option<&'static str> {
-        match u {
-            Use::Interactive => self.interactive,
-            Use::Test => self.test,
+        match (self.defaults, u) {
+            (Defaults::Vm(i, _), Use::Interactive) => i,
+            (Defaults::Vm(_, t), Use::Test) => t,
+            (Defaults::Use(i, _), Use::Interactive) => Some(i),
+            (Defaults::Use(_, t), Use::Test) => Some(t),
+            (Defaults::Host(_), _) => None,
         }
     }
 
@@ -200,6 +275,15 @@ impl Key {
         match (self.kind, v) {
             (Kind::Bool, toml::Value::Boolean(b)) => Ok(b.to_string()),
             (Kind::Bool, _) => Err(format!("{} must be true or false, not {v}", self.name)),
+            (Kind::Int(min), toml::Value::Integer(n))
+                if (i64::from(min)..=i64::from(u32::MAX)).contains(n) =>
+            {
+                Ok(n.to_string())
+            }
+            (Kind::Int(min), _) => Err(format!(
+                "{} must be a whole number, {min} or more, not {v}",
+                self.name
+            )),
             (Kind::OneOf(choices), toml::Value::String(s)) if choices.contains(&s.as_str()) => {
                 Ok(s.clone())
             }
@@ -221,7 +305,7 @@ fn key(name: &str) -> Option<&'static Key> {
 
 /// The values one place sets ([`Config`]'s file, a target's tables, the flags), by section.
 #[derive(Debug, Default)]
-struct Layer([BTreeMap<&'static str, String>; 3]);
+struct Layer([BTreeMap<&'static str, String>; 4]);
 
 impl Layer {
     fn get(&self, s: Section, key: &str) -> Option<&String> {
@@ -232,14 +316,28 @@ impl Layer {
         self.0[s as usize].insert(key, value);
     }
 
-    /// Reads one section's table; `place` names it in errors (`[vm]`).
-    fn read(&mut self, s: Section, place: &str, table: &toml::Value) -> Result<()> {
+    /// Reads one section's table; `place` names it in errors (`[vm]`). `of_target`: a
+    /// target's own section, which takes only the keys of its VM.
+    fn read(
+        &mut self,
+        s: Section,
+        place: &str,
+        table: &toml::Value,
+        of_target: bool,
+    ) -> Result<()> {
         let Some(table) = table.as_table() else {
             bail!("{place} must be a table");
         };
+        let takes = |k: &Key| s.holds(k) && (!of_target || matches!(k.defaults, Defaults::Vm(..)));
         for (name, value) in table {
             let k = match key(name) {
-                Some(k) if s.holds(k) => k,
+                Some(k) if takes(k) => k,
+                Some(k) if s.holds(k) => {
+                    bail!(
+                        "{place} {name}: not a key of a target; it goes in [vm], [interactive] \
+                         or [test]"
+                    )
+                }
                 Some(k) => {
                     let home: Vec<String> = SECTIONS
                         .iter()
@@ -253,7 +351,7 @@ impl Layer {
                 }
                 None => {
                     let keys: Vec<&str> =
-                        KEYS.iter().filter(|k| s.holds(k)).map(|k| k.name).collect();
+                        KEYS.iter().filter(|k| takes(k)).map(|k| k.name).collect();
                     bail!(
                         "{place} {name}: unknown key; {place} takes {}",
                         keys.join(", ")
@@ -279,6 +377,10 @@ pub struct Settings {
     pub own_overlay: bool,
     /// What `view` opens.
     pub viewer: String,
+    pub memory_mib: u32,
+    pub cpus: u32,
+    /// How the VM gets its slot ([`crate::onevm`]).
+    pub queue: Queue,
 }
 
 impl Settings {
@@ -289,6 +391,78 @@ impl Settings {
             agent: self.clipboard,
             usb_redirect: self.usb_redirect,
         }
+    }
+
+    pub fn size(&self) -> Size {
+        Size {
+            memory_mib: self.memory_mib,
+            vcpus: self.cpus,
+        }
+    }
+
+    /// Refuses a VM bigger than `host`; a warning when less memory is free than it gets.
+    pub fn fits(&self, host: &Host) -> Result<Option<String>> {
+        let hint = "`distrohop config TARGET` shows where it is set";
+        if u64::from(self.memory_mib) > host.total_mib {
+            bail!(
+                "memory = {} is more than this host's {} MiB; {hint}",
+                self.memory_mib,
+                host.total_mib
+            );
+        }
+        if self.cpus > host.cpus {
+            bail!(
+                "cpus = {} is more than this host's {} CPUs; {hint}",
+                self.cpus,
+                host.cpus
+            );
+        }
+        Ok((u64::from(self.memory_mib) > host.available_mib).then(|| {
+            format!(
+                "{} MiB of memory is free on this host, less than the {} MiB the VM gets \
+                 (memory); the host may swap",
+                host.available_mib, self.memory_mib
+            )
+        }))
+    }
+
+    /// [`Settings::fits`] on this host, its warning once per command.
+    pub fn check_host(&self) -> Result<()> {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if let Some(w) = self.fits(&Host::read()?)?
+            && !WARNED.swap(true, Ordering::SeqCst)
+        {
+            eprintln!("warning: {w}");
+        }
+        Ok(())
+    }
+}
+
+/// The host's memory (`/proc/meminfo`) and CPUs.
+pub struct Host {
+    pub total_mib: u64,
+    pub available_mib: u64,
+    pub cpus: u32,
+}
+
+impl Host {
+    pub fn read() -> Result<Host> {
+        let text = std::fs::read_to_string("/proc/meminfo").context("reading /proc/meminfo")?;
+        let kib = |name: &str| {
+            text.lines().find_map(|l| {
+                let v = l.strip_prefix(name)?.strip_prefix(':')?.trim();
+                v.strip_suffix("kB")?.trim().parse::<u64>().ok()
+            })
+        };
+        let (Some(total), Some(available)) = (kib("MemTotal"), kib("MemAvailable")) else {
+            bail!("/proc/meminfo has no MemTotal or MemAvailable");
+        };
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Ok(Host {
+            total_mib: total / 1024,
+            available_mib: available / 1024,
+            cpus: u32::try_from(cpus).unwrap_or(u32::MAX),
+        })
     }
 }
 
@@ -384,15 +558,15 @@ impl Config {
         let table: toml::Table = toml::from_str(text)?;
         for (name, value) in &table {
             if let Some(s) = Section::parse(name) {
-                self.file.read(s, &format!("[{name}]"), value)?;
+                self.file.read(s, &format!("[{name}]"), value, false)?;
                 continue;
             }
             if name != "target" {
                 if key(name).is_some() {
-                    bail!("{name}: a key goes in a section: [vm], [interactive] or [test]");
+                    bail!("{name}: a key goes in a section: [vm], [interactive], [test] or [host]");
                 }
                 bail!(
-                    "[{name}]: unknown section; sections: [vm], [interactive], [test], \
+                    "[{name}]: unknown section; sections: [vm], [interactive], [test], [host], \
                      [target.NAME.vm|interactive|test]"
                 );
             }
@@ -411,13 +585,13 @@ impl Config {
                 let mut layer = Layer::default();
                 for (name, value) in sections {
                     let place = format!("[target.{t}.{name}]");
-                    let Some(s) = Section::parse(name) else {
+                    let Some(s) = Section::parse(name).filter(|s| *s != Section::Host) else {
                         bail!(
                             "{place}: unknown section; a target takes [target.{t}.vm], \
                              [target.{t}.interactive] and [target.{t}.test]"
                         );
                     };
-                    layer.read(s, &place, value)?;
+                    layer.read(s, &place, value, true)?;
                 }
                 self.targets.insert(t.clone(), layer);
             }
@@ -464,6 +638,31 @@ impl Config {
         out
     }
 
+    /// Every [host] key: the machine's, the same for every use and target.
+    pub fn host_entries(&self) -> Vec<Entry> {
+        let mut out = Vec::new();
+        for k in KEYS {
+            let Defaults::Host(default) = k.defaults else {
+                continue;
+            };
+            let mut e = Entry {
+                key: k.name,
+                value: default.to_string(),
+                source: "built-in".to_string(),
+            };
+            if let Some(v) = self.file.get(Section::Host, k.name) {
+                e.value = v.clone();
+                e.source = "file [host]".to_string();
+            }
+            if let Some(v) = self.flags.get(Section::Host, k.name) {
+                e.value = v.clone();
+                e.source = format!("flag --set host.{}", k.name);
+            }
+            out.push(e);
+        }
+        out
+    }
+
     /// The settings of `target`'s VM for use `u`.
     pub fn settings(&self, target: &str, u: Use) -> Settings {
         let entries = self.entries(Some(target), u);
@@ -473,7 +672,13 @@ impl Config {
                 .find(|e| e.key == name)
                 .map(|e| e.value.clone())
                 // A key of the other use only (viewer under test): its default.
-                .or_else(|| key(name).and_then(|k| k.interactive.or(k.test).map(String::from)))
+                .or_else(|| {
+                    key(name).and_then(|k| {
+                        k.default_for(Use::Interactive)
+                            .or(k.default_for(Use::Test))
+                            .map(String::from)
+                    })
+                })
                 .unwrap_or_default()
         };
         Settings {
@@ -483,6 +688,35 @@ impl Config {
             desktop_tweaks: value("desktop_tweaks") == "true",
             own_overlay: value("overlay") == "own",
             viewer: value("viewer"),
+            memory_mib: value("memory").parse().unwrap_or_default(),
+            cpus: value("cpus").parse().unwrap_or_default(),
+            queue: self.queue(u),
+        }
+    }
+
+    /// How a VM of use `u` gets its slot.
+    pub fn queue(&self, u: Use) -> Queue {
+        let entries: Vec<Entry> = self
+            .entries(None, u)
+            .into_iter()
+            .chain(self.host_entries())
+            .collect();
+        let value = |name: &str| {
+            entries
+                .iter()
+                .find(|e| e.key == name)
+                .map_or("", |e| e.value.as_str())
+        };
+        let minutes: u64 = value("wait_limit").parse().unwrap_or_default();
+        Queue {
+            section: Section::of(u).name(),
+            max_vms: value("max_vms").parse().unwrap_or(1),
+            wait: (value("when_busy") == "wait").then(|| Duration::from_secs(60 * minutes)),
+            other_vms: match value("other_vms") {
+                "busy" => OtherVms::Busy,
+                "ignore" => OtherVms::Ignore,
+                _ => OtherVms::Warn,
+            },
         }
     }
 
@@ -493,16 +727,16 @@ impl Config {
             self.path.display(),
             if self.exists { "read" } else { "none" }
         );
-        for u in [Use::Interactive, Use::Test] {
-            out.push('\n');
-            match target {
-                Some(t) => out.push_str(&format!("{t}, {}:\n", u.describe())),
-                None => out.push_str(&format!(
-                    "{}, before any target's own values:\n",
-                    u.describe()
-                )),
-            }
-            let entries = self.entries(target, u);
+        let blocks = [Use::Interactive, Use::Test].map(|u| {
+            let head = match target {
+                Some(t) => format!("{t}, {}:", u.describe()),
+                None => format!("{}, before any target's own values:", u.describe()),
+            };
+            (head, self.entries(target, u))
+        });
+        let host = ("machine-wide ([host]):".to_string(), self.host_entries());
+        for (head, entries) in blocks.into_iter().chain([host]) {
+            out.push_str(&format!("\n{head}\n"));
             let w = entries.iter().map(|e| e.key.len()).max().unwrap_or(0);
             let wv = entries.iter().map(|e| e.value.len()).max().unwrap_or(0);
             for e in entries {
@@ -529,7 +763,7 @@ fn read_set(flags: &mut Layer, set: &str) -> Result<()> {
         bail!("takes SECTION.KEY=VALUE, like interactive.sound=off");
     };
     let Some(s) = Section::parse(section) else {
-        bail!("{section}: unknown section; SECTION is vm, interactive or test");
+        bail!("{section}: unknown section; SECTION is vm, interactive, test or host");
     };
     let raw = raw.trim();
     let value = match key(name).map(|k| k.kind) {
@@ -538,11 +772,20 @@ fn read_set(flags: &mut Layer, set: &str) -> Result<()> {
             "false" => toml::Value::Boolean(false),
             _ => toml::Value::String(raw.to_string()),
         },
+        Some(Kind::Int(_)) => raw.parse().map_or_else(
+            |_| toml::Value::String(raw.to_string()),
+            toml::Value::Integer,
+        ),
         _ => toml::Value::String(raw.trim_matches('"').to_string()),
     };
     let mut table = toml::Table::new();
     table.insert(name.to_string(), value);
-    flags.read(s, &format!("[{section}]"), &toml::Value::Table(table))
+    flags.read(
+        s,
+        &format!("[{section}]"),
+        &toml::Value::Table(table),
+        false,
+    )
 }
 
 #[cfg(test)]
@@ -759,6 +1002,96 @@ mod tests {
                 &["test.tweaks=true"],
                 Err(&["--set test.tweaks=true", "[test] tweaks: unknown key"]),
             ),
+            (
+                "--set a number",
+                None,
+                &["vm.memory=2048"],
+                Ok((
+                    Some("arch-sway"),
+                    Use::Test,
+                    "memory",
+                    "2048",
+                    "flag --set vm.memory",
+                )),
+            ),
+            (
+                "a number in a target's section",
+                Some("[target.arch-sway.test]\ncpus = 8\n"),
+                &[],
+                Ok((
+                    Some("arch-sway"),
+                    Use::Test,
+                    "cpus",
+                    "8",
+                    "target [target.arch-sway.test]",
+                )),
+            ),
+            (
+                "a number below its floor",
+                Some("[vm]\nmemory = 512\n"),
+                &[],
+                Err(&[
+                    "config.toml",
+                    "[vm] memory must be a whole number, 1024 or more, not 512",
+                ]),
+            ),
+            (
+                "--set a number that is not one",
+                None,
+                &["test.cpus=two"],
+                Err(&[
+                    "--set test.cpus=two",
+                    "cpus must be a whole number, 1 or more",
+                ]),
+            ),
+            (
+                "a use's key in [vm]",
+                Some("[vm]\nwhen_busy = \"wait\"\n"),
+                &[],
+                Ok((None, Use::Interactive, "when_busy", "wait", "file [vm]")),
+            ),
+            (
+                "a use's key in a target's section",
+                Some("[target.arch-sway.test]\nwhen_busy = \"fail\"\n"),
+                &[],
+                Err(&[
+                    "config.toml",
+                    "[target.arch-sway.test] when_busy: not a key of a target",
+                ]),
+            ),
+            (
+                "[host] for every use and target",
+                Some("[host]\nmax_vms = 2\n"),
+                &[],
+                Ok((Some("arch-sway"), Use::Test, "max_vms", "2", "file [host]")),
+            ),
+            (
+                "--set host over [host]",
+                Some("[host]\nmax_vms = 2\n"),
+                &["host.max_vms=3"],
+                Ok((
+                    None,
+                    Use::Interactive,
+                    "max_vms",
+                    "3",
+                    "flag --set host.max_vms",
+                )),
+            ),
+            (
+                "a machine key in [vm]",
+                Some("[vm]\nmax_vms = 2\n"),
+                &[],
+                Err(&[
+                    "config.toml",
+                    "[vm] max_vms: not a key of [vm]; it goes in [host]",
+                ]),
+            ),
+            (
+                "[host] in a target",
+                Some("[target.arch-sway.host]\nmax_vms = 2\n"),
+                &[],
+                Err(&["config.toml", "[target.arch-sway.host]: unknown section"]),
+            ),
         ];
         for (row, text, sets, want) in rows {
             let sets: Vec<String> = sets.iter().map(|s| s.to_string()).collect();
@@ -768,6 +1101,7 @@ mod tests {
                     let e = c
                         .entries(target, u)
                         .into_iter()
+                        .chain(c.host_entries())
                         .find(|e| e.key == k)
                         .unwrap_or_else(|| panic!("{row}: no {k}"));
                     assert_eq!(
@@ -786,29 +1120,90 @@ mod tests {
                 }
             }
         }
-        // `distrohop config --help` names every key, its values and its defaults.
+        // `distrohop config --help` names every key, its values and its defaults, under
+        // the heading of where it is set.
         for k in KEYS {
             let show = |v: &str| match k.kind {
-                Kind::Bool => v.to_string(),
                 Kind::OneOf(_) => format!("{v:?}"),
+                _ => v.to_string(),
             };
             let choices = match k.kind {
                 Kind::Bool => "true | false".to_string(),
                 Kind::OneOf(c) => c.iter().map(|v| show(v)).collect::<Vec<_>>().join(" | "),
+                Kind::Int(min) => format!("{min} or more"),
             };
-            let defaults = match (k.interactive, k.test) {
-                (Some(i), Some(t)) => format!("({}, {})", show(i), show(t)),
-                (Some(i), None) => format!("([interactive] only: {})", show(i)),
-                (None, Some(t)) => format!("([test] only: {})", show(t)),
-                (None, None) => panic!("{}: a key of no use", k.name),
+            let defaults = match k.defaults {
+                Defaults::Vm(Some(i), Some(t)) | Defaults::Use(i, t) => {
+                    format!("({}, {})", show(i), show(t))
+                }
+                Defaults::Vm(Some(i), None) => format!("([interactive] only: {})", show(i)),
+                Defaults::Vm(None, Some(t)) => format!("([test] only: {})", show(t)),
+                Defaults::Vm(None, None) => panic!("{}: a key of no use", k.name),
+                Defaults::Host(h) => format!("([host] only: {})", show(h)),
+            };
+            let heading = match k.defaults {
+                Defaults::Vm(..) => "Keys of a target's VM",
+                Defaults::Use(..) => "Keys of a use",
+                Defaults::Host(_) => "Machine-wide keys",
             };
             let start = format!("  {} = {choices} ", k.name);
+            let at = REFERENCE
+                .lines()
+                .position(|l| l.starts_with(&start) && l.ends_with(&defaults))
+                .unwrap_or_else(|| panic!("REFERENCE lacks a line `{start}... {defaults}`"));
+            let under = REFERENCE
+                .lines()
+                .take(at)
+                .filter(|l| !l.is_empty() && !l.starts_with(' '))
+                .last();
             assert!(
-                REFERENCE
-                    .lines()
-                    .any(|l| l.starts_with(&start) && l.ends_with(&defaults)),
-                "REFERENCE lacks a line `{start}... {defaults}`"
+                under.is_some_and(|h| h.starts_with(heading)),
+                "{}: under {under:?}, not {heading:?}",
+                k.name
             );
+        }
+    }
+
+    /// Each row: the VM's memory and cpus on a host with 16384 MiB (12288 free) and 8
+    /// CPUs, then no warning, a warning or the error, by a fragment.
+    #[test]
+    fn vm_size_fits_host() {
+        let host = Host {
+            total_mib: 16384,
+            available_mib: 12288,
+            cpus: 8,
+        };
+        type Want = Result<Option<&'static str>, &'static str>;
+        let rows: [(&str, &[&str], Want); 4] = [
+            ("built-in", &[], Ok(None)),
+            (
+                "more than is free: a warning",
+                &["vm.memory=14336"],
+                Ok(Some("12288 MiB of memory is free")),
+            ),
+            (
+                "more memory than the host has",
+                &["vm.memory=16385"],
+                Err("memory = 16385 is more than this host's 16384 MiB"),
+            ),
+            (
+                "more CPUs than the host has",
+                &["vm.cpus=9"],
+                Err("cpus = 9 is more than this host's 8 CPUs"),
+            ),
+        ];
+        for (row, sets, want) in rows {
+            let sets: Vec<String> = sets.iter().map(|s| s.to_string()).collect();
+            let c = Config::parse(Path::new("/c/config.toml"), None, &["x"], &sets)
+                .unwrap_or_else(|e| panic!("{row}: {e:#}"));
+            match (c.settings("x", Use::Test).fits(&host), want) {
+                (Ok(None), Ok(None)) => {}
+                (Ok(Some(w)), Ok(Some(f))) => assert!(w.contains(f), "{row}: {w:?} lacks {f:?}"),
+                (Err(e), Err(f)) => {
+                    assert!(format!("{e:#}").contains(f), "{row}: {e:#} lacks {f:?}")
+                }
+                (got, _) => panic!("{row}: got {got:?}, want {want:?}"),
+            }
         }
     }
 
