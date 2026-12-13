@@ -952,7 +952,7 @@ mod tests {
                 "no <audio",
             ),
             (
-                "graphics without a console",
+                "graphics in a build's domain",
                 add(
                     &good,
                     "<graphics type='spice' autoport='yes' listen='127.0.0.1'/>",

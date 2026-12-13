@@ -60,7 +60,7 @@ impl<'a> Sealed<'a> {
     }
 
     fn overlay(&self) -> PathBuf {
-        self.dirs.run.join("overlay.qcow2")
+        self.dirs.overlay()
     }
 
     fn run_vars(&self) -> PathBuf {

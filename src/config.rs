@@ -307,6 +307,8 @@ pub struct Config {
     exists: bool,
     file: Layer,
     targets: BTreeMap<String, Layer>,
+    /// The file's `[target.NAME]` sections for targets not in the catalog, unread.
+    ignored: Vec<String>,
     flags: Layer,
 }
 
@@ -323,8 +325,9 @@ pub fn path() -> Result<PathBuf> {
 
 impl Config {
     /// Reads the file (when there is one) and `sets` (`SECTION.KEY=VALUE`), refusing
-    /// unknown keys, bad values and targets not in `targets`. Under a test, the test's
-    /// `--set` values ([`SET_VAR`]) come before `sets`.
+    /// unknown keys and bad values; the sections of targets not in `targets` get a
+    /// warning and are ignored. Under a test, the test's `--set` values ([`SET_VAR`])
+    /// come before `sets`.
     pub fn load(targets: &[&str], sets: &[String]) -> Result<Config> {
         let path = path()?;
         let text = match std::fs::read_to_string(&path) {
@@ -344,7 +347,17 @@ impl Config {
             );
         }
         all.extend(sets.iter().cloned());
-        Config::parse(&path, text.as_deref(), targets, &all)
+        let c = Config::parse(&path, text.as_deref(), targets, &all)?;
+        if !c.ignored.is_empty() {
+            let sections: Vec<String> = c.ignored.iter().map(|t| format!("[target.{t}]")).collect();
+            eprintln!(
+                "warning: {}: ignoring {}: no such target; targets: {}",
+                path.display(),
+                sections.join(", "),
+                targets.join(", ")
+            );
+        }
+        Ok(c)
     }
 
     fn parse(path: &Path, text: Option<&str>, targets: &[&str], sets: &[String]) -> Result<Config> {
@@ -353,6 +366,7 @@ impl Config {
             exists: text.is_some(),
             file: Layer::default(),
             targets: BTreeMap::new(),
+            ignored: Vec::new(),
             flags: Layer::default(),
         };
         if let Some(text) = text {
@@ -385,11 +399,10 @@ impl Config {
                 bail!("target must be a table: [target.NAME.vm|interactive|test]");
             };
             for (t, sections) in per_target {
+                // Another targets file, or a target a later release dropped.
                 if !targets.contains(&t.as_str()) {
-                    bail!(
-                        "[target.{t}]: no target named {t:?}; targets: {}",
-                        targets.join(", ")
-                    );
+                    self.ignored.push(t.clone());
+                    continue;
                 }
                 let Some(sections) = sections.as_table() else {
                     bail!("[target.{t}] must be a table");
@@ -534,6 +547,9 @@ fn read_set(flags: &mut Layer, set: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guest::Tty;
+    use crate::paths::TargetDirs;
+    use crate::targets::{Catalog, Target};
 
     /// Each row: the file (`None`: no file), the `--set` values, then for one target
     /// (`None`: before targets) and use, the key's value and source; or the error's
@@ -700,10 +716,10 @@ mod tests {
                 Err(&["config.toml", "[vms]: unknown section"]),
             ),
             (
-                "unknown target",
-                Some("[target.ubuntu.vm]\nsound = \"off\"\n"),
+                "a target not in the catalog: ignored, bad keys too",
+                Some("[target.ubuntu.vm]\nsound = \"off\"\nsond = 1\n"),
                 &[],
-                Err(&["config.toml", "[target.ubuntu]: no target named"]),
+                Ok((Some("ubuntu"), Use::Test, "sound", "viewer", "built-in")),
             ),
             (
                 "bad key in a target's section",
@@ -768,6 +784,72 @@ mod tests {
                     }
                 }
             }
+        }
+        // `distrohop config --help` names every key, its values and its defaults.
+        for k in KEYS {
+            let show = |v: &str| match k.kind {
+                Kind::Bool => v.to_string(),
+                Kind::OneOf(_) => format!("{v:?}"),
+            };
+            let choices = match k.kind {
+                Kind::Bool => "true | false".to_string(),
+                Kind::OneOf(c) => c.iter().map(|v| show(v)).collect::<Vec<_>>().join(" | "),
+            };
+            let defaults = match (k.interactive, k.test) {
+                (Some(i), Some(t)) => format!("({}, {})", show(i), show(t)),
+                (Some(i), None) => format!("([interactive] only: {})", show(i)),
+                (None, Some(t)) => format!("([test] only: {})", show(t)),
+                (None, None) => panic!("{}: a key of no use", k.name),
+            };
+            let start = format!("  {} = {choices} ", k.name);
+            assert!(
+                REFERENCE
+                    .lines()
+                    .any(|l| l.starts_with(&start) && l.ends_with(&defaults)),
+                "REFERENCE lacks a line `{start}... {defaults}`"
+            );
+        }
+    }
+
+    /// Each row: the `--set` values, then the VM a test boots: its domain, run
+    /// directory, console log and tty server. Only "shared" reaches the target's own run.
+    #[test]
+    fn test_vm_isolation() {
+        let x = Target {
+            name: "x".to_string(),
+            ..Catalog::load(None).unwrap().targets[0].clone()
+        };
+        let rows: [(&str, &[&str], [&str; 4]); 2] = [
+            (
+                "built-in",
+                &[],
+                [
+                    "distrohop-x-test",
+                    "run-test",
+                    "console-test.log",
+                    "distrohop-x-test",
+                ],
+            ),
+            (
+                "--set test.overlay=shared",
+                &["test.overlay=shared"],
+                ["distrohop-x", "run", "console.log", "distrohop-x"],
+            ),
+        ];
+        let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+        for (row, sets, want) in rows {
+            let sets: Vec<String> = sets.iter().map(|s| s.to_string()).collect();
+            let c = Config::parse(Path::new("/c/config.toml"), None, &["x"], &sets)
+                .unwrap_or_else(|e| panic!("{row}: {e:#}"));
+            let vm = crate::test_vm(&x, &c.settings("x", Use::Test));
+            let dirs = TargetDirs::of(&vm).unwrap_or_else(|e| panic!("{row}: {e:#}"));
+            let got = [
+                vm.domain(),
+                name(&dirs.run),
+                name(&dirs.console_log),
+                Tty::new(&vm).socket,
+            ];
+            assert_eq!(got, want, "{row}");
         }
     }
 }

@@ -5,9 +5,10 @@
 //! again, stop the VM and delete its disk. The test VM ([`Instance::Test`]) has its own
 //! domain, disk and UEFI variables, so the target's own run is never touched; with
 //! test.overlay = "shared" the test resets and uses the target's own run instead. A
-//! listed target's own VM running is the user's: the test refuses unless `--force`,
-//! which shuts it down first. Settings are test use's ([`crate::config`]), and the
-//! scenario's own distrohop calls get them, on the same VM. The artifacts of a run go to
+//! listed target's own VM is the user's: unless `--force`, the test refuses when it
+//! runs, or under "shared" when its run has a disk; `--force` shuts it down first.
+//! Settings are test use's ([`crate::config`]), and the scenario's own distrohop calls
+//! get them, on the same VM. The artifacts of a run go to
 //! `$XDG_STATE_HOME/distrohop/runs/<UTC time>/`: the scenario as it ran, with
 //! `--local` its build in `local/` and `local-build.log` (built once, before any VM;
 //! when it fails, no VM starts and every target fails), then one directory per
@@ -49,7 +50,7 @@ pub struct TestArgs<'a> {
     pub targets_file: Option<&'a Path>,
     /// `--local`: the checkout the scenario installs instead of the release.
     pub local: Option<&'a Path>,
-    /// Stop a listed target's own VM when it runs.
+    /// Stop a listed target's own VM when it runs; under "shared", reset its disk.
     pub force: bool,
     pub config: &'a Config,
     /// The `--set` values, passed on to the scenario's own distrohop calls.
@@ -103,25 +104,35 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
         })
         .collect();
     let _lock = onevm::lock(&format!("distrohop test {}", a.scenario))?;
-    // A listed target's own VM, running, is the user's.
-    let mut theirs = Vec::new();
-    for (t, (_, s)) in targets.iter().zip(&vms) {
-        if libvirt::is_running(&t.main_domain())? {
-            theirs.push((t.name.as_str(), s.own_overlay));
+    // A listed target's own VM is the user's: running, or under test.overlay = "shared"
+    // its disk, running or not, which the test resets.
+    let mut running = Vec::new();
+    let mut disks = Vec::new();
+    for (t, (vm, _)) in targets.iter().zip(&vms) {
+        let up = libvirt::is_running(&t.main_domain())?;
+        if vm.instance == Instance::Main {
+            if up || paths::TargetDirs::of(vm)?.overlay().exists() {
+                disks.push(t.name.as_str());
+            }
+        } else if up {
+            running.push(t.name.as_str());
         }
     }
-    if !theirs.is_empty() && !a.force {
-        let names: Vec<&str> = theirs.iter().map(|(n, _)| *n).collect();
+    if !disks.is_empty() && !a.force {
+        bail!(
+            "this test would reset your VM disk of {} (test.overlay = \"shared\"): whatever \
+             its last run kept is lost. Add --force to reset it anyway (a running VM is shut \
+             down first), or set test.overlay = \"own\" to test on a VM of its own",
+            disks.join(", ")
+        );
+    }
+    if !running.is_empty() && !a.force {
         bail!(
             "{} {} running for you (its own VM, not a test's); a test does not stop it. Stop \
-             it first (`distrohop stop NAME`), or add --force to have the test shut it down{}",
-            names.join(", "),
-            if names.len() == 1 { "is" } else { "are" },
-            if theirs.iter().all(|(_, own)| *own) {
-                " (its disk is kept: the test runs on a VM of its own)"
-            } else {
-                "; with test.overlay = \"shared\" the test then resets its disk"
-            }
+             it first (`distrohop stop NAME`), or add --force to have the test shut it down \
+             (its disk is kept: the test runs on a VM of its own)",
+            running.join(", "),
+            if running.len() == 1 { "is" } else { "are" }
         );
     }
     // One VM at a time: the listed targets' VMs are stopped below, anything else is the user's.
@@ -191,6 +202,7 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
             Instance::Main => "shared",
         })
         .collect();
+    overlays.sort();
     overlays.dedup();
     println!(
         "test {} on {} (test.overlay {}){}{}; artifacts in {}",
@@ -353,7 +365,7 @@ fn one_target(
         let _ = image::shot(&domain, &dir.join("shot.img"), &dir.join(name));
     };
 
-    let ran: Result<Outcome, String> = match crate::boot(catalog, t, true, s) {
+    let ran: Result<Outcome, String> = match crate::boot(catalog, t, true, s, &[]) {
         Err(e) => Err(format!("reset failed: {e:#}")),
         Ok(()) => {
             shot("desktop.png");

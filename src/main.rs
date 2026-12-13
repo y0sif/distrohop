@@ -70,7 +70,8 @@ enum Cmd {
     /// booting it first when it is not running
     View {
         target: String,
-        /// Print the display's address (spice://127.0.0.1:PORT) and open nothing
+        /// Print the running VM's display address (spice://127.0.0.1:PORT); opens nothing
+        /// and never boots
         #[arg(long)]
         uri: bool,
         #[command(flatten)]
@@ -110,7 +111,8 @@ enum Cmd {
         /// by the scenario's local-build
         #[arg(long, value_name = "CHECKOUT")]
         local: Option<PathBuf>,
-        /// Stop a listed target's own VM when it is running (else the test refuses)
+        /// Stop a listed target's own VM when it is running, and under test.overlay =
+        /// "shared" reset its disk (else the test refuses)
         #[arg(long)]
         force: bool,
         #[command(flatten)]
@@ -234,14 +236,14 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Run { target, set } => {
             let (t, s) = booted_vm(&catalog, &load(&set.set)?, &target)?;
-            boot(&catalog, &t, false, &s)
+            boot(&catalog, &t, false, &s, &set.set)
         }
         Cmd::Reset { target, set } => {
             let (t, s) = booted_vm(&catalog, &load(&set.set)?, &target)?;
-            boot(&catalog, &t, true, &s)
+            boot(&catalog, &t, true, &s, &set.set)
         }
         Cmd::Stop { target } => stop(&catalog, target.as_deref()),
-        Cmd::View { target, uri, set } => view(&catalog, &load(&set.set)?, &target, uri),
+        Cmd::View { target, uri, set } => view(&catalog, &load(&set.set)?, &target, uri, &set.set),
         Cmd::Config { target, set } => {
             let c = load(&set.set)?;
             if let Some(t) = &target {
@@ -479,14 +481,26 @@ fn vm_state(t: &Target) -> Result<String> {
     Ok(libvirt::state(&domain)?.unwrap_or_else(|| "-".to_string()))
 }
 
-/// `run` (keep the last run's disk) and `reset` (fresh) of the VM `t`, set up as `s`.
-fn boot(catalog: &Catalog, t: &Target, fresh: bool, s: &Settings) -> Result<()> {
+/// Tells that the command's `--set` values miss the VM `t`, which already runs.
+fn sets_wait(t: &Target, sets: &[String]) {
+    if !sets.is_empty() {
+        eprintln!(
+            "{} is already running: --set applies at its next boot",
+            t.label()
+        );
+    }
+}
+
+/// `run` (keep the last run's disk) and `reset` (fresh) of the VM `t`, set up as `s`
+/// (with the command's `sets`).
+fn boot(catalog: &Catalog, t: &Target, fresh: bool, s: &Settings, sets: &[String]) -> Result<()> {
     let domain = t.domain();
     let b = for_target(t, catalog)?;
     require_base(t, b.as_ref())?;
     let dirs = TargetDirs::of(t)?;
     if !fresh && libvirt::is_running(&domain)? {
         println!("{} is already running", t.label());
+        sets_wait(t, sets);
         let ready = desktop::wait_ready(
             t,
             &b.ssh()?,
@@ -625,8 +639,14 @@ fn stop_vm(catalog: &Catalog, vm: &Target) -> Result<bool> {
 }
 
 /// Opens the display of `name`'s running VM (booted first as `run` boots it), or with
-/// `uri_only` prints its address.
-fn view(catalog: &Catalog, config: &Config, name: &str, uri_only: bool) -> Result<()> {
+/// `uri_only` prints its address and never boots.
+fn view(
+    catalog: &Catalog,
+    config: &Config,
+    name: &str,
+    uri_only: bool,
+    sets: &[String],
+) -> Result<()> {
     let mut t = running_vm(catalog, name)?;
     let domain = t.domain();
     if libvirt::is_running(&domain)? {
@@ -638,9 +658,12 @@ fn view(catalog: &Catalog, config: &Config, name: &str, uri_only: bool) -> Resul
                 t.name
             );
         }
+        sets_wait(&t, sets);
+    } else if uri_only {
+        require_running(&t)?;
     } else {
         let (vm, s) = booted_vm(catalog, config, name)?;
-        boot(catalog, &vm, false, &s)?;
+        boot(catalog, &vm, false, &s, sets)?;
         t = vm;
     }
     let domain = t.domain();

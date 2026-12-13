@@ -97,6 +97,11 @@ impl TargetDirs {
         })
     }
 
+    /// The run's disk: an overlay on the sealed base.
+    pub fn overlay(&self) -> PathBuf {
+        self.run.join("overlay.qcow2")
+    }
+
     /// The private key of the target's ssh key pair (`.pub` next to it).
     pub fn ssh_key(&self) -> PathBuf {
         self.key.join("id_ed25519")

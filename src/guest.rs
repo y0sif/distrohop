@@ -215,7 +215,7 @@ pub fn tmux_kill(socket: &str) -> Result<()> {
 
 /// The interactive terminal of a target: `ssh -tt` in a private tmux server.
 pub struct Tty {
-    socket: String,
+    pub socket: String,
 }
 
 const TTY_SESSION: &str = "tty";
