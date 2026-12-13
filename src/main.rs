@@ -234,7 +234,8 @@ fn run(cli: Cli) -> Result<()> {
             let b = for_target(t, &catalog)?;
             let q = load(&[])?.queue(Use::current(Use::Interactive));
             let mine = BUILD_DOMAINS.map(|(suffix, _)| format!("{}{suffix}", t.main_domain()));
-            let _slot = onevm::claim(&format!("distrohop build {target}"), &mine, &[], &q)?;
+            let what = format!("distrohop build {target}");
+            let _slot = onevm::claim(&what, &mine, &[], libvirt::BUILD_SIZE.memory_mib, &q)?;
             b.build()
         }
         Cmd::Run { target, set } => {
@@ -530,6 +531,7 @@ fn boot(catalog: &Catalog, t: &Target, fresh: bool, s: &Settings, sets: &[String
         ),
         std::slice::from_ref(&domain),
         &[sibling.domain()],
+        s.memory_mib,
         &s.queue,
     )?;
     // Memory a VM that ran until now gave back counts as free.

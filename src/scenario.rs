@@ -321,6 +321,12 @@ fn isolate(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
+/// Held by each test that writes a script and runs it: a child another test thread
+/// forks keeps that thread's script open for writing until its exec, and running the
+/// script meanwhile fails with "Text file busy".
+#[cfg(test)]
+pub static SCRIPTS: Mutex<()> = Mutex::new(());
+
 /// Runs a scenario script: `env` added to its environment ([`isolate`]d), stdin
 /// empty, cwd `cwd`, in its own process group. Its stdout and stderr go to `log`
 /// and, line by line after `prefix`, to this process's stderr. Stopped after
@@ -725,6 +731,7 @@ mod tests {
     /// PASS or not, and a fragment of the reason.
     #[test]
     fn scenario_script_contract() {
+        let _scripts = SCRIPTS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::current_exe()
             .unwrap()
             .parent()
@@ -825,7 +832,8 @@ esac
         }
     }
 
-    /// Run directories are named by the UTC time the run started.
+    /// Run directories are named by the UTC time the run started; a run started in the
+    /// same second gets a new one.
     #[test]
     fn utc_stamp_names_runs() {
         for (secs, want) in [
@@ -836,5 +844,23 @@ esac
         ] {
             assert_eq!(utc_stamp(secs), want, "{secs}");
         }
+        let runs = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("run-dirs-test");
+        let _ = std::fs::remove_dir_all(&runs);
+        let names: Vec<String> = (0..3)
+            .map(|_| crate::runner::new_dir(&runs, "20261210-131737Z").unwrap())
+            .map(|d| d.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "20261210-131737Z",
+                "20261210-131737Z-2",
+                "20261210-131737Z-3"
+            ]
+        );
     }
 }

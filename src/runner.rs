@@ -114,10 +114,13 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
         .iter()
         .flat_map(|t| [t.main_domain(), t.as_instance(Instance::Test).domain()])
         .collect();
+    // Its VMs run one at a time.
+    let memory = vms.iter().map(|(_, s)| s.memory_mib).max().unwrap_or(0);
     let _slot = onevm::claim(
         &format!("distrohop test {}", a.scenario),
         &ours,
         &[],
+        memory,
         &a.config.queue(Use::Test),
     )?;
     // A listed target's own VM is the user's: running, or under test.overlay = "shared"
@@ -291,17 +294,26 @@ fn run_dir() -> Result<PathBuf> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let runs = paths::state_root()?.join("runs");
-    let stamp = scenario::utc_stamp(secs);
+    new_dir(
+        &paths::state_root()?.join("runs"),
+        &scenario::utc_stamp(secs),
+    )
+}
+
+/// `runs/<stamp>`, or `<stamp>-2`, ... when another run made it first: made by this
+/// call alone, so two tests started in the same second never share one.
+pub(crate) fn new_dir(runs: &Path, stamp: &str) -> Result<PathBuf> {
+    fs::create_dir_all(runs).with_context(|| format!("creating {}", runs.display()))?;
     for n in 1.. {
         let dir = if n == 1 {
-            runs.join(&stamp)
+            runs.join(stamp)
         } else {
             runs.join(format!("{stamp}-{n}"))
         };
-        if !dir.exists() {
-            fs::create_dir_all(&dir)?;
-            return Ok(dir);
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
         }
     }
     unreachable!()
@@ -498,6 +510,7 @@ mod tests {
     /// directory, and Ok or the reason.
     #[test]
     fn local_build_outcome() {
+        let _scripts = scenario::SCRIPTS.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::current_exe()
             .unwrap()
             .parent()

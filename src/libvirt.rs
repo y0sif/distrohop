@@ -138,6 +138,11 @@ pub fn dumpxml(name: &str) -> Result<String> {
     run(&["dumpxml", name])
 }
 
+/// A domain's memory in MiB, from its XML.
+pub fn memory_mib(name: &str) -> Result<Option<u64>> {
+    Ok(memory_kib(&dumpxml(name)?).map(|kib| kib / 1024))
+}
+
 /// `virsh screenshot`: PNG or PPM, depending on what libvirt and qemu support.
 pub fn screenshot(name: &str, file: &Path) -> Result<()> {
     run(&["screenshot", name, "--file", &file.to_string_lossy()]).map(drop)
