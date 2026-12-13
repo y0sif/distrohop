@@ -28,7 +28,8 @@ these that sets it:
   3. [target.NAME.vm], then [target.NAME.interactive] or [target.NAME.test];
   4. --set SECTION.KEY=VALUE on run, reset, view, test and config (SECTION: vm,
      interactive or test; vm first, then the use's own).
-An unknown key or a bad value is refused, naming the file and the key.
+An unknown key or a bad value is refused, naming the file and the key; a
+[target.NAME] section for a target that doesn't exist is skipped with a warning.
 
 Keys (interactive default, test default):
   sound = \"viewer\" | \"off\"                   (\"viewer\", \"viewer\")

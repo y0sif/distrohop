@@ -485,7 +485,7 @@ fn vm_state(t: &Target) -> Result<String> {
 fn sets_wait(t: &Target, sets: &[String]) {
     if !sets.is_empty() {
         eprintln!(
-            "{} is already running: --set applies at its next boot",
+            "{} is already running: sound, clipboard and usb_redirect from --set apply at its next boot",
             t.label()
         );
     }
