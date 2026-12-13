@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
-# verdict TYPED JOURNAL: prints one line and exits 0 for PASS, 1 for FAIL.
+# verdict TYPED JOURNAL HISTORY SINCE: prints one line and exits 0 for PASS, 1 for FAIL.
 #
-# TYPED is what the terminal received, JOURNAL whisrsd's journal. PASS when the text is the
-# whole sentence as whisper tiny.en hears espeak's "The quick brown fox jumps over the lazy
-# dog.": it starts with "the", holds "lazy dog" and has at least 6 words, in any case, line
-# breaks counting as spaces. How tiny.en mishears the middle depends on the silence before
-# the speech, which varies between runs ("The quick roundfark stump...", "The Wic Round Foc
-# Stump Sover Lazy Dog."), so the middle's words are not checked; a text that lost its start
-# ("k round-foc-stump, so the lazy dog.", "the lazy dog.") fails. The reason comes from the
-# daemon's last start in the journal: the injector on PASS; on FAIL its last failed typing,
-# else its last failed keyboard start, else its last ERROR, else what it transcribed.
+# TYPED is what the terminal received, JOURNAL whisrsd's journal, HISTORY whisrs's
+# history.jsonl, where it saves each dictation's text as it typed it, SINCE the guest's clock
+# (epoch seconds) at the dictation's start. PASS when TYPED is the newest entry stamped after
+# SINCE, line breaks counting as spaces, and that transcript is speech: 4 words or more, from
+# "the" to "dog", as tiny.en heard espeak's "The quick brown fox jumps over the lazy dog." in
+# every run so far. Its middle varies with the silence before the speech, so it is not checked.
+# The reason comes from the daemon's last start in the journal: the injector on PASS; when
+# nothing was typed its last failed typing, else its last failed keyboard start, else its last
+# ERROR, else the entry's text, else its line on what it transcribed.
 set -u
 
-typed=$(tr '\r\n\t' '   ' < "$1" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//')
-lower=$(printf '%s' "$typed" | tr '[:upper:]' '[:lower:]')
+# Text on one line: line breaks and tabs as spaces, one space between words.
+flat() { tr '\r\n\t' '   ' | tr -s ' ' | sed 's/^ //; s/ $//'; }
+
+typed=$(flat 2>/dev/null < "$1")
 
 # The lines of the daemon's last start, without colour codes.
 run=$(sed 's/\x1b\[[0-9;]*m//g' "$2" 2>/dev/null |
@@ -22,33 +24,57 @@ run=$(sed 's/\x1b\[[0-9;]*m//g' "$2" 2>/dev/null |
 # A journal line without its journal and log prefixes.
 message() { sed -E 's/^.*[0-9]Z +(TRACE|DEBUG|INFO|WARN|ERROR) +[A-Za-z0-9_:]+: //'; }
 
-words=$(wc -w <<<"$lower")
-if [[ $lower == "the "* && $lower == *"lazy dog"* ]] && ((words >= 6)); then
-  if grep -q 'using wayland virtual-keyboard injection backend' <<<"$run"; then
-    via='the Wayland virtual keyboard'
-  elif grep -q 'using X11 XTEST injection backend' <<<"$run"; then
-    via='XTEST'
-  elif grep -q 'virtual keyboard initialized' <<<"$run"; then
-    via='uinput'
-  else
-    via="an injector whisrsd's journal does not name"
+# The newest entry stamped after SINCE: serde's one line, "timestamp" then "text", whose
+# escapes are \" \\ and the two control characters whisrs keeps (\n, \t).
+found= said=
+since=$(date -d "@$4" +%s%N 2>/dev/null) || since=
+while IFS=$'\t' read -r stamp text; do
+  ns=$(date -d "$stamp" +%s%N 2>/dev/null) || continue
+  if [ -n "$since" ] && ((ns >= since)); then
+    found=1 said=$text
   fi
-  echo "typed \"$typed\" via $via"
-  exit 0
+done < <(sed -nE 's/^\{"timestamp":"([^"]+)","text":"((\\.|[^"\\])*)".*$/\1\t\2/p' "$3" 2>/dev/null)
+said=$(printf '%b' "${said//\\\"/\"}" | flat)
+
+if [ -z "$typed" ]; then
+  why=$(grep 'failed to type text' <<<"$run" | tail -1)
+  [ -n "$why" ] || why=$(grep 'failed to initialize virtual keyboard' <<<"$run" | tail -1)
+  [ -n "$why" ] || why=$(grep -E ' ERROR ' <<<"$run" | tail -1)
+  if [ -n "$why" ]; then
+    why="whisrsd: $(message <<<"$why")"
+  elif [ -n "$found" ]; then
+    why="whisrs transcribed \"$said\""
+  elif why=$(grep 'transcription complete' <<<"$run" | tail -1) && [ -n "$why" ]; then
+    why="whisrsd: $(message <<<"$why")"
+  else
+    why="no whisrsd error in its journal"
+  fi
+  echo "nothing typed; $why"
+  exit 1
+fi
+if [ -z "$found" ]; then
+  echo "typed \"$typed\", but no history entry from this dictation (history off, or an older whisrs)"
+  exit 1
+fi
+if [ "$typed" != "$said" ]; then
+  echo "typed \"$typed\", not whisrs's transcript \"$said\""
+  exit 1
+fi
+lower=$(tr '[:upper:]' '[:lower:]' <<<"$said")
+first=${lower%% *} last=${lower##* }
+if (($(wc -w <<<"$said") < 4)) || [ "${first//[^a-z]/}" != the ] || [ "${last//[^a-z]/}" != dog ]; then
+  echo "whisrs transcribed \"$said\", not the sentence"
+  exit 1
 fi
 
-why=$(grep 'failed to type text' <<<"$run" | tail -1)
-[ -n "$why" ] || why=$(grep 'failed to initialize virtual keyboard' <<<"$run" | tail -1)
-[ -n "$why" ] || why=$(grep -E ' ERROR ' <<<"$run" | tail -1)
-[ -n "$why" ] || why=$(grep 'transcription complete' <<<"$run" | tail -1)
-if [ -n "$why" ]; then
-  why="whisrsd: $(message <<<"$why")"
+if grep -q 'using wayland virtual-keyboard injection backend' <<<"$run"; then
+  via='the Wayland virtual keyboard'
+elif grep -q 'using X11 XTEST injection backend' <<<"$run"; then
+  via='XTEST'
+elif grep -q 'virtual keyboard initialized' <<<"$run"; then
+  via='uinput'
 else
-  why="no whisrsd error in its journal"
+  via="an injector whisrsd's journal does not name"
 fi
-if [ -z "$typed" ]; then
-  echo "nothing typed; $why"
-else
-  echo "typed \"$typed\", not the sentence; $why"
-fi
-exit 1
+echo "typed whisrs's transcript \"$typed\" via $via"
+exit 0

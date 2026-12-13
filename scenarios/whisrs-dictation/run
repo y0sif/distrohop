@@ -15,7 +15,7 @@
 #    `whisrs toggle`, speech.wav played into the microphone (inside the guest), then the
 #    wait for idle: setup's default stops by itself after 2 s of silence, so a second
 #    toggle only when it still records.
-# 4. `verdict` judges the text, with whisrsd's journal for the reason.
+# 4. `verdict` compares the text with whisrs's history, whisrsd's journal for the reason.
 #
 # With `--local` (a whisrs checkout), distrohop has built it once for every target before any
 # VM (`local-build`) into DISTROHOP_LOCAL_BUILD. Step 1 then types the same one-liner with
@@ -50,7 +50,7 @@ g() { "$D" ssh "$T" -- "$@"; }
 gs() { "$D" session "$T" -- "$@"; }
 
 collected=
-# Evidence for any verdict: the daemon's journal, its config, the guest's view of uinput.
+# Evidence for any verdict: the daemon's journal, config and history, the guest's uinput.
 collect() {
   [ -z "$collected" ] || return 0
   collected=1
@@ -63,6 +63,7 @@ collect() {
      else cat \"\${XDG_STATE_HOME:-\$HOME/.local/state}/whisrs/whisrsd.log\"; fi" \
     2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' > "$A/whisrsd-journal.txt"
   g 'cat ~/.config/whisrs/config.toml' > "$A/whisrs-config.toml" 2>/dev/null
+  g 'cat "${XDG_DATA_HOME:-$HOME/.local/share}/whisrs/history.jsonl"' > "$A/whisrs-history.jsonl" 2>/dev/null
   g 'whisrs --version; sha256sum /usr/local/bin/whisrs /usr/local/bin/whisrsd; id
      ls -l /dev/uinput /etc/udev/rules.d; getfacl -p /dev/uinput 2>/dev/null; echo; cat /proc/bus/input/devices; loginctl
      [ -d /run/systemd/system ] || { rc-status --user; ls -l ~/.config/rc/init.d ~/.config/rc/conf.d; }
@@ -357,6 +358,9 @@ sleep 1
 dh shot "$T" "$A/dictation-0-before.png"
 
 say "dictating speech.wav"
+# The guest's clock: only history entries stamped after it are this dictation's.
+since=$(g 'date +%s.%N') || fail "reading the guest's clock failed"
+printf '%s\n' "$since" > "$A/dictation-start.txt"
 gs whisrs toggle >&2
 dh mic "$T" play "$here/speech.wav" || fail "playing into the fake microphone failed"
 for _ in $(seq 1 20); do
@@ -387,7 +391,7 @@ g 'cat ~/dictated.txt' > "$A/typed.txt" 2>/dev/null
 dh shot "$T" "$A/dictation-1-after.png"
 
 collect
-reason=$("$here/verdict" "$A/typed.txt" "$A/whisrsd-journal.txt")
+reason=$("$here/verdict" "$A/typed.txt" "$A/whisrsd-journal.txt" "$A/whisrs-history.jsonl" "$since")
 verdict=$?
 printf '%s%s\n' "$reason" "$note"
 exit "$verdict"
