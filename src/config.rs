@@ -46,8 +46,8 @@ Keys of a target's VM (interactive default, test default):
       Two USB redirection slots, which you fill from the viewer with a USB device you
       pick. With clipboard or usb_redirect on, the pointer is a USB tablet.
   desktop_tweaks = true | false              (false, true)
-      Idle blanking, the lock screen and display sleep off, GNOME's overview closed at
-      start: for scripted runs nobody watches.
+      Idle blanking, the lock screen and display sleep off, GNOME's overview and
+      Hyprland's config warning closed at start: for scripted runs nobody watches.
   viewer = \"virt-manager\" | \"remote-viewer\"  ([interactive] only: \"virt-manager\")
       What `distrohop view` opens.
   overlay = \"own\" | \"shared\"                 ([test] only: \"own\")

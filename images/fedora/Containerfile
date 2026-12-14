@@ -1,0 +1,28 @@
+# Fedora for bootc targets: Fedora's own bootc image (targets.toml `from`), plus
+# systemd-boot, and the places a plain Fedora install lets you write. distrohop installs
+# every bootc target the same way, on bootc's composefs backend with systemd-boot;
+# Fedora's image brings GRUB (through bootupd) and an initramfs that already has bootc's
+# module, which mounts a composefs root. sudo is in the image, for wheel, as on a stock
+# Fedora install.
+ARG BASE
+FROM ${BASE}
+
+# dnf's metadata and package cache are a build-time tmpfs, so nothing of it lands in the
+# image; its log goes too.
+RUN --mount=type=tmpfs,dst=/tmp \
+    --mount=type=tmpfs,dst=/var/cache \
+    dnf -y install systemd-boot-unsigned && \
+    find /var/log -type f -delete
+
+# Fedora's image keeps /usr/local and /opt in the read-only root, and the system's groups
+# in /usr/lib/group (nss-altfiles), where usermod and gpasswd cannot add a member. As on a
+# plain install: /usr/local and /opt writable, moved to /var (as the Arch layers have them
+# from Bootcrew), and every group in /etc/group and /etc/gshadow.
+RUN mv /usr/local /var/usrlocal && \
+    ln -sT ../var/usrlocal /usr/local && \
+    mv /opt /var/opt && \
+    ln -sT var/opt /opt && \
+    while IFS=: read -r name _ gid members; do \
+      grep -q "^$name:" /etc/group || printf '%s:x:%s:%s\n' "$name" "$gid" "$members" >> /etc/group; \
+      grep -q "^$name:" /etc/gshadow || printf '%s:!::%s\n' "$name" "$members" >> /etc/gshadow; \
+    done < /usr/lib/group

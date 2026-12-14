@@ -58,6 +58,11 @@ cargo fmt --check
 - Image layers can't write `/etc/hostname` (podman mounts its own in every build step); the
   bootc first boot sets it. Arch layers upgrade with `pacman -Syu --ignore linux`: Bootcrew built
   the initramfs for the base image's kernel.
+- Fedora's bootc image differs from a plain install (read-only `/usr/local` and `/opt`, groups
+  in `/usr/lib/group`): see `images/fedora/Containerfile`. Fedora layers keep `/var/log`'s
+  directories: bootc labels them for SELinux at install, one made at boot gets the wrong label.
+- KDE layer: Plasma Setup marked done; for the guest user, Discover's notifier and KWallet
+  off and the Welcome Center seen. Why, in `images/kde/Containerfile`.
 - Ubuntu disk recipe: boot the base once before sealing (cloud-init installs snaps on first
   boot), disable systemd-networkd, mark gnome-initial-setup done for the guest user.
 - Ubuntu recipe: no updater runs at boot; how, in `recipes/ubuntu-gnome/user-data.in`.
@@ -66,6 +71,6 @@ cargo fmt --check
 - Gentoo recipe: the Handbook's install, no updater at boot; in `recipes/gentoo-sway/install.sh.in`.
 - NixOS recipe: typed on the ISO's serial console (`Typed`, `src/backend/disk.rs`); in `recipes/nixos-gnome/`.
 - OpenRC guests have no systemd user manager: see `session_prelude` and `mic_setup`.
-- GNOME and Cinnamon blank, lock or sleep when idle: off under `desktop_tweaks` (`tweaks`,
-  `src/desktop.rs`).
+- GNOME, Cinnamon and KDE blank, lock or sleep when idle, and Hyprland's first config shows a
+  warning bar: off under `desktop_tweaks` (`tweaks`, `src/desktop.rs`).
 - GNOME Shell 46 can stall dark at start when a keyboard appears: see `wake` in `src/desktop.rs`.

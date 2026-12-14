@@ -1,15 +1,33 @@
-# Sway (Wayland, wlroots) with greetd as the login manager. The test kit sets up
-# the autologin into it. spice-vdagent gives a SPICE viewer clipboard and resize: its
-# udev rule starts the daemon when the VM has the agent channel, and Sway starts the
-# session agent (Sway runs no XDG autostart).
+# Sway (Wayland, wlroots) with greetd logging the guest user in to it at boot.
+# spice-vdagent gives a SPICE viewer clipboard and resize: its udev rule starts the
+# daemon when the VM has the agent channel, and Sway starts the session agent (Sway
+# runs no XDG autostart). foot is the terminal of Sway's default config.
 ARG BASE
 FROM ${BASE}
 
 RUN --mount=type=tmpfs,dst=/tmp \
     --mount=type=tmpfs,dst=/usr/lib/sysimage/cache/pacman/pkg \
     pacman -Syu --noconfirm --needed --ignore linux \
-      sway swaybg greetd polkit xorg-xwayland ttf-dejavu mesa spice-vdagent && \
+      sway swaybg foot greetd polkit xorg-xwayland ttf-dejavu mesa spice-vdagent && \
     rm -rf /usr/lib/sysimage/log/* /var/log/* /var/cache/* && \
     systemctl enable greetd.service && \
     systemctl set-default graphical.target && \
     printf 'exec spice-vdagent\n' > /etc/sway/config.d/50-spice-vdagent.conf
+
+ARG TEST_USER
+
+# greetd logs the guest user in to Sway at boot; agreety is the fallback greeter.
+# The VM's virtio GPU has no 3D: pixman renders, with a software cursor.
+RUN test -n "$TEST_USER" && \
+    printf '%s\n' \
+      '[terminal]' \
+      'vt = 1' \
+      '' \
+      '[default_session]' \
+      'command = "agreety --cmd sway"' \
+      'user = "greeter"' \
+      '' \
+      '[initial_session]' \
+      'command = "env WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1 sway"' \
+      "user = \"$TEST_USER\"" \
+      > /etc/greetd/config.toml

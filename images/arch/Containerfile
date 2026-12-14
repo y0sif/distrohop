@@ -1,14 +1,17 @@
-# Arch Linux for bootc targets: the Bootcrew arch-bootc image, upgraded, with sudo.
-# distrohop passes the image below this layer as BASE (targets.toml `from`).
+# Arch Linux for bootc targets: the Bootcrew arch-bootc image, upgraded, with sudo and
+# sound. distrohop passes the image below this layer as BASE (targets.toml `from`).
 ARG BASE
 FROM ${BASE}
 
 # Bootcrew keeps pacman's database, cache and log in /usr/lib/sysimage; the package
 # cache is a build-time tmpfs, so no package files land in the image. The kernel stays
 # at the base image's version: Bootcrew builds the initramfs for that version.
+# PipeWire with its PulseAudio and ALSA ends (and pactl) runs with or without a sound
+# card, so a test can add a virtual microphone.
 RUN --mount=type=tmpfs,dst=/tmp \
     --mount=type=tmpfs,dst=/usr/lib/sysimage/cache/pacman/pkg \
-    pacman -Syu --noconfirm --needed --ignore linux sudo && \
+    pacman -Syu --noconfirm --needed --ignore linux \
+      sudo alsa-lib pipewire pipewire-pulse pipewire-alsa wireplumber libpulse && \
     rm -rf /usr/lib/sysimage/log/* /var/log/* /var/cache/*
 
 # wheel may use sudo with the user's password, as on a stock Arch install.

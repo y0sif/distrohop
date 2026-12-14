@@ -1,20 +1,11 @@
-# The test kit: what every target needs for app testing, nothing app-specific. The
-# guest user logs in to Sway on its own, and audio works without a sound card. distrohop
-# passes the user, password and ssh key from targets.toml.
+# The test kit, the last layer of every bootc target: the guest user and distrohop's ssh
+# key, nothing app-specific and nothing distro-specific. The desktop layer below logs the
+# guest user in. distrohop passes the user, password and ssh key from targets.toml.
 #
 # The guest keeps no X11 keymap in localed (`localectl` shows X11 Layout (unset)), as
 # many minimal installs do; apps that read the layout from localed must cope with it.
 ARG BASE
 FROM ${BASE}
-
-# foot is the terminal of Sway's default config and of `distrohop window`. PipeWire with
-# its PulseAudio and ALSA ends (and pactl) runs with or without a sound card, so a test can
-# add a virtual microphone.
-RUN --mount=type=tmpfs,dst=/tmp \
-    --mount=type=tmpfs,dst=/usr/lib/sysimage/cache/pacman/pkg \
-    pacman -Syu --noconfirm --needed --ignore linux \
-      foot alsa-lib pipewire pipewire-pulse pipewire-alsa wireplumber libpulse && \
-    rm -rf /usr/lib/sysimage/log/* /var/log/* /var/cache/*
 
 ARG TEST_USER
 ARG TEST_PASSWORD
@@ -43,20 +34,5 @@ RUN test -n "$TEST_SSH_KEY" && \
     chmod 0644 "/usr/lib/distrohop/ssh/$TEST_USER.keys" && \
     printf 'AuthorizedKeysFile .ssh/authorized_keys /usr/lib/distrohop/ssh/%%u.keys\n' \
       > /etc/ssh/sshd_config.d/50-distrohop.conf
-
-# greetd logs the guest user in to Sway at boot; agreety is the fallback greeter.
-# The VM's virtio GPU has no 3D: pixman renders, with a software cursor.
-RUN printf '%s\n' \
-      '[terminal]' \
-      'vt = 1' \
-      '' \
-      '[default_session]' \
-      'command = "agreety --cmd sway"' \
-      'user = "greeter"' \
-      '' \
-      '[initial_session]' \
-      'command = "env WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1 sway"' \
-      "user = \"$TEST_USER\"" \
-      > /etc/greetd/config.toml
 
 RUN bootc container lint --no-truncate

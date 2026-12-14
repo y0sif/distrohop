@@ -1,0 +1,34 @@
+# Hyprland (Wayland) with greetd logging the guest user in to it at boot, through
+# start-hyprland as Hyprland asks; no config of our own, so Hyprland runs its default
+# one, which has no idle blanking or lock (that takes hypridle, not installed). kitty is
+# the terminal of that config. spice-vdagent gives a SPICE viewer clipboard and resize:
+# its udev rule starts the daemon when the VM has the agent channel, and its user unit
+# starts the session agent with the graphical session (Hyprland's hyprland-session.target).
+ARG BASE
+FROM ${BASE}
+
+RUN --mount=type=tmpfs,dst=/tmp \
+    --mount=type=tmpfs,dst=/usr/lib/sysimage/cache/pacman/pkg \
+    pacman -Syu --noconfirm --needed --ignore linux \
+      hyprland kitty xdg-desktop-portal-hyprland greetd polkit ttf-dejavu mesa \
+      spice-vdagent && \
+    rm -rf /usr/lib/sysimage/log/* /var/log/* /var/cache/* && \
+    systemctl enable greetd.service && \
+    systemctl set-default graphical.target
+
+ARG TEST_USER
+
+# greetd logs the guest user in to Hyprland at boot; agreety is the fallback greeter.
+RUN test -n "$TEST_USER" && \
+    printf '%s\n' \
+      '[terminal]' \
+      'vt = 1' \
+      '' \
+      '[default_session]' \
+      'command = "agreety --cmd start-hyprland"' \
+      'user = "greeter"' \
+      '' \
+      '[initial_session]' \
+      'command = "start-hyprland"' \
+      "user = \"$TEST_USER\"" \
+      > /etc/greetd/config.toml

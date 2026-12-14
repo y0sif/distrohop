@@ -70,6 +70,18 @@ const EMBEDDED_FILES: &[(&str, &str)] = &[
         include_str!("../images/sway/Containerfile"),
     ),
     (
+        "images/hyprland/Containerfile",
+        include_str!("../images/hyprland/Containerfile"),
+    ),
+    (
+        "images/fedora/Containerfile",
+        include_str!("../images/fedora/Containerfile"),
+    ),
+    (
+        "images/kde/Containerfile",
+        include_str!("../images/kde/Containerfile"),
+    ),
+    (
         "images/testkit/Containerfile",
         include_str!("../images/testkit/Containerfile"),
     ),
@@ -580,8 +592,8 @@ layers = ["arch", "sway", "testkit"]
             ),
             (
                 "desktop with no readiness check",
-                UBUNTU.replace("desktop = \"gnome\"", "desktop = \"kde\""),
-                Some("desktop \"kde\""),
+                UBUNTU.replace("desktop = \"gnome\"", "desktop = \"xfce\""),
+                Some("desktop \"xfce\""),
             ),
             (
                 "privileged ssh port",
@@ -694,6 +706,19 @@ layers = ["arch", "sway", "testkit"]
                 (Some(frag), Err(e)) => {
                     let msg = format!("{e:#}");
                     assert!(msg.contains(frag), "{row}: error {msg:?} lacks {frag:?}");
+                }
+            }
+        }
+
+        // Every image layer of the built-in file is built into the binary.
+        let builtin = Catalog::load(None).unwrap();
+        for t in &builtin.targets {
+            if let BackendSpec::Bootc(b) = &t.backend {
+                for layer in &b.layers {
+                    let rel = format!("images/{layer}/Containerfile");
+                    builtin
+                        .read_file(&rel)
+                        .unwrap_or_else(|e| panic!("{}: {e:#}", t.name));
                 }
             }
         }

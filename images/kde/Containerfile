@@ -1,0 +1,45 @@
+# KDE Plasma (Wayland): the groups Fedora's KDE Plasma Workspaces requires, without its
+# default app groups (Firefox, LibreOffice, KDE PIM, KDE apps and media). Plasma Login
+# Manager, Fedora's login manager for KDE since Fedora 44, logs the guest user in at
+# boot. spice-vdagent (guest-desktop-agents) gives a SPICE viewer clipboard and resize:
+# its udev rule starts the daemon when the VM has the agent channel, and its user unit
+# starts the session agent with the graphical session. PipeWire with its PulseAudio and
+# ALSA ends and its tools (multimedia) runs with or without a sound card, so a test can
+# add a virtual microphone. konsole is the terminal.
+ARG BASE
+FROM ${BASE}
+
+# Log files go, the packages' log directories stay: bootc labels them for SELinux at
+# install, and a service that makes its own at boot gets the wrong label.
+RUN --mount=type=tmpfs,dst=/tmp \
+    --mount=type=tmpfs,dst=/var/cache \
+    dnf -y install @kde-desktop @base-graphical @core @desktop-accessibility @dial-up \
+      @fonts @guest-desktop-agents @hardware-support @input-methods @multimedia \
+      @networkmanager-submodules @printing @standard && \
+    find /var/log -type f -delete && \
+    systemctl enable plasmalogin.service && \
+    systemctl set-default graphical.target
+
+# For the guest user (the test kit copies /etc/skel to its home): no updater in the
+# session (Discover's notifier checks for updates at every login); the Welcome Center,
+# which opens at the first login, seen (every run starts from the base, so each would
+# be a first login); and KWallet off. A password login opens the wallet with the
+# password (pam_kwallet); with autologin there is none, so the first request for a
+# secret (Online Accounts, about 35 s after login) opens KWallet's create-a-wallet
+# wizard, which takes the keyboard focus from the window a test types into.
+RUN install -d /etc/skel/.config/autostart && \
+    printf '[Desktop Entry]\nHidden=true\n' \
+      > /etc/skel/.config/autostart/org.kde.discover.notifier.desktop && \
+    printf '[General]\nLastSeenVersion=%s\n' "$(rpm -q --qf '%{VERSION}' plasma-welcome)" \
+      > /etc/skel/.config/plasma-welcomerc && \
+    printf '[Wallet]\nEnabled=false\n' > /etc/skel/.config/kwalletrc
+
+ARG TEST_USER
+
+# The guest user exists before the first boot (the test kit makes it), as after an
+# install that asks for one: Plasma Setup's first-run wizard is done, or it would log in
+# its own user at every boot.
+RUN test -n "$TEST_USER" && \
+    printf '%s\n' '[Autologin]' "User=$TEST_USER" 'Session=plasma' \
+      > /etc/plasmalogin.conf.d/50-distrohop-autologin.conf && \
+    touch /etc/plasma-setup-done

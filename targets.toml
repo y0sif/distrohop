@@ -115,3 +115,33 @@ password = "tester"
 [target.bootc]
 from = "ghcr.io/bootcrew/arch-bootc:latest"
 layers = ["arch", "sway", "testkit"]
+
+[[target]]
+name = "arch-hyprland"
+distro = "arch"
+version = "rolling"
+desktop = "hyprland"
+session = "wayland"
+backend = "bootc"
+ssh_port = 2302
+user = "tester"
+password = "tester"
+
+[target.bootc]
+from = "ghcr.io/bootcrew/arch-bootc:latest"
+layers = ["arch", "hyprland", "testkit"]
+
+[[target]]
+name = "fedora-kde"
+distro = "fedora"
+version = "45"
+desktop = "kde"
+session = "wayland"
+backend = "bootc"
+ssh_port = 2303
+user = "tester"
+password = "tester"
+
+[target.bootc]
+from = "quay.io/fedora/fedora-bootc:45"
+layers = ["fedora", "kde", "testkit"]
