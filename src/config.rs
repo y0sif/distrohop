@@ -61,9 +61,9 @@ Keys of a target's VM (interactive default, test default):
 
 Keys of a use, for every target ([vm], [interactive], [test]; not [target.NAME.*]):
   when_busy = \"wait\" | \"fail\"                (\"fail\", \"wait\")
-      When no VM slot (host.max_vms) or no room in the host's memory is left, another
-      command uses the target, or (run, reset, view) its test VM runs: \"fail\" says what
-      holds it and stops; \"wait\" waits for it. `test` stops your VM only with --force.
+      When no VM slot (host.max_vms) or memory is left, a command uses the target, or
+      (run, reset, view) its test VM runs: \"fail\" says what holds it and stops; \"wait\"
+      waits, not for a test or build VM left up. `test` stops your VM only with --force.
   wait_limit = 1 or more                     (60, 60)
       Minutes \"wait\" waits before it gives up. Ctrl+C stops waiting.
   other_vms = \"busy\" | \"warn\" | \"ignore\"     (\"warn\", \"busy\")
