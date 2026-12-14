@@ -38,7 +38,7 @@ fn minutes(m: u64) -> Duration {
 }
 
 pub struct TestArgs<'a> {
-    pub scenario: &'a str,
+    pub scenario: &'a scenario::Found,
     pub on: &'a [String],
     pub params: &'a [String],
     /// Leave the last target's VM running.
@@ -64,7 +64,8 @@ struct Row {
 
 /// Runs the test; `Ok(false)` when a target failed.
 pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
-    let files = catalog.scenario_files(a.scenario)?;
+    let name = &a.scenario.name;
+    let files = &a.scenario.files;
     let file = |name: &str| {
         files
             .iter()
@@ -72,13 +73,11 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
             .map(|(_, bytes)| String::from_utf8_lossy(bytes))
     };
     let declared = match file("params") {
-        Some(text) => {
-            scenario::parse_params(&text).with_context(|| format!("scenario {}", a.scenario))?
-        }
+        Some(text) => scenario::parse_params(&text).with_context(|| format!("scenario {name}"))?,
         None => Vec::new(),
     };
     let params = scenario::resolve_params(&declared, a.params)?;
-    let asks = scenario::asks_of(&files).with_context(|| format!("scenario {}", a.scenario))?;
+    let asks = scenario::asks_of(files).with_context(|| format!("scenario {name}"))?;
     let builds = files
         .iter()
         .any(|(f, bytes)| f == "local-build" && bytes.starts_with(b"#!"));
@@ -123,7 +122,7 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
     let memory = vms.iter().map(|(_, s)| s.memory_mib).max().unwrap_or(0);
     let runs: Vec<String> = vms.iter().map(|(vm, _)| vm.domain()).collect();
     let _slot = onevm::claim(
-        &format!("distrohop test {}", a.scenario),
+        &format!("distrohop test {name}"),
         &runs,
         &ours,
         &[],
@@ -164,14 +163,14 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
     let root = run_dir()?;
     let scenario_dir = root.join("scenario");
     fs::create_dir_all(&scenario_dir)?;
-    for (name, bytes) in &files {
-        let path = scenario_dir.join(name);
+    for (file, bytes) in files {
+        let path = scenario_dir.join(file);
         fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
         if bytes.starts_with(b"#!") {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
         }
     }
-    let cache = paths::cache_root()?.join("scenarios").join(a.scenario);
+    let cache = paths::cache_root()?.join("scenarios").join(name);
     fs::create_dir_all(&cache)?;
     let mut env = vec![
         (
@@ -191,7 +190,7 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
             std::process::id().to_string(),
         ),
         // Its own distrohop calls are test use, on the test's VM, with its --set values.
-        (config::TEST_VAR.to_string(), a.scenario.to_string()),
+        (config::TEST_VAR.to_string(), name.clone()),
         (config::SET_VAR.to_string(), a.sets.join("\n")),
     ];
     if let Some(file) = a.targets_file {
@@ -225,8 +224,8 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
     overlays.sort();
     overlays.dedup();
     println!(
-        "test {} on {} (test.overlay {}){}{}; artifacts in {}",
-        a.scenario,
+        "test {name} ({}) on {} (test.overlay {}){}{}; artifacts in {}",
+        a.scenario.source(),
         names.join(", "),
         overlays.join(", "),
         if params.is_empty() {

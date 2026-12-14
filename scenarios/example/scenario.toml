@@ -1,0 +1,5 @@
+# What example asks of `distrohop test`; every key is optional (the contract: distrohop's
+# src/scenario.rs).
+
+# Minutes `run` may take on each target, the boot not counted.
+run_limit = 5

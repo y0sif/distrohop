@@ -22,9 +22,9 @@ cargo fmt --check
 - **Targets** are listed in `targets.toml`: a distro, a desktop, and a backend.
 - **Backends** build a target's base: `bootc` and `disk` in `src/backend/`; every target runs
   on the shared path in `src/backend/sealed.rs`. Where bases, runs and logs live: `src/paths.rs`.
-- **Scenarios** live in `scenarios/<name>/`, embedded like `images/` (list each file in
-  `EMBEDDED_SCENARIOS`, `src/targets.rs`). The contract is in `src/scenario.rs`; `distrohop test`
-  is in `src/runner.rs`, on a test VM of its own.
+- **Scenarios**: built-in ones in `scenarios/<name>/`, embedded like `images/` (list each file in
+  `EMBEDDED_SCENARIOS`), an app's in its repo's `.distrohop/scenarios/<name>/`. Lookup and contract:
+  `src/scenario.rs`; `distrohop test` is in `src/runner.rs`, on a test VM of its own.
 - **Settings** differ by use (a person, or a test): `src/config.rs`; the key reference is
   `distrohop config --help`.
 

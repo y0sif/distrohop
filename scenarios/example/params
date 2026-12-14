@@ -1,0 +1,2 @@
+# name  default               what it does
+text    hello-from-distrohop  the line the terminal window writes to ~/example.txt

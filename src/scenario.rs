@@ -1,7 +1,8 @@
 //! Scenarios: what `distrohop test` runs on each target, and how a run is judged.
 //!
-//! A scenario is a directory `scenarios/<name>/` (built in, or next to a
-//! `--targets` file; see [`crate::targets::Catalog`]):
+//! A scenario is a directory. `distrohop test SCENARIO` runs the first found ([`find`]): the
+//! directory SCENARIO names when it holds a `/`; `<name>/` in the nearest `.distrohop/scenarios/`
+//! from the working directory up, where an app's repo keeps its own; the built-in one. Its files:
 //! - `run`, a host-side executable. It drives the booted guest with distrohop's own
 //!   subcommands (`ssh`, `session`, `tty`, `window`, `mic`, `key`, `shot`, and `stop`
 //!   then `run` to restart it on the same disk),
@@ -18,7 +19,7 @@
 //!   `run` may take on each target and `local-build` may take (60 each). `host_input = "fail"`
 //!   fails a run when the host's input devices changed while it ran (for a guest that makes
 //!   input devices); by default ("warn") the verdict stands and its reason names the change.
-//! - the data files it uses, next to `run`.
+//! - the data files it uses, next to `run` (a subdirectory is refused).
 //!
 //! The runner copies the directory into the run's artifacts and runs `run` from the
 //! target's artifacts directory, its stdin empty, its output saved in
@@ -27,14 +28,16 @@
 //! `DISTROHOP_TARGET`, `DISTROHOP_DISTRO`, `DISTROHOP_VERSION`, `DISTROHOP_DESKTOP`,
 //! `DISTROHOP_SESSION`, `DISTROHOP_USER`, `DISTROHOP_PASSWORD`,
 //! `DISTROHOP_ARTIFACTS` (where its evidence goes: the target's directory in the
-//! run's), `DISTROHOP_CACHE` (a host cache of its own, kept across runs),
+//! run's), `DISTROHOP_CACHE` (a host cache kept across runs, by scenario name: an app's
+//! names start with the app's),
 //! `DISTROHOP_PARAM_<NAME>` for every param, given or default (name upper-cased, `-`
 //! as `_`), and with `--local`, `DISTROHOP_LOCAL` (the checkout, an absolute path:
 //! [`local_var`]) and `DISTROHOP_LOCAL_BUILD` (the build: `local/` in the run's
 //! directory). `DISTROHOP_TEST` (the scenario's name) and `DISTROHOP_SET` (the test's
 //! `--set` values) make its own distrohop calls test use, on the test's VM
 //! ([`crate::config`]). Nothing in it reaches the user's desktop: no X or Wayland display,
-//! sound server, session bus or tmux ([`isolate`]). It runs in its own process
+//! sound server, session bus or tmux ([`isolate`]), so rootless podman needs
+//! `--cgroup-manager=cgroupfs`. It runs in its own process
 //! group, stopped as a whole when it ends, times out or the test is interrupted.
 //!
 //! With `--local`, the runner runs `local-build` once, before the first target and
@@ -48,8 +51,8 @@
 //! `DISTROHOP_LOCAL_BUILD` only.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -60,6 +63,217 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::interrupt;
+use crate::targets::is_id;
+
+/// Scenario files built into the binary: `scenarios/<name>/<file>`, any bytes.
+const EMBEDDED_SCENARIOS: &[(&str, &[u8])] = &[
+    (
+        "scenarios/example/run",
+        include_bytes!("../scenarios/example/run"),
+    ),
+    (
+        "scenarios/example/params",
+        include_bytes!("../scenarios/example/params"),
+    ),
+    (
+        "scenarios/example/scenario.toml",
+        include_bytes!("../scenarios/example/scenario.toml"),
+    ),
+    (
+        "scenarios/whisrs-dictation/run",
+        include_bytes!("../scenarios/whisrs-dictation/run"),
+    ),
+    (
+        "scenarios/whisrs-dictation/params",
+        include_bytes!("../scenarios/whisrs-dictation/params"),
+    ),
+    (
+        "scenarios/whisrs-dictation/scenario.toml",
+        include_bytes!("../scenarios/whisrs-dictation/scenario.toml"),
+    ),
+    (
+        "scenarios/whisrs-dictation/verdict",
+        include_bytes!("../scenarios/whisrs-dictation/verdict"),
+    ),
+    (
+        "scenarios/whisrs-dictation/speech.wav",
+        include_bytes!("../scenarios/whisrs-dictation/speech.wav"),
+    ),
+    (
+        "scenarios/whisrs-dictation/local-build",
+        include_bytes!("../scenarios/whisrs-dictation/local-build"),
+    ),
+    (
+        "scenarios/whisrs-dictation/builder.Containerfile",
+        include_bytes!("../scenarios/whisrs-dictation/builder.Containerfile"),
+    ),
+    (
+        "scenarios/whisrs-dictation/local-curl",
+        include_bytes!("../scenarios/whisrs-dictation/local-curl"),
+    ),
+];
+
+/// Where an app's repo keeps its scenarios, one directory each.
+const APP_DIR: &str = ".distrohop/scenarios";
+
+/// The scenario `distrohop test` runs, and where [`find`] found it.
+#[derive(Debug)]
+pub struct Found {
+    pub name: String,
+    /// The directory it was read from; `None`: built in.
+    pub from: Option<PathBuf>,
+    /// It has a built-in scenario's name, and runs instead of that one.
+    pub shadows_builtin: bool,
+    /// Its files, by file name, sorted.
+    pub files: Vec<(String, Vec<u8>)>,
+}
+
+impl Found {
+    /// Where it came from, as the test's header says.
+    pub fn source(&self) -> String {
+        match (&self.from, self.shadows_builtin) {
+            (None, _) => "built in".to_string(),
+            (Some(dir), false) => dir.display().to_string(),
+            (Some(dir), true) => format!("{}, over the built-in one", dir.display()),
+        }
+    }
+}
+
+/// The scenario `distrohop test SCENARIO` runs from the directory `start`, or why there is
+/// none, in one line, before any VM starts. The first of:
+/// 1. SCENARIO holds a `/`: the directory it names, relative to `start` or absolute; its
+///    name is the directory's (resolved through symlinks).
+/// 2. `<name>/` in the nearest `.distrohop/scenarios/` of `start` or a parent: the app's.
+///    An outer one is not read.
+/// 3. The built-in `<name>`.
+pub fn find(scenario: &str, start: &Path) -> Result<Found> {
+    let builtin = builtin_names();
+    if scenario.contains('/') {
+        let given = start.join(scenario);
+        match std::fs::metadata(&given) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => bail!("scenario {scenario}: not a directory"),
+            Err(e) if e.kind() == ErrorKind::NotADirectory => {
+                bail!("scenario {scenario}: not a directory")
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                bail!("scenario {scenario}: no such directory")
+            }
+            Err(e) => return Err(e).with_context(|| format!("scenario {scenario}")),
+        }
+        let dir = std::fs::canonicalize(&given).with_context(|| format!("scenario {scenario}"))?;
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !is_id(&name) {
+            bail!(
+                "scenario {scenario}: {name:?} is not a scenario name (a-z, 0-9 and '-', \
+                 starting with a letter or digit)"
+            );
+        }
+        let files = dir_files(&dir, &name)?;
+        return Ok(Found {
+            shadows_builtin: builtin.contains(&name),
+            name,
+            from: Some(dir),
+            files,
+        });
+    }
+    let app = start
+        .ancestors()
+        .map(|a| a.join(APP_DIR))
+        .find(|d| d.is_dir());
+    if is_id(scenario) {
+        if let Some(dir) = app.as_ref().map(|app| app.join(scenario))
+            && std::fs::symlink_metadata(&dir).is_ok()
+        {
+            let files = dir_files(&dir, scenario)?;
+            return Ok(Found {
+                name: scenario.to_string(),
+                from: Some(dir),
+                shadows_builtin: builtin.iter().any(|b| b == scenario),
+                files,
+            });
+        }
+        let prefix = format!("scenarios/{scenario}/");
+        let files: Vec<(String, Vec<u8>)> = EMBEDDED_SCENARIOS
+            .iter()
+            .filter_map(|(p, bytes)| Some((p.strip_prefix(&prefix)?.to_string(), bytes.to_vec())))
+            .collect();
+        if !files.is_empty() {
+            return Ok(Found {
+                name: scenario.to_string(),
+                from: None,
+                shadows_builtin: false,
+                files: with_run(scenario, files)?,
+            });
+        }
+    }
+    let mut msg = format!("no scenario named {scenario:?}");
+    if let Some(app) = &app {
+        let mut names: Vec<String> = std::fs::read_dir(app)
+            .map(|dir| {
+                dir.filter_map(|e| e.ok())
+                    .filter(|e| e.path().is_dir())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        let names = if names.is_empty() {
+            "none".to_string()
+        } else {
+            names.join(", ")
+        };
+        msg.push_str(&format!("; in {}: {names}", app.display()));
+    }
+    bail!("{msg}; built in: {}", builtin.join(", "))
+}
+
+/// The built-in scenarios, by name.
+fn builtin_names() -> Vec<String> {
+    let mut names: Vec<String> = EMBEDDED_SCENARIOS
+        .iter()
+        .filter_map(|(p, _)| p.split('/').nth(1).map(String::from))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The files of the scenario directory `dir`, read through symlinks. A scenario is flat:
+/// a subdirectory, or anything else that is not a file, is refused, not skipped.
+fn dir_files(dir: &Path, name: &str) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut files = Vec::new();
+    let entries =
+        std::fs::read_dir(dir).with_context(|| format!("scenario {name}: {}", dir.display()))?;
+    for e in entries {
+        let path = e?.path();
+        if path.is_dir() {
+            bail!(
+                "scenario {name}: {} is a directory; a scenario's files sit next to its `run`",
+                path.display()
+            );
+        }
+        if !path.is_file() {
+            bail!("scenario {name}: {} is not a file", path.display());
+        }
+        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        files.push((file.into_owned(), bytes));
+    }
+    with_run(&format!("{name} ({})", dir.display()), files)
+}
+
+/// `files`, sorted, when they hold a `run`; `what` names the scenario.
+fn with_run(what: &str, mut files: Vec<(String, Vec<u8>)>) -> Result<Vec<(String, Vec<u8>)>> {
+    if !files.iter().any(|(f, _)| f == "run") {
+        bail!("scenario {what} has no `run` script");
+    }
+    files.sort();
+    Ok(files)
+}
 
 /// A param a scenario takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -648,10 +862,25 @@ mod tests {
                 Err("local_build_limit is in minutes, 1 to 1440, not 1441"),
             ),
             (
+                "the built-in example, as the runner finds it",
+                find("example", Path::new("/"))
+                    .expect("the built-in example")
+                    .files,
+                vec![],
+                None,
+                Ok((
+                    vec![("DISTROHOP_PARAM_TEXT", "hello-from-distrohop")],
+                    Asks {
+                        run_limit: 5,
+                        ..defaults.clone()
+                    },
+                )),
+            ),
+            (
                 "the built-in whisrs-dictation, as the runner finds it",
-                crate::targets::Catalog::load(None)
-                    .and_then(|c| c.scenario_files("whisrs-dictation"))
-                    .expect("the built-in whisrs-dictation"),
+                find("whisrs-dictation", Path::new("/"))
+                    .expect("the built-in whisrs-dictation")
+                    .files,
                 vec![],
                 None,
                 Ok((
@@ -698,6 +927,195 @@ mod tests {
                 (Err(frag), Err(e)) => {
                     let msg = format!("{e:#}");
                     assert!(msg.contains(frag), "{row}: error {msg:?} lacks {frag:?}");
+                }
+            }
+        }
+    }
+
+    /// Where `distrohop test SCENARIO` finds a scenario, or why it refuses before any VM: a
+    /// path holding a `/` first, then the nearest app folder (`.distrohop/scenarios/`) from
+    /// the working directory up, then the built-in ones; files read through symlinks, a
+    /// subdirectory refused. Each row: SCENARIO, the directory it runs from, and the name,
+    /// the directory read (`None`: built in), whether it runs over a built-in one and its
+    /// file names, or a fragment of the error.
+    #[test]
+    fn scenario_lookup() {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-scratch/scenario-lookup");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let run: &[u8] = b"#!/bin/sh\necho ok\n";
+        for (file, bytes) in [
+            ("shared/run", run),
+            ("shared/data", b"data"),
+            ("app/.distrohop/scenarios/foo/run", run),
+            ("app/.distrohop/scenarios/example/run", run),
+            ("app/.distrohop/scenarios/nested/run", run),
+            ("app/.distrohop/scenarios/nested/data/x", b"x"),
+            ("app/inner/.distrohop/scenarios/bar/run", run),
+            ("loose/example/run", run),
+            ("loose/norun/params", b"a 1\n"),
+            ("loose/Bad_Name/run", run),
+            ("loose/notdir", run),
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+        }
+        for dir in ["app/src/deep", "plain"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for (link, to) in [
+            ("app/.distrohop/scenarios/linked/run", "shared/run"),
+            ("app/.distrohop/scenarios/linked/data", "shared/data"),
+            ("linkapp/.distrohop", "app/.distrohop"),
+        ] {
+            let link = root.join(link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(root.join(to), link).unwrap();
+        }
+        let example: &[&str] = &["params", "run", "scenario.toml"];
+        let just_run: &[&str] = &["run"];
+        let foo = Ok(("foo", Some("app/.distrohop/scenarios/foo"), false, just_run));
+        let bar = Ok((
+            "bar",
+            Some("app/inner/.distrohop/scenarios/bar"),
+            false,
+            just_run,
+        ));
+        let apps = root.join("app/.distrohop/scenarios");
+        type Want<'a> = Result<(&'a str, Option<&'a str>, bool, &'a [&'a str]), String>;
+        let rows: Vec<(&str, String, &str, Want)> = vec![
+            (
+                "a built-in one, no app folder up the tree",
+                "example".into(),
+                "plain",
+                Ok(("example", None, false, example)),
+            ),
+            (
+                "the app's, from its repo root",
+                "foo".into(),
+                "app",
+                foo.clone(),
+            ),
+            (
+                "the app's, from a subdirectory",
+                "foo".into(),
+                "app/src/deep",
+                foo.clone(),
+            ),
+            (
+                "the app's, over a built-in one",
+                "example".into(),
+                "app",
+                Ok((
+                    "example",
+                    Some("app/.distrohop/scenarios/example"),
+                    true,
+                    just_run,
+                )),
+            ),
+            (
+                "the nearest app folder",
+                "bar".into(),
+                "app/inner",
+                bar.clone(),
+            ),
+            (
+                "a name only in an outer app folder: the built-in one",
+                "example".into(),
+                "app/inner",
+                Ok(("example", None, false, example)),
+            ),
+            (
+                "an unknown name lists the app's and the built-in ones",
+                "nope".into(),
+                "app",
+                Err(format!(
+                    "no scenario named \"nope\"; in {}: example, foo, linked, nested; built in: \
+                     example, whisrs-dictation",
+                    apps.display()
+                )),
+            ),
+            (
+                "a path, relative, over the app's and the built-in one",
+                "../loose/example".into(),
+                "app",
+                Ok(("example", Some("loose/example"), true, just_run)),
+            ),
+            (
+                "a path, absolute",
+                root.join("app/inner/.distrohop/scenarios/bar")
+                    .display()
+                    .to_string(),
+                "plain",
+                bar,
+            ),
+            (
+                "a path with no run",
+                "../loose/norun".into(),
+                "app",
+                Err("has no `run` script".into()),
+            ),
+            (
+                "a path whose directory name is not a scenario name",
+                "../loose/Bad_Name".into(),
+                "app",
+                Err("\"Bad_Name\" is not a scenario name".into()),
+            ),
+            (
+                "a path to a file",
+                "../loose/notdir".into(),
+                "app",
+                Err("../loose/notdir: not a directory".into()),
+            ),
+            (
+                "a symlinked run and data file, read through the links",
+                "linked".into(),
+                "app",
+                Ok((
+                    "linked",
+                    Some("app/.distrohop/scenarios/linked"),
+                    false,
+                    &["data", "run"],
+                )),
+            ),
+            (
+                "a subdirectory in a scenario",
+                "nested".into(),
+                "app",
+                Err("nested/data is a directory".into()),
+            ),
+            (
+                "a symlinked .distrohop",
+                "foo".into(),
+                "linkapp",
+                Ok((
+                    "foo",
+                    Some("linkapp/.distrohop/scenarios/foo"),
+                    false,
+                    just_run,
+                )),
+            ),
+        ];
+        for (row, scenario, start, want) in rows {
+            match (want, find(&scenario, &root.join(start))) {
+                (Ok((name, from, shadows, files)), Ok(got)) => {
+                    assert_eq!(got.name, name, "{row}");
+                    assert_eq!(got.from, from.map(|d| root.join(d)), "{row}");
+                    assert_eq!(got.shadows_builtin, shadows, "{row}");
+                    let names: Vec<&str> = got.files.iter().map(|(f, _)| f.as_str()).collect();
+                    assert_eq!(names, files, "{row}");
+                }
+                (Ok(_), Err(e)) => panic!("{row}: want Ok, got {e:#}"),
+                (Err(frag), Ok(got)) => {
+                    panic!("{row}: want an error with {frag:?}, got {:?}", got.from)
+                }
+                (Err(frag), Err(e)) => {
+                    let msg = format!("{e:#}");
+                    assert!(msg.contains(&frag), "{row}: error {msg:?} lacks {frag:?}");
+                    assert!(!msg.contains('\n'), "{row}: error {msg:?} is not one line");
                 }
             }
         }

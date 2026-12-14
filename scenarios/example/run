@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# example: a small scenario that drives a whole target, a start for your own. Copy this
+# directory to .distrohop/scenarios/<your-name>/ in your app's repo and run
+# `distrohop test <your-name> --on TARGETS` from there (the contract: distrohop's
+# src/scenario.rs).
+#
+# 1. Saves the guest's /etc/os-release, over ssh.
+# 2. Opens a terminal window on the guest's screen that writes the `text` param to
+#    ~/example.txt and shows it.
+# 3. Reads the file back over ssh and saves a screenshot of the window.
+# The exit code is the verdict, and the last line on stdout its reason; progress goes to stderr.
+set -uo pipefail
+
+D=$DISTROHOP
+T=$DISTROHOP_TARGET
+A=$DISTROHOP_ARTIFACTS
+text=$DISTROHOP_PARAM_TEXT
+
+say() { printf '%s\n' "$*" >&2; }
+# A command in the guest over ssh.
+g() { "$D" ssh "$T" -- "$@"; }
+fail() {
+  "$D" shot "$T" "$A/window.png" >/dev/null 2>&1
+  printf '%s\n' "$*"
+  exit 1
+}
+# $1 in single quotes for the guest's sh (printf %q can give bash's $'...').
+sq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+
+say "saving /etc/os-release"
+g cat /etc/os-release > "$A/os-release.txt" || fail "ssh: reading /etc/os-release failed"
+
+say "opening a terminal window that writes \"$text\" to ~/example.txt"
+"$D" window "$T" --title example -- \
+  "printf '%s\n' $(sq "$text") > ~/example.txt; cat ~/example.txt; exec sleep 3600" >&2 ||
+  fail "the terminal window did not open"
+
+read= got=
+for _ in $(seq 1 30); do
+  if got=$(g 'cat ~/example.txt' 2>/dev/null); then
+    read=1
+    [ "$got" = "$text" ] && break
+  fi
+  sleep 1
+done
+# The window shows the line once it wrote the file: give it a moment to draw.
+sleep 1
+"$D" shot "$T" "$A/window.png" >&2 || fail "the screenshot failed"
+[ -n "$read" ] || fail "the window wrote no ~/example.txt in 30 s"
+[ "$got" = "$text" ] || fail "~/example.txt holds \"$got\", not \"$text\""
+
+printf 'a terminal window on %s %s (%s) wrote "%s"\n' \
+  "$DISTROHOP_DISTRO" "$DISTROHOP_DESKTOP" "$DISTROHOP_SESSION" "$text"

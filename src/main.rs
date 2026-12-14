@@ -37,7 +37,7 @@ const BUILD_DOMAINS: [(&str, &str); 2] = [("-install", "installing"), ("-firstbo
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
-    /// targets.toml to use instead of the built-in one (recipes/, images/ and scenarios/ next to it)
+    /// targets.toml to use instead of the built-in one (recipes/ and images/ next to it)
     #[arg(long, global = true, env = "DISTROHOP_TARGETS", value_name = "FILE")]
     targets: Option<PathBuf>,
 
@@ -87,7 +87,11 @@ enum Cmd {
     },
     /// Run a scenario on each target in turn, on a test VM of its own: reset, run, judge, stop
     Test {
-        /// A scenario under scenarios/
+        /// The scenario: a path to its directory when it holds a '/', else NAME in the nearest
+        /// .distrohop/scenarios/ from the working directory up, else the built-in NAME
+        ///
+        /// An app's repo keeps its scenarios in .distrohop/scenarios/<name>/; the built-in
+        /// `example` is a start for one.
         scenario: String,
         /// The targets, in order, comma-separated
         #[arg(long, required = true, value_delimiter = ',', value_name = "TARGETS")]
@@ -279,9 +283,11 @@ fn run(cli: Cli) -> Result<()> {
             force,
             set,
         } => {
+            let here = std::env::current_dir().context("the working directory")?;
+            let found = scenario::find(&scenario, &here)?;
             let config = load(&set.set)?;
             let args = runner::TestArgs {
-                scenario: &scenario,
+                scenario: &found,
                 on: &on,
                 params: &params,
                 keep,
