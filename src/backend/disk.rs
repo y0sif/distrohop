@@ -268,7 +268,7 @@ impl<'a> Disk<'a> {
             ("@USER@", self.target().user.clone()),
             ("@HOSTNAME@", hostname.clone()),
         ];
-        // Unset, a recipe that makes swap fails to render: its size is the target's.
+        // Set exactly when the recipe makes swap ([`Catalog::check_swap`]).
         if let Some(gib) = self.spec.swap_gib {
             vars.push(("@SWAP_GIB@", gib.to_string()));
         }
@@ -559,6 +559,7 @@ impl<'a> Disk<'a> {
 impl Backend for Disk<'_> {
     fn build(&self) -> Result<()> {
         self.base.check_unbuilt()?;
+        self.catalog.check_swap(self.target())?;
         need(&[
             "virsh",
             "xorriso",

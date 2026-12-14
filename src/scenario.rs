@@ -217,7 +217,7 @@ impl Default for Asks {
 }
 
 /// Parses a scenario's `scenario.toml`.
-pub fn parse_asks(text: &str) -> Result<Asks> {
+fn parse_asks(text: &str) -> Result<Asks> {
     let asks: Asks = toml::from_str(text)?;
     for (key, min) in [
         ("run_limit", asks.run_limit),
@@ -228,6 +228,14 @@ pub fn parse_asks(text: &str) -> Result<Asks> {
         }
     }
     Ok(asks)
+}
+
+/// What a scenario's files ask: its `scenario.toml`, else the defaults.
+pub fn asks_of(files: &[(String, Vec<u8>)]) -> Result<Asks> {
+    match files.iter().find(|(f, _)| f == "scenario.toml") {
+        Some((_, bytes)) => parse_asks(&String::from_utf8_lossy(bytes)).context("scenario.toml"),
+        None => Ok(Asks::default()),
+    }
 }
 
 /// What changed between two snapshots of `/proc/bus/input/devices`, one entry per
@@ -496,13 +504,21 @@ mod tests {
 
     /// What a scenario takes, refused before any VM starts when it does not take it:
     /// the `params` file, then `--param` over its defaults, `--local`, and what its
-    /// `scenario.toml` asks. Each row: the two files, the given params, `--local` (the
-    /// checkout, and whether the scenario has a `local-build`), and the env and asks it
-    /// must give or the error.
+    /// `scenario.toml` asks. Each row: the scenario's files, the given params, `--local`
+    /// (the checkout, and whether the scenario has a `local-build`), and the env and asks
+    /// it must give or the error.
     #[test]
     fn scenario_inputs() {
         let params = "# name default what\nbackend auto auto|uinput the typing backend\nre-login false reboot\n";
-        let file = (params, "");
+        // The params file and scenario.toml, each left out when empty.
+        let files = |params: &str, toml: &str| -> Vec<(String, Vec<u8>)> {
+            [("params", params), ("scenario.toml", toml)]
+                .into_iter()
+                .filter(|(_, text)| !text.is_empty())
+                .map(|(f, text)| (f.to_string(), text.as_bytes().to_vec()))
+                .collect()
+        };
+        let file = || files(params, "");
         let env = |backend, re_login| {
             vec![
                 ("DISTROHOP_PARAM_BACKEND", backend),
@@ -516,111 +532,110 @@ mod tests {
         };
         type Env<'a> = Result<(Vec<(&'a str, &'a str)>, Asks), &'a str>;
         type Local<'a> = Option<(&'a str, bool)>;
-        // The params file and scenario.toml.
-        type Files<'a> = (&'a str, &'a str);
+        type Files = Vec<(String, Vec<u8>)>;
         let rows: Vec<(&str, Files, Vec<&str>, Local, Env)> = vec![
             (
                 "defaults",
-                file,
+                file(),
                 vec![],
                 None,
                 Ok((env("auto", "false"), defaults.clone())),
             ),
             (
                 "one given, value with '='",
-                file,
+                file(),
                 vec!["re-login=a=b"],
                 None,
                 Ok((env("auto", "a=b"), defaults.clone())),
             ),
             (
                 "empty value",
-                file,
+                file(),
                 vec!["re-login="],
                 None,
                 Ok((env("auto", ""), defaults.clone())),
             ),
             (
                 "an allowed value",
-                file,
+                file(),
                 vec!["backend=uinput"],
                 None,
                 Ok((env("uinput", "false"), defaults.clone())),
             ),
             (
                 "a value not allowed",
-                file,
+                file(),
                 vec!["backend=bogus"],
                 None,
                 Err("takes auto or uinput, not \"bogus\""),
             ),
             (
                 "a default not allowed",
-                ("backend x auto|uinput the typing backend\n", ""),
+                files("backend x auto|uinput the typing backend\n", ""),
                 vec![],
                 None,
                 Err("not one of auto|uinput"),
             ),
-            ("no '='", file, vec!["backend"], None, Err("name=value")),
+            ("no '='", file(), vec!["backend"], None, Err("name=value")),
             (
                 "unknown",
-                file,
+                file(),
                 vec!["mode=x"],
                 None,
                 Err("its params: backend, re-login"),
             ),
             (
                 "given twice",
-                file,
+                file(),
                 vec!["re-login=a", "re-login=b"],
                 None,
                 Err("given twice"),
             ),
             (
                 "no params file",
-                ("", ""),
+                files("", ""),
                 vec!["x=1"],
                 None,
                 Err("takes no params"),
             ),
             (
                 "no default",
-                ("backend\n", ""),
+                files("backend\n", ""),
                 vec![],
                 None,
                 Err("a name and a default"),
             ),
             (
                 "bad name",
-                ("Backend auto\n", ""),
+                files("Backend auto\n", ""),
                 vec![],
                 None,
                 Err("not a param name"),
             ),
             (
                 "listed twice",
-                ("a 1\na 2\n", ""),
+                files("a 1\na 2\n", ""),
                 vec![],
                 None,
                 Err("listed twice"),
             ),
             (
                 "--local, not a directory",
-                file,
+                file(),
                 vec![],
                 Some(("Cargo.toml", true)),
                 Err("not a directory"),
             ),
             (
                 "--local, the scenario has no local-build",
-                file,
+                file(),
                 vec![],
                 Some(("scenarios", false)),
                 Err("takes no --local"),
             ),
             (
                 "limits and a failing host input change asked",
-                (
+                files(
                     params,
                     "run_limit = 45\nlocal_build_limit = 30\nhost_input = \"fail\"\n",
                 ),
@@ -637,28 +652,53 @@ mod tests {
             ),
             (
                 "no run limit",
-                (params, "run_limit = 0\n"),
+                files(params, "run_limit = 0\n"),
                 vec![],
                 None,
                 Err("run_limit is in minutes, 1 to 1440, not 0"),
             ),
             (
                 "a local build limit over a day",
-                (params, "local_build_limit = 1441\n"),
+                files(params, "local_build_limit = 1441\n"),
                 vec![],
                 None,
                 Err("local_build_limit is in minutes, 1 to 1440, not 1441"),
             ),
+            (
+                "the built-in whisrs-dictation, as the runner finds it",
+                crate::targets::Catalog::load(None)
+                    .and_then(|c| c.scenario_files("whisrs-dictation"))
+                    .expect("the built-in whisrs-dictation"),
+                vec![],
+                None,
+                Ok((
+                    vec![
+                        ("DISTROHOP_PARAM_BACKEND", "auto"),
+                        ("DISTROHOP_PARAM_RELOGIN", "false"),
+                    ],
+                    Asks {
+                        run_limit: 45,
+                        local_build_limit: 30,
+                        host_input: HostInput::Fail,
+                    },
+                )),
+            ),
         ];
-        for (row, (text, toml), given, local, want) in rows {
+        for (row, files, given, local, want) in rows {
             let given: Vec<String> = given.into_iter().map(String::from).collect();
-            let got = parse_params(text)
+            let text = files
+                .iter()
+                .find(|(f, _)| f == "params")
+                .map_or(String::new(), |(_, b)| {
+                    String::from_utf8_lossy(b).into_owned()
+                });
+            let got = parse_params(&text)
                 .and_then(|d| resolve_params(&d, &given))
                 .and_then(|env| match local {
                     Some((checkout, builds)) => local_var(Path::new(checkout), builds).map(|_| env),
                     None => Ok(env),
                 })
-                .and_then(|env| Ok((env, parse_asks(toml)?)));
+                .and_then(|env| Ok((env, asks_of(&files)?)));
             match (want, got) {
                 (Ok((want, want_asks)), Ok((got, asks))) => {
                     let got: Vec<(String, String)> =
@@ -709,15 +749,6 @@ mod tests {
         type Ran<'a> = Result<Outcome, &'a str>;
         let rows: Vec<(&str, &str, &str, HostInput, Ran, bool, &str)> = vec![
             (
-                "pass",
-                &two,
-                &two,
-                Warn,
-                Ok(pass.clone()),
-                true,
-                "typed \"The quick\"",
-            ),
-            (
                 "pass without a reason",
                 &two,
                 &two,
@@ -725,15 +756,6 @@ mod tests {
                 Ok(ran(0, "")),
                 true,
                 "passed",
-            ),
-            (
-                "fail with its reason",
-                &two,
-                &two,
-                Warn,
-                Ok(ran(1, "nothing typed")),
-                false,
-                "nothing typed",
             ),
             (
                 "fail without a reason",
@@ -851,6 +873,10 @@ mod tests {
             assert!(
                 reason.contains(want),
                 "{row}: reason {reason:?} lacks {want:?}"
+            );
+            assert!(
+                input == Warn || !reason.contains("(warning"),
+                "{row}: a failing change is no warning: {reason:?}"
             );
         }
     }

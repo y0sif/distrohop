@@ -145,8 +145,6 @@ if [ "$(tty)" = /dev/tty1 ]; then
 fi
 BASHRC
 chown @USER@: /home/@USER@/.bashrc
-mkdir -p /etc/sway/config.d
-echo 'exec foot' > /etc/sway/config.d/90-distrohop.conf
 
 root_uuid=$(blkid -s UUID -o value /dev/vda2)
 efi_uuid=$(blkid -s UUID -o value /dev/vda1)
@@ -187,6 +185,7 @@ rc-update add sysklogd default
 rc-update add elogind boot
 # spice-vdagent: clipboard and resize with a SPICE viewer; Sway starts its session agent.
 rc-update add spice-vdagent default
+mkdir -p /etc/sway/config.d
 echo 'exec spice-vdagent' > /etc/sway/config.d/50-spice-vdagent.conf
 
 # PipeWire, its PulseAudio server and WirePlumber in the user's default runlevel, as

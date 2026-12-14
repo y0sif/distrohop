@@ -419,6 +419,54 @@ impl Catalog {
         files.sort();
         Ok(files)
     }
+
+    /// Refuses a disk target whose swap_gib disagrees with its recipe: set exactly when
+    /// a file of the recipe holds `@SWAP_GIB@`. `distrohop build` asks before any download.
+    pub fn check_swap(&self, t: &Target) -> Result<()> {
+        let BackendSpec::Disk(d) = &t.backend else {
+            return Ok(());
+        };
+        let prefix = format!("recipes/{}/", d.recipe);
+        let texts: Vec<String> = match &self.root {
+            Some(root) => {
+                let dir = root.join(&prefix);
+                let mut texts = Vec::new();
+                for e in
+                    std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?
+                {
+                    let e = e?;
+                    if e.file_type()?.is_file() {
+                        texts.push(
+                            std::fs::read_to_string(e.path())
+                                .with_context(|| format!("reading {}", e.path().display()))?,
+                        );
+                    }
+                }
+                texts
+            }
+            None => EMBEDDED_FILES
+                .iter()
+                .filter(|(p, _)| p.starts_with(&prefix))
+                .map(|(_, text)| (*text).to_string())
+                .collect(),
+        };
+        let swap = texts.iter().any(|text| text.contains("@SWAP_GIB@"));
+        match (swap, d.swap_gib) {
+            (true, None) => bail!(
+                "target {:?}: recipe {} makes a swap partition: set swap_gib (GiB) in its \
+                 [target.disk] in targets.toml",
+                t.name,
+                d.recipe
+            ),
+            (false, Some(_)) => bail!(
+                "target {:?}: recipe {} makes no swap partition: remove swap_gib from its \
+                 [target.disk] in targets.toml",
+                t.name,
+                d.recipe
+            ),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Parses and validates a targets file.
@@ -597,8 +645,8 @@ from = "ghcr.io/bootcrew/arch-bootc:latest"
 layers = ["arch", "sway", "testkit"]
 "#;
 
-    /// Each row: a description, the file text, and `None` when it must load or
-    /// `Some(fragment)` of the error it must fail with.
+    /// Each row: a description, the file text, and `None` when it must load and agree with
+    /// the built-in recipes, or `Some(fragment)` of the error it must fail with.
     #[test]
     fn targets_file_validation() {
         let dup_name = format!("{UBUNTU}{}", UBUNTU.replace("2297", "2299"));
@@ -693,9 +741,32 @@ layers = ["arch", "sway", "testkit"]
                 format!("{UBUNTU}swap_gib = 0\n"),
                 Some("swap_gib 0 is outside 1..=15"),
             ),
+            (
+                "a recipe's swap partition without swap_gib",
+                EMBEDDED_TARGETS.replace("swap_gib = 8\n", ""),
+                Some(
+                    "target \"nixos-gnome\": recipe nixos-gnome makes a swap partition: set swap_gib",
+                ),
+            ),
+            (
+                "swap_gib for a recipe without a swap partition",
+                format!("{UBUNTU}swap_gib = 4\n"),
+                Some(
+                    "target \"ubuntu-gnome\": recipe ubuntu-gnome makes no swap partition: remove swap_gib",
+                ),
+            ),
         ];
         for (row, text, want_err) in rows {
-            let got = parse(&text);
+            let got = parse(&text).and_then(|targets| {
+                let catalog = Catalog {
+                    targets,
+                    root: None,
+                };
+                catalog
+                    .targets
+                    .iter()
+                    .try_for_each(|t| catalog.check_swap(t))
+            });
             match (want_err, got) {
                 (None, Ok(_)) => {}
                 (None, Err(e)) => panic!("{row}: want Ok, got error: {e:#}"),

@@ -24,7 +24,7 @@ ARG TEST_SSH_KEY
 # /etc/shadow at build time; its home on /var gets the skeleton files `useradd -m`
 # copies, and tmpfiles.d makes it should /var start empty.
 RUN test -n "$TEST_USER" && test -n "$TEST_PASSWORD" && \
-    printf 'u %s 1000 "Guest user" /var/home/%s /bin/bash\nm %s wheel\n' \
+    printf 'u %s 1000 "Test user" /var/home/%s /bin/bash\nm %s wheel\n' \
       "$TEST_USER" "$TEST_USER" "$TEST_USER" > /usr/lib/sysusers.d/50-distrohop-user.conf && \
     systemd-sysusers && \
     printf '%s:%s\n' "$TEST_USER" "$TEST_PASSWORD" | chpasswd && \

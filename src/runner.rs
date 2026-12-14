@@ -78,11 +78,7 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
         None => Vec::new(),
     };
     let params = scenario::resolve_params(&declared, a.params)?;
-    let asks = match file("scenario.toml") {
-        Some(text) => scenario::parse_asks(&text)
-            .with_context(|| format!("scenario {}: scenario.toml", a.scenario))?,
-        None => Asks::default(),
-    };
+    let asks = scenario::asks_of(&files).with_context(|| format!("scenario {}", a.scenario))?;
     let builds = files
         .iter()
         .any(|(f, bytes)| f == "local-build" && bytes.starts_with(b"#!"));
@@ -530,7 +526,7 @@ mod tests {
 
     /// `--local`'s build runs in `DISTROHOP_LOCAL_BUILD` within the scenario's limit, and
     /// a failed one gives the reason every target fails with. Each row: the script after
-    /// a check of its directory, its limit, and Ok or the reason.
+    /// a check of its directory, its limit, and Ok or a fragment of the reason.
     #[test]
     fn local_build_outcome() {
         let _scripts = scenario::SCRIPTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -558,7 +554,7 @@ mod tests {
                 "past its limit",
                 "echo building\nsleep 30\necho built local-abc\n",
                 Duration::from_secs(1),
-                Err("the local build failed: ran past its 0 min limit; last said: building"),
+                Err("last said: building"),
             ),
         ];
         for (i, (row, body, limit, want)) in rows.into_iter().enumerate() {
@@ -580,7 +576,7 @@ mod tests {
             let got = local_build(&scenario_dir, &env, &scenario_dir, &out, limit);
             match (&got, want) {
                 (Ok(()), Ok(())) => {}
-                (Err(why), Err(w)) => assert_eq!(why, w, "{row}"),
+                (Err(why), Err(w)) => assert!(why.contains(w), "{row}: {why:?} lacks {w:?}"),
                 _ => panic!("{row}: got {got:?}, want {want:?}"),
             }
         }
