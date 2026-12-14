@@ -144,8 +144,8 @@ impl Found {
 /// 1. SCENARIO holds a `/`: the directory it names, relative to `start` or absolute; its
 ///    name is the directory's (resolved through symlinks).
 /// 2. `<name>/` in the nearest `.distrohop/scenarios/` of `start` or a parent: the app's.
-///    An outer one is not read. When another user owns it or its `.distrohop/`, it is
-///    refused, as git refuses a repo another user owns (`/tmp/.distrohop`, say).
+///    An outer one is not read. One that another user owns, or whose `.distrohop/` they
+///    own (`/tmp/.distrohop`, say), is skipped with a warning, as if absent.
 /// 3. The built-in `<name>`.
 pub fn find(scenario: &str, start: Option<&Path>) -> Result<Found> {
     // SAFETY: geteuid(2) only returns the caller's effective user id.
@@ -195,17 +195,18 @@ fn find_from(scenario: &str, start: Option<&Path>, stop: &Path, uid: u32) -> Res
             Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
             _ => continue,
         }
+        let mut foreign = None;
         for d in [a.join(".distrohop"), dir.clone()] {
             let m = std::fs::metadata(&d)
                 .with_context(|| format!("scenario {scenario}: {}", d.display()))?;
             if m.uid() != uid {
-                bail!(
-                    "{} is owned by another user; to run a scenario from it on purpose, give \
-                     the path: distrohop test {}",
-                    d.display(),
-                    dir.join(scenario).display()
-                );
+                foreign = Some(d);
+                break;
             }
+        }
+        if let Some(d) = foreign {
+            eprintln!("warning: skipping {}: another user owns it", d.display());
+            continue;
         }
         app = Some(dir);
         break;
@@ -976,7 +977,7 @@ mod tests {
 
     /// Where `distrohop test SCENARIO` finds a scenario, or why it refuses before any VM: a
     /// path holding a `/` first, then the nearest app folder (`.distrohop/scenarios/`) from
-    /// the working directory up to the fixtures' root, refused when another user owns it,
+    /// the working directory up to the fixtures' root, skipped when another user owns it,
     /// then the built-in ones; files read through symlinks, a subdirectory refused. Each row:
     /// SCENARIO, the directory it runs from and the user it runs as, and the name, the
     /// source the test's header shows (paths under the root) and the file names, or a
@@ -1085,15 +1086,10 @@ mod tests {
                 Err("\"smoke_test\" is not a scenario name".into()),
             ),
             (
-                "an app folder another user owns",
-                "foo".into(),
+                "an app folder another user owns is skipped: the built-in one",
+                "example".into(),
                 ("app", other),
-                Err(format!(
-                    "{} is owned by another user; to run a scenario from it on purpose, give \
-                     the path: distrohop test {}/foo",
-                    root.join("app/.distrohop").display(),
-                    apps.display()
-                )),
+                Ok(("example", "built in", example)),
             ),
             (
                 "a path into an app folder another user owns",
