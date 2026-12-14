@@ -270,7 +270,7 @@ fn slot_files(dir: &Path) -> Result<Vec<(usize, PathBuf)>> {
     Ok(slots)
 }
 
-/// The first free slot file, locked, never one in `kept` (a running VM's record). It may
+/// The first free slot file, locked, never one in `kept` (a record that counts). It may
 /// be past max_vms: [`assess`]'s count is the limit.
 fn take_slot(dir: &Path, kept: &[usize]) -> Result<File> {
     let mut n = 1;
@@ -583,7 +583,7 @@ struct InUse {
     strict: bool,
     /// The distrohop VMs that take a slot, with their MiB of memory.
     memory: Vec<(Taker, u64)>,
-    /// The slots whose records VMs running keep: never taken over.
+    /// The slots of every record that counts, live or kept: never taken over.
     kept: Vec<usize>,
 }
 
@@ -838,9 +838,8 @@ fn assess(seen: &Seen, mine: &[String], never_with: &[String], q: &Queue) -> InU
         |d: &String| mine.contains(d) || seen.holders.iter().any(|h| h.record.domains.contains(d));
     for h in &seen.holders {
         let r = &h.record;
-        if !h.live {
-            b.kept.push(h.slot);
-        }
+        // A live holder may exit before this command claims: its record must stay too.
+        b.kept.push(h.slot);
         // A command's domains, or the running ones of a kept record, but the VMs this
         // command replaces: their slot is free (their record stays until they stop).
         let left: Vec<&String> = r
@@ -1353,6 +1352,21 @@ mod tests {
                 (got, _) => panic!("{row}: got {got:?}, want {want:?}"),
             }
         }
+        let live = assess(
+            &seen(
+                &[slot(11, 2, &["distrohop-b-test"])],
+                &["distrohop-b-test"],
+                &[],
+            ),
+            &mine,
+            &[],
+            &queue(2, None, Busy),
+        );
+        assert_eq!(
+            live.kept,
+            [1],
+            "a live holder's slot is kept: it may exit before this command claims"
+        );
         // Slot files. A test on a while the user's VM a runs (it replaces it, or is refused)
         // takes slot 2, past its max_vms 1: slot 1, the user's record, is never taken over.
         // No slot is let go and locked again: another test's child, forked in between,
