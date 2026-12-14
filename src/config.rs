@@ -61,9 +61,9 @@ Keys of a target's VM (interactive default, test default):
 
 Keys of a use, for every target ([vm], [interactive], [test]; not [target.NAME.*]):
   when_busy = \"wait\" | \"fail\"                (\"fail\", \"wait\")
-      When every VM slot (host.max_vms) is taken, another command uses the target, or
-      (run, reset, view) its test VM runs: \"fail\" says what holds it and stops; \"wait\"
-      waits for it. `test` stops your running VM of the target only with --force.
+      When no VM slot (host.max_vms) or no room in the host's memory is left, another
+      command uses the target, or (run, reset, view) its test VM runs: \"fail\" says what
+      holds it and stops; \"wait\" waits for it. `test` stops your VM only with --force.
   wait_limit = 1 or more                     (60, 60)
       Minutes \"wait\" waits before it gives up. Ctrl+C stops waiting.
   other_vms = \"busy\" | \"warn\" | \"ignore\"     (\"warn\", \"busy\")
@@ -73,7 +73,7 @@ Keys of a use, for every target ([vm], [interactive], [test]; not [target.NAME.*
 Machine-wide keys ([host] only):
   max_vms = 1 or more                        ([host] only: 1)
       How many distrohop VMs may run at once, a build's included.
-      The strictest limit among the commands running wins; no file or --set raises it.
+      The lowest limit of the commands and VMs running wins; no file or --set raises it.
 
 Example:
   [vm]

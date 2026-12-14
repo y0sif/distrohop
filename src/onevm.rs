@@ -1,26 +1,29 @@
 //! VM slots: how many distrohop VMs run at once (host.max_vms, see [`crate::config`]).
 //!
 //! A distrohop command that starts a VM (`build`, `run`, `reset`, `view`, `test`) takes a
-//! slot and holds it while its VM work runs: a lock file in `$XDG_RUNTIME_DIR/distrohop/`
-//! (`vm.lock`, `vm-2.lock`, ...). Its first line is `PID COMMAND`, all an older binary
-//! reads; then `max_vms N`, `memory MIB` (the most its VMs get) and `domain NAME` for each
-//! domain it runs. A distrohop domain still running after its command ended (`run`
-//! leaves it up) takes a slot too, and under other_vms = "busy" so does another tool's
-//! VM: a domain in `qemu:///session`, or a `qemu-system` process of this user that is not
-//! one (bcvk's install VM runs in a podman container, which libvirt does not see; so do
-//! GNOME Boxes and other tools).
+//! slot: a lock file in `$XDG_RUNTIME_DIR/distrohop/` (`vm.lock`, `vm-2.lock`, ...). Its
+//! first line is `PID COMMAND`, all an older binary reads; then `max_vms N`, `memory MIB`
+//! (the most its VMs get), `started SECS` and `domain NAME` for each domain it runs. The
+//! file holds the slot while its command flocks it or one of its domains runs (`run`
+//! leaves its VM up); starting a domain empties the other unlocked files naming it. A
+//! distrohop domain with no file takes a slot too, and under other_vms = "busy" so does
+//! another tool's VM: a domain in `qemu:///session`, or a `qemu-system` process of this
+//! user that is not one (bcvk's install VM runs in a podman container, which libvirt
+//! does not see; so do GNOME Boxes and other tools).
 //!
 //! The strictest limit wins: a VM starts only while the count stays within the smallest
 //! max_vms of this command and every holder (a file without one: 1, as older binaries
 //! ran), and the memory of the distrohop VMs running plus its own fits in the host's.
 //! One target runs one VM at a time: its other VM running, or a holder of any of its
-//! domains, blocks a command whatever max_vms is.
+//! domains, blocks a command whatever max_vms is. A refusal names each holder, and says
+//! `distrohop stop TARGET` only for a VM a person started, never for a test or a build.
 //!
 //! [`claim`] counts and takes a slot under a short lock of its own, `vm-claim.lock`, so
-//! two commands started together count each other. With every slot taken it fails,
-//! naming what holds them, or under when_busy = "wait" says so once and waits. Right
-//! before each VM start, [`check`] counts again. A scenario's own distrohop calls go
-//! ahead under their `test`'s slot: the runner names itself in `DISTROHOP_VM_LOCK_PID`.
+//! two commands started together count each other. With no slot or too little memory
+//! free it fails, naming what holds them, or under when_busy = "wait" waits (not for a VM
+//! bigger than the host). Right before each VM start, [`check`] counts again. A
+//! scenario's own distrohop calls go ahead under their `test`'s slot: the runner names
+//! itself in `DISTROHOP_VM_LOCK_PID`.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -29,7 +32,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 
@@ -38,6 +41,8 @@ use crate::desktop::secs;
 use crate::interrupt;
 use crate::libvirt::{self, DomainSpec};
 use crate::paths::{runtime_dir, uid};
+use crate::scenario::utc_stamp;
+use crate::targets::DOMAIN_SUFFIXES;
 
 /// Set by `test` for its scenario: the pid holding the slot.
 pub const HOLDER_VAR: &str = "DISTROHOP_VM_LOCK_PID";
@@ -93,21 +98,24 @@ impl Drop for Slot {
     }
 }
 
-/// Takes a slot for `what` (the command, for another one's message), to run or replace
-/// the domains `mine` (with `memory_mib` MiB at most), never beside `never_with`. `None`
-/// when this process, or the `test` this command runs under, holds one already: then it
-/// only [`check`]s.
+/// Takes a slot for `what` (the command, for another one's message), to run the domains
+/// `runs` (with `memory_mib` MiB at most; its record names them) after it stops or
+/// replaces `stops`, never beside `never_with`. `None` when this process, or the `test`
+/// this command runs under, holds one already: then it only [`check`]s.
 pub fn claim(
     what: &str,
-    mine: &[String],
+    runs: &[String],
+    stops: &[String],
     never_with: &[String],
     memory_mib: u32,
     q: &Queue,
 ) -> Result<Option<Slot>> {
     let memory_mib = u64::from(memory_mib);
+    let mut mine = runs.to_vec();
+    mine.extend(stops.iter().filter(|d| !runs.contains(d)).cloned());
     *CLAIM.lock().unwrap_or_else(|e| e.into_inner()) = Some(Claim {
         queue: q.clone(),
-        mine: mine.to_vec(),
+        mine: mine.clone(),
         never_with: never_with.to_vec(),
         memory_mib,
     });
@@ -116,7 +124,7 @@ pub fn claim(
     }
     let dir = runtime_dir()?;
     let t0 = Instant::now();
-    let mut told = false;
+    let mut told: Option<&str> = None;
     loop {
         let gate = lock(&dir.join("vm-claim.lock"), libc::LOCK_EX)?.context("vm-claim.lock")?;
         let seen = observe(&dir)?;
@@ -124,42 +132,50 @@ pub fn claim(
             drop(gate);
             return check().map(|()| None);
         }
-        let busy = assess(&seen, mine, never_with, q);
+        let busy = assess(&seen, &mine, never_with, q);
         warn_once(&busy, q);
-        if busy.next(q, memory_mib, Host::read()?.total_mib, t0.elapsed())? {
-            if let Some(mut file) = take_slot(&dir, busy.limit)? {
-                let me = Holder {
-                    pid: Some(std::process::id()),
-                    what: what.to_string(),
-                    max_vms: Some(q.max_vms),
-                    memory_mib,
-                    domains: mine.to_vec(),
-                };
-                file.set_len(0)?;
-                file.write_all(me.text().as_bytes())?;
-                HELD.store(true, Ordering::SeqCst);
-                if told {
-                    eprintln!("a VM slot is free after {}; going on", secs(t0.elapsed()));
+        match busy.next(q, memory_mib, Host::read()?.total_mib, t0.elapsed())? {
+            None => {
+                if let Some(mut file) = take_slot(&dir, busy.limit, &busy.kept)? {
+                    let me = Holder {
+                        pid: Some(std::process::id()),
+                        what: what.to_string(),
+                        max_vms: Some(q.max_vms),
+                        memory_mib,
+                        started: SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .ok()
+                            .map(|d| d.as_secs()),
+                        domains: runs.to_vec(),
+                    };
+                    file.set_len(0)?;
+                    file.write_all(me.text().as_bytes())?;
+                    HELD.store(true, Ordering::SeqCst);
+                    if let Some(what) = told {
+                        eprintln!("{what} is free after {}; going on", secs(t0.elapsed()));
+                    }
+                    return Ok(Some(Slot { _file: file }));
                 }
-                return Ok(Some(Slot { _file: file }));
+                // An older binary took the free slot since: busy after all.
+                if q.wait.is_none() {
+                    bail!("{}", busy.refusal(q, false));
+                }
             }
-            // An older binary took the free slot since: busy after all.
-            if q.wait.is_none() {
-                bail!("{}", busy.refusal(q, false));
+            Some(w) if told != Some(w.what) => {
+                eprintln!(
+                    "waiting for {}: {}; for up to {} min ({}.wait_limit), Ctrl+C to stop",
+                    w.what,
+                    w.why,
+                    q.wait.unwrap_or_default().as_secs() / 60,
+                    q.section
+                );
+                told = Some(w.what);
             }
-        } else if !told {
-            eprintln!(
-                "waiting for a VM slot ({}): {}; for up to {} min ({}.wait_limit), Ctrl+C \
-                 to stop",
-                busy.max_vms(),
-                busy.holders(),
-                q.wait.unwrap_or_default().as_secs() / 60,
-                q.section
-            );
-            told = true;
+            Some(_) => {}
         }
         drop(gate);
-        interrupt::sleep(POLL).context("stopped waiting for a VM slot")?;
+        interrupt::sleep(POLL)
+            .with_context(|| format!("stopped waiting for {}", told.unwrap_or("a VM slot")))?;
     }
 }
 
@@ -193,12 +209,13 @@ pub fn check() -> Result<()> {
     if !busy.free() {
         bail!("{}", busy.refusal(&claim.queue, true));
     }
-    busy.room(claim.memory_mib, Host::read()?.total_mib)
+    busy.room(&claim.queue, claim.memory_mib, Host::read()?.total_mib)
 }
 
 /// Starts a domain and its network, after [`check`].
 pub fn start(spec: &DomainSpec) -> Result<()> {
     check()?;
+    forget(&runtime_dir()?, spec.name)?;
     let net = libvirt::Passt::start(spec)?;
     libvirt::start(spec.name)?;
     net.started();
@@ -234,9 +251,31 @@ fn slot_path(dir: &Path, n: usize) -> PathBuf {
     }
 }
 
-/// The first free of slots 1 to `max`, locked.
-fn take_slot(dir: &Path, max: usize) -> Result<Option<File>> {
-    for n in 1..=max {
+/// The slot files in `dir`, by slot number.
+fn slot_files(dir: &Path) -> Result<Vec<(usize, PathBuf)>> {
+    let mut slots: Vec<(usize, PathBuf)> = fs::read_dir(dir)?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            let n = match name.as_str() {
+                "vm.lock" => 1,
+                _ => name
+                    .strip_prefix("vm-")?
+                    .strip_suffix(".lock")?
+                    .parse()
+                    .ok()?,
+            };
+            Some((n, e.path()))
+        })
+        .collect();
+    slots.sort();
+    Ok(slots)
+}
+
+/// The first free of slots 1 to `max`, locked; a slot in `kept` holds a running VM's
+/// record.
+fn take_slot(dir: &Path, max: usize, kept: &[usize]) -> Result<Option<File>> {
+    for n in (1..=max).filter(|n| !kept.contains(n)) {
         if let Some(f) = lock(&slot_path(dir, n), libc::LOCK_EX | libc::LOCK_NB)? {
             return Ok(Some(f));
         }
@@ -244,7 +283,24 @@ fn take_slot(dir: &Path, max: usize) -> Result<Option<File>> {
     Ok(None)
 }
 
-/// A slot another distrohop command holds: its slot file.
+/// Right before `domain` starts under this command's record: empties every record no
+/// process holds that names it, so it counts once, after this command too.
+fn forget(dir: &Path, domain: &str) -> Result<()> {
+    let _gate = lock(&dir.join("vm-claim.lock"), libc::LOCK_EX)?;
+    for (_, path) in slot_files(dir)? {
+        if let Some(file) = lock(&path, libc::LOCK_EX | libc::LOCK_NB)?
+            && Holder::parse(&fs::read_to_string(&path).unwrap_or_default())
+                .domains
+                .iter()
+                .any(|d| d == domain)
+        {
+            file.set_len(0)?;
+        }
+    }
+    Ok(())
+}
+
+/// A slot file: the record of the command that took it.
 #[derive(Debug, PartialEq)]
 struct Holder {
     pid: Option<u32>,
@@ -253,6 +309,9 @@ struct Holder {
     max_vms: Option<usize>,
     /// MiB of memory its VM gets.
     memory_mib: u64,
+    /// When it took the slot, in seconds since the epoch.
+    started: Option<u64>,
+    /// The domains it runs.
     domains: Vec<String>,
 }
 
@@ -265,6 +324,9 @@ impl Holder {
             out.push_str(&format!("max_vms {n}\n"));
         }
         out.push_str(&format!("memory {}\n", self.memory_mib));
+        if let Some(s) = self.started {
+            out.push_str(&format!("started {s}\n"));
+        }
         for d in &self.domains {
             out.push_str(&format!("domain {d}\n"));
         }
@@ -284,18 +346,87 @@ impl Holder {
             },
             max_vms: None,
             memory_mib: 0,
+            started: None,
             domains: Vec::new(),
         };
         for line in lines {
             match line.split_once(' ') {
                 Some(("max_vms", n)) => h.max_vms = n.parse().ok().filter(|n| *n >= 1),
                 Some(("memory", m)) => h.memory_mib = m.parse().unwrap_or(0),
+                Some(("started", s)) => h.started = s.parse().ok(),
                 Some(("domain", d)) => h.domains.push(d.to_string()),
                 _ => {}
             }
         }
         h
     }
+
+    /// Who holds the slot, for messages, and what frees it; `live`: its command runs.
+    fn taker(&self, live: bool) -> Taker {
+        let mut about = Vec::new();
+        let text = if live {
+            about.push(format!(
+                "pid {}",
+                self.pid.map_or("?".to_string(), |p| p.to_string())
+            ));
+            if let Some(s) = self.started {
+                about.push(format!("started {}", utc_stamp(s)));
+            }
+            if !self.domains.is_empty() {
+                about.push(format!("on {}", self.domains.join(", ")));
+            }
+            format!("{} ({})", self.what, about.join(", "))
+        } else {
+            let at = self
+                .started
+                .map_or(String::new(), |s| format!(" at {}", utc_stamp(s)));
+            format!(
+                "{} (started by `{}`{at})",
+                self.domains.join(", "),
+                self.what
+            )
+        };
+        let target = self
+            .domains
+            .first()
+            .and_then(|d| target_of(d))
+            .map(|(t, _)| t);
+        let kind = match (self.what.split_whitespace().nth(1), target) {
+            (Some("run" | "reset"), Some(t)) => Kind::Person(t.to_string()),
+            _ => Kind::Ends,
+        };
+        Taker { text, kind }
+    }
+}
+
+/// The target of a distrohop domain, and whether it is the target's own VM (not its
+/// test VM or a build's).
+fn target_of(domain: &str) -> Option<(&str, bool)> {
+    let name = domain.strip_prefix("distrohop-")?;
+    Some(
+        match DOMAIN_SUFFIXES.iter().find_map(|s| name.strip_suffix(s)) {
+            Some(t) => (t, false),
+            None => (name, true),
+        },
+    )
+}
+
+/// What takes a slot or blocks a VM, for messages.
+#[derive(Debug, Clone)]
+struct Taker {
+    text: String,
+    kind: Kind,
+}
+
+/// What frees a slot.
+#[derive(Debug, Clone, PartialEq)]
+enum Kind {
+    /// A VM a person started (`run`, `reset`, `view`): `distrohop stop TARGET`.
+    Person(String),
+    /// A test or a build, or its VM: it ends on its own; stopping it would kill it.
+    Ends,
+    /// Another tool's VM.
+    Other,
 }
 
 /// A running `qemu-system` process of this user.
@@ -305,11 +436,21 @@ struct Qemu {
     guest: Option<String>,
 }
 
+/// A slot file that holds a slot.
+struct Held {
+    /// Its slot number.
+    slot: usize,
+    /// Its command runs (holds the flock); else a running domain it names keeps it.
+    live: bool,
+    /// Its record; a kept one names only its running domains.
+    record: Holder,
+}
+
 /// What runs on the machine besides this command.
 #[derive(Default)]
 struct Seen {
-    /// Slots of other commands.
-    holders: Vec<Holder>,
+    /// Slots of other commands, and of the VMs they left running.
+    holders: Vec<Held>,
     /// This command, or the `test` it runs under, holds a slot.
     own: bool,
     /// The domains running in the session, of any tool.
@@ -320,15 +461,26 @@ struct Seen {
 }
 
 impl Seen {
-    /// A held slot file: another command's slot, or this command's own (`me`: its pid
-    /// and the pid of the `test` it runs under).
-    fn slot(&mut self, text: &str, me: &[u32]) {
-        let h = Holder::parse(text);
-        if h.pid.is_some_and(|p| me.contains(&p)) {
+    /// Slot file `n` (after [`Seen::domains`]): `live` when a process holds it, another
+    /// command's or this command's own (`me`: its pid and the pid of the `test` it runs
+    /// under); else stale unless a domain it names runs.
+    fn slot(&mut self, n: usize, text: &str, live: bool, me: &[u32]) {
+        let mut record = Holder::parse(text);
+        if live && record.pid.is_some_and(|p| me.contains(&p)) {
             self.own = true;
-        } else {
-            self.holders.push(h);
+            return;
         }
+        if !live {
+            record.domains.retain(|d| self.domains.contains(d));
+            if record.domains.is_empty() {
+                return;
+            }
+        }
+        self.holders.push(Held {
+            slot: n,
+            live,
+            record,
+        });
     }
 }
 
@@ -341,30 +493,15 @@ fn observe(dir: &Path) -> Result<Seen> {
         qemu: qemu_processes()?,
         ..Seen::default()
     };
-    let mut slots: Vec<PathBuf> = fs::read_dir(dir)?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            name == "vm.lock"
-                || name
-                    .strip_prefix("vm-")
-                    .and_then(|n| n.strip_suffix(".lock"))
-                    .is_some_and(|n| n.parse::<usize>().is_ok())
-        })
-        .collect();
-    slots.sort();
-    for path in slots {
-        // A shared lock taken is a free slot; it goes with the file.
-        if lock(&path, libc::LOCK_SH | libc::LOCK_NB)?.is_some() {
-            continue;
-        }
-        seen.slot(&fs::read_to_string(&path).unwrap_or_default(), &me);
+    for (n, path) in slot_files(dir)? {
+        // A shared lock not taken: a process holds the slot.
+        let live = lock(&path, libc::LOCK_SH | libc::LOCK_NB)?.is_none();
+        seen.slot(n, &fs::read_to_string(&path).unwrap_or_default(), live, &me);
     }
     seen.mib = seen
         .domains
         .iter()
-        .filter(|d| is_distrohop(d) && !seen.holders.iter().any(|h| h.domains.contains(d)))
+        .filter(|d| is_distrohop(d) && !seen.holders.iter().any(|h| h.record.domains.contains(d)))
         .filter_map(|d| Some((d.clone(), libvirt::memory_mib(d).ok()??)))
         .collect();
     Ok(seen)
@@ -419,9 +556,9 @@ fn qemu_processes() -> Result<Vec<Qemu>> {
 #[derive(Debug, Default)]
 struct InUse {
     /// What takes a slot, one entry each.
-    taken: Vec<String>,
+    taken: Vec<Taker>,
     /// What never runs beside this VM: the target's other VM, or a command on its domains.
-    blocking: Vec<String>,
+    blocking: Vec<Taker>,
     /// Other tools' VMs under other_vms = "warn".
     warn: Vec<String>,
     /// How many VMs may run: the smallest max_vms of this command and every holder.
@@ -429,8 +566,19 @@ struct InUse {
     /// A holder's max_vms set `limit`, below this command's own.
     strict: bool,
     /// The distrohop VMs that take a slot, with their MiB of memory.
-    memory: Vec<(String, u64)>,
+    memory: Vec<(Taker, u64)>,
+    /// The slots whose records VMs running keep: never taken over.
+    kept: Vec<usize>,
 }
+
+/// What a waiting command waits for (`a VM slot`, `memory`), and why.
+struct Waiting {
+    what: &'static str,
+    why: String,
+}
+
+/// How to lower a VM's memory.
+const LOWER: &str = "lower memory (`distrohop config TARGET` shows where it is set)";
 
 impl InUse {
     fn free(&self) -> bool {
@@ -440,89 +588,181 @@ impl InUse {
     /// `host.max_vms = N`, for messages.
     fn max_vms(&self) -> String {
         if self.strict {
-            format!("host.max_vms = {}, a running command's", self.limit)
+            format!("host.max_vms = {}, set by what runs", self.limit)
         } else {
             format!("host.max_vms = {}", self.limit)
         }
     }
 
-    /// Refuses a VM of `request` MiB that the host's `total` MiB cannot hold beside the
-    /// distrohop VMs running.
-    fn room(&self, request: u64, total: u64) -> Result<()> {
+    /// Why the host's `total` MiB cannot hold a VM of `request` MiB beside the distrohop
+    /// VMs running; `None` when it can.
+    fn short(&self, request: u64, total: u64) -> Option<String> {
         let running: u64 = self.memory.iter().map(|(_, m)| m).sum();
-        if running + request <= total {
-            return Ok(());
-        }
-        let each: Vec<String> = self
-            .memory
-            .iter()
-            .map(|(what, m)| format!("{what}: {m} MiB"))
-            .collect();
-        bail!(
-            "this VM's {request} MiB and the {running} MiB of the distrohop VMs running ({}) \
-             are more than this host's {total} MiB of memory. Stop one first, or lower memory \
-             (`distrohop config TARGET` shows where it is set)",
-            each.join(", ")
-        )
+        (running + request > total).then(|| {
+            let each: Vec<String> = self
+                .memory
+                .iter()
+                .map(|(t, m)| format!("{}: {m} MiB", t.text))
+                .collect();
+            format!(
+                "this VM's {request} MiB and the {running} MiB of the distrohop VMs running \
+                 ({}) are more than this host's {total} MiB of memory",
+                each.join(", ")
+            )
+        })
     }
 
-    /// Under the claim's gate, `waited` into it: go on (`true`) or wait (`false`). An
-    /// error stops the command: busy under when_busy = "fail", past wait_limit, or no
-    /// room for `request` MiB.
-    fn next(&self, q: &Queue, request: u64, total: u64, waited: Duration) -> Result<bool> {
-        if self.free() {
-            self.room(request, total)?;
-            return Ok(true);
+    /// Refuses a VM of `request` MiB that the host's `total` MiB cannot hold beside the
+    /// distrohop VMs running, right before it starts (no waiting then).
+    fn room(&self, q: &Queue, request: u64, total: u64) -> Result<()> {
+        match self.short(request, total) {
+            Some(why) => bail!("{why}. {}", self.how_memory(q, true)),
+            None => Ok(()),
         }
-        let Some(limit) = q.wait else {
-            bail!("{}", self.refusal(q, false));
-        };
-        if waited >= limit {
+    }
+
+    fn how_memory(&self, q: &Queue, at_start: bool) -> String {
+        let them: Vec<&Taker> = self.memory.iter().map(|(t, _)| t).collect();
+        how(&them, q, at_start, Some(LOWER))
+    }
+
+    /// Under the claim's gate, `waited` into it: go on (`None`) or wait. An error stops
+    /// the command: busy under when_busy = "fail", past wait_limit, or `request` MiB
+    /// more than the host's `total` (it never fits).
+    fn next(
+        &self,
+        q: &Queue,
+        request: u64,
+        total: u64,
+        waited: Duration,
+    ) -> Result<Option<Waiting>> {
+        if request > total {
             bail!(
-                "gave up waiting for a VM slot after {} min ({}.wait_limit): {}",
-                limit.as_secs() / 60,
-                q.section,
-                self.holders()
+                "this VM's {request} MiB is more than this host's {total} MiB of memory; {LOWER}"
             );
         }
-        Ok(false)
+        let w = if !self.free() {
+            if q.wait.is_none() {
+                bail!("{}", self.refusal(q, false));
+            }
+            Waiting {
+                what: "a VM slot",
+                why: self.holders(),
+            }
+        } else if let Some(why) = self.short(request, total) {
+            if q.wait.is_none() {
+                bail!("{why}. {}", self.how_memory(q, false));
+            }
+            Waiting {
+                what: "memory",
+                why,
+            }
+        } else {
+            return Ok(None);
+        };
+        let limit = q.wait.unwrap_or_default();
+        if waited >= limit {
+            bail!(
+                "gave up waiting for {} after {} min ({}.wait_limit): {}",
+                w.what,
+                limit.as_secs() / 60,
+                q.section,
+                w.why
+            );
+        }
+        Ok(Some(w))
     }
 
     fn holders(&self) -> String {
         if self.blocking.is_empty() {
-            format!("taken by {}", self.taken.join(", "))
+            format!("{}, taken by {}", self.max_vms(), texts(&self.taken))
         } else {
-            format!("{} runs", self.blocking.join(", "))
+            format!(
+                "{} runs, and one target runs one VM at a time",
+                texts(&self.blocking)
+            )
         }
     }
 
-    /// Why the VM may not start; `at_start`: from [`check`], which never waits.
+    /// Why the VM may not start, and what frees it; `at_start`: from [`check`], which
+    /// never waits.
     fn refusal(&self, q: &Queue, at_start: bool) -> String {
-        let why = if self.blocking.is_empty() {
-            format!(
-                "every VM slot is taken ({}): {}",
-                self.max_vms(),
-                self.taken.join(", ")
+        let (why, them) = if self.blocking.is_empty() {
+            (
+                format!(
+                    "every VM slot is taken ({}): {}",
+                    self.max_vms(),
+                    texts(&self.taken)
+                ),
+                &self.taken,
             )
         } else {
-            format!(
-                "{} is running, and one target runs one VM at a time",
-                self.blocking.join(", ")
+            (
+                format!(
+                    "{} is running, and one target runs one VM at a time",
+                    texts(&self.blocking)
+                ),
+                &self.blocking,
             )
         };
-        let mut out = format!(
-            "{why}. Stop it first (`distrohop stop TARGET`, or `virsh -c {} shutdown NAME` \
-             for another tool's domain)",
-            libvirt::URI
-        );
-        if !at_start {
-            out.push_str(&format!(
-                ", or set {}.when_busy = \"wait\" to wait for it",
-                q.section
-            ));
-        }
-        out
+        let them: Vec<&Taker> = them.iter().collect();
+        format!("{why}. {}", how(&them, q, at_start, None))
     }
+}
+
+fn texts(them: &[Taker]) -> String {
+    them.iter()
+        .map(|t| t.text.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What frees the slots `them` hold, as a sentence: `distrohop stop TARGET` for a VM a
+/// person started, never for a test or a build (it would kill it); `also`, another way;
+/// then when_busy = "wait", unless `at_start`.
+fn how(them: &[&Taker], q: &Queue, at_start: bool, also: Option<&str>) -> String {
+    let mut stops: Vec<String> = Vec::new();
+    for t in them {
+        if let Kind::Person(name) = &t.kind {
+            let stop = format!("`distrohop stop {name}`");
+            if !stops.contains(&stop) {
+                stops.push(stop);
+            }
+        }
+    }
+    if them.iter().any(|t| t.kind == Kind::Other) {
+        stops.push(format!(
+            "`virsh -c {} shutdown NAME` for another tool's domain",
+            libvirt::URI
+        ));
+    }
+    let mut ways = Vec::new();
+    if !stops.is_empty() {
+        ways.push(format!("stop it first ({})", stops.join(", ")));
+    }
+    if them.iter().any(|t| t.kind == Kind::Ends) {
+        ways.push("try again when it ends".to_string());
+    }
+    ways.extend(also.map(String::from));
+    if !at_start {
+        ways.push(match q.section {
+            // `test` always takes --set; `build` does not.
+            "test" => "add `--set test.when_busy=wait` to wait for it".to_string(),
+            s => format!("set {s}.when_busy = \"wait\" to wait for it"),
+        });
+    }
+    let Some(last) = ways.pop() else {
+        return String::new();
+    };
+    let out = if ways.is_empty() {
+        last
+    } else {
+        format!("{}, or {last}", ways.join(", "))
+    };
+    let mut chars = out.chars();
+    chars
+        .next()
+        .map_or(String::new(), |c| c.to_uppercase().chain(chars).collect())
 }
 
 fn warn_once(busy: &InUse, q: &Queue) {
@@ -546,29 +786,46 @@ fn assess(seen: &Seen, mine: &[String], never_with: &[String], q: &Queue) -> InU
         limit: q.max_vms,
         ..InUse::default()
     };
-    let other = |b: &mut InUse, what: String| match q.other_vms {
-        OtherVms::Busy => b.taken.push(what),
-        OtherVms::Warn => b.warn.push(what),
+    let other = |b: &mut InUse, text: String| match q.other_vms {
+        OtherVms::Busy => b.taken.push(Taker {
+            text,
+            kind: Kind::Other,
+        }),
+        OtherVms::Warn => b.warn.push(text),
         OtherVms::Ignore => {}
     };
     // This VM's own domains take no slot; a holder's are its slot.
-    let held = |d: &String| mine.contains(d) || seen.holders.iter().any(|h| h.domains.contains(d));
+    let held =
+        |d: &String| mine.contains(d) || seen.holders.iter().any(|h| h.record.domains.contains(d));
     for h in &seen.holders {
-        let max_vms = h.max_vms.unwrap_or(1);
+        let r = &h.record;
+        // A command's domains, or the running ones of a kept record, but the VMs this
+        // command replaces: their slot is free.
+        let left: Vec<&String> = r
+            .domains
+            .iter()
+            .filter(|d| h.live || !mine.contains(d))
+            .collect();
+        if !h.live && left.is_empty() {
+            continue;
+        }
+        let max_vms = r.max_vms.unwrap_or(1);
         if max_vms < b.limit {
             b.limit = max_vms;
             b.strict = true;
         }
-        let pid = h.pid.map_or("?".to_string(), |p| p.to_string());
-        let who = format!("distrohop pid {pid} ({})", h.what);
-        if h.domains
+        if !h.live {
+            b.kept.push(h.slot);
+        }
+        let who = r.taker(h.live);
+        if left
             .iter()
             .any(|d| mine.contains(d) || never_with.contains(d))
         {
             b.blocking.push(who);
         } else {
-            if h.memory_mib > 0 {
-                b.memory.push((who.clone(), h.memory_mib));
+            if r.memory_mib > 0 {
+                b.memory.push((who.clone(), r.memory_mib));
             }
             b.taken.push(who);
         }
@@ -578,27 +835,38 @@ fn assess(seen: &Seen, mine: &[String], never_with: &[String], q: &Queue) -> InU
         if held(d) {
             continue;
         }
-        if never_with.contains(d) {
-            b.blocking.push(d.clone());
+        if !is_distrohop(d) {
+            other(&mut b, format!("{d} (a domain in {})", libvirt::URI));
             continue;
         }
-        if is_distrohop(d) {
-            let who = format!("{d} (a distrohop VM)");
-            if let Some((_, m)) = seen.mib.iter().find(|(n, _)| n == d) {
-                b.memory.push((who.clone(), *m));
-            }
-            b.taken.push(who);
-        } else {
-            other(&mut b, format!("{d} (a domain in {})", libvirt::URI));
+        // No record: the target's own VM is a person's; a test or build VM ends.
+        let kind = match target_of(d) {
+            Some((t, true)) => Kind::Person(t.to_string()),
+            _ => Kind::Ends,
+        };
+        if never_with.contains(d) {
+            b.blocking.push(Taker {
+                text: d.clone(),
+                kind,
+            });
+            continue;
         }
+        let who = Taker {
+            text: format!("{d} (a distrohop VM)"),
+            kind,
+        };
+        if let Some((_, m)) = seen.mib.iter().find(|(n, _)| n == d) {
+            b.memory.push((who.clone(), *m));
+        }
+        b.taken.push(who);
     }
     for q in &seen.qemu {
         match &q.guest {
             Some(g) if held(g) || seen.domains.contains(g) => {}
-            Some(g) if is_distrohop(g) => {
-                b.taken
-                    .push(format!("qemu-system pid {} (guest {g})", q.pid));
-            }
+            Some(g) if is_distrohop(g) => b.taken.push(Taker {
+                text: format!("qemu-system pid {} (guest {g})", q.pid),
+                kind: Kind::Ends,
+            }),
             Some(g) => other(&mut b, format!("qemu-system pid {} (guest {g})", q.pid)),
             None => other(
                 &mut b,
@@ -617,25 +885,29 @@ fn assess(seen: &Seen, mine: &[String], never_with: &[String], q: &Queue) -> InU
 mod tests {
     use super::*;
 
-    /// Each row: the slot files held and what else runs besides a VM of target a,
-    /// other_vms and max_vms, then whether the VM may start, with how many things take a
-    /// slot, block it or are told. Slot files are read as this command does under a
-    /// `test` with pid 200.
+    /// Each row: the slot files (held by their command, or left by one that ended) and
+    /// what else runs besides a VM of target a, other_vms and max_vms, then whether the
+    /// VM may start, with how many things take a slot, block it or are told. Slot files
+    /// are read as this command does under a `test` with pid 200.
     #[test]
     fn vm_slots() {
         let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).collect() };
-        // A slot file as claim writes it, for a VM of 4096 MiB.
-        let slot = |pid: u32, max_vms: usize, domains: &[&str]| {
-            Holder {
+        // A slot file as claim writes it, for a VM of 4096 MiB (20261210-131737Z): held
+        // by `what`, or (`live` false) left by it.
+        let record = |live: bool, pid: u32, what: &str, max_vms: usize, domains: &[&str]| {
+            let h = Holder {
                 pid: Some(pid),
-                what: "distrohop test x".to_string(),
+                what: what.to_string(),
                 max_vms: Some(max_vms),
                 memory_mib: 4096,
+                started: Some(1_796_908_657),
                 domains: s(domains),
-            }
-            .text()
+            };
+            (live, h.text())
         };
-        let seen = |slots: &[String], domains: &[&str], qemu: &[(u32, Option<&str>)]| {
+        let slot = |pid, max_vms, domains| record(true, pid, "distrohop test x", max_vms, domains);
+        let left = |what, max_vms, domains| record(false, 10, what, max_vms, domains);
+        let seen = |slots: &[(bool, String)], domains: &[&str], qemu: &[(u32, Option<&str>)]| {
             let mut seen = Seen {
                 domains: s(domains),
                 qemu: qemu
@@ -647,8 +919,8 @@ mod tests {
                     .collect(),
                 ..Seen::default()
             };
-            for text in slots {
-                seen.slot(text, &[100, 200]);
+            for (n, (live, text)) in slots.iter().enumerate() {
+                seen.slot(n + 1, text, *live, &[100, 200]);
             }
             seen
         };
@@ -705,17 +977,39 @@ mod tests {
             ),
             (
                 "an older binary's slot file (one line) runs under max_vms 1",
-                seen(&["10 distrohop run arch-sway\n".to_string()], &[], &[]),
+                seen(
+                    &[(true, "10 distrohop run arch-sway\n".to_string())],
+                    &[],
+                    &[],
+                ),
                 Busy,
                 4,
                 (false, 1, 0, 0),
             ),
             (
                 "an unreadable slot file: a distrohop command under max_vms 1",
-                seen(&[String::new()], &[], &[]),
+                seen(&[(true, String::new())], &[], &[]),
                 Busy,
                 4,
                 (false, 1, 0, 0),
+            ),
+            (
+                "a VM a run left up keeps its slot, under the run's max_vms 1",
+                seen(
+                    &[left("distrohop run b", 1, &["distrohop-b"])],
+                    &["distrohop-b"],
+                    &[(7, Some("distrohop-b"))],
+                ),
+                Busy,
+                4,
+                (false, 1, 0, 0),
+            ),
+            (
+                "a record whose VM stopped is stale",
+                seen(&[left("distrohop run b", 1, &["distrohop-b"])], &[], &[]),
+                Busy,
+                4,
+                (true, 0, 0, 0),
             ),
             (
                 "the slot of the test this command runs under takes none",
@@ -743,8 +1037,12 @@ mod tests {
                 (false, 0, 1, 0),
             ),
             (
-                "the VM a reset replaces takes no slot",
-                seen(&[], &["distrohop-a"], &[(7, Some("distrohop-a"))]),
+                "the VM a reset replaces takes no slot, nor does its record",
+                seen(
+                    &[left("distrohop run a", 1, &["distrohop-a"])],
+                    &["distrohop-a"],
+                    &[(7, Some("distrohop-a"))],
+                ),
                 Busy,
                 1,
                 (true, 0, 0, 0),
@@ -805,6 +1103,7 @@ mod tests {
             what: "distrohop test x".to_string(),
             max_vms: Some(3),
             memory_mib: 8192,
+            started: Some(1_796_908_657),
             domains: s(&["distrohop-b", "distrohop-b-test"]),
         };
         assert_eq!(Holder::parse(&h.text()), h, "a slot file reads back whole");
@@ -814,6 +1113,10 @@ mod tests {
         let hour = Some(Duration::from_secs(3600));
         let now = Duration::ZERO;
         let b_left = || seen(&[slot(10, 1, &["distrohop-b"])], &["distrohop-b"], &[]);
+        let b_run = || {
+            let b = left("distrohop run b", 1, &["distrohop-b"]);
+            seen(&[b], &["distrohop-b"], &[])
+        };
         let with_c = |request| {
             let seen = Seen {
                 mib: vec![("distrohop-c".to_string(), 4096)],
@@ -836,20 +1139,28 @@ mod tests {
         );
         let rows: Vec<Row> = vec![
             (
-                "fail: stops at once, naming the holder",
+                "fail, a test holds the slot: names it, says to wait, never to stop it",
                 (b_left(), 4096),
                 None,
                 1,
                 now,
-                Err("every VM slot is taken (host.max_vms = 1): distrohop pid 10"),
+                Err(
+                    "every VM slot is taken (host.max_vms = 1): distrohop test x (pid 10, \
+                     started 20261210-131737Z, on distrohop-b). Try again when it ends, or add \
+                     `--set test.when_busy=wait` to wait for it",
+                ),
             ),
             (
-                "fail under a running command's lower max_vms: names it",
-                (b_left(), 4096),
+                "fail under the lower max_vms of a VM a run left up: names it, says to stop it",
+                (b_run(), 4096),
                 None,
                 4,
                 now,
-                Err("every VM slot is taken (host.max_vms = 1, a running command's)"),
+                Err(
+                    "every VM slot is taken (host.max_vms = 1, set by what runs): distrohop-b \
+                     (started by `distrohop run b` at 20261210-131737Z). Stop it first \
+                     (`distrohop stop b`), or add `--set test.when_busy=wait` to wait for it",
+                ),
             ),
             (
                 "fail beside the target's test VM: says why",
@@ -857,7 +1168,10 @@ mod tests {
                 None,
                 4,
                 now,
-                Err("distrohop-a-test is running, and one target runs one VM at a time"),
+                Err(
+                    "distrohop-a-test is running, and one target runs one VM at a time. Try \
+                     again when it ends, or add `--set test.when_busy=wait` to wait for it",
+                ),
             ),
             ("wait: waits", (b_left(), 4096), hour, 1, now, Ok(false)),
             (
@@ -867,8 +1181,9 @@ mod tests {
                 1,
                 Duration::from_secs(3600),
                 Err(
-                    "gave up waiting for a VM slot after 60 min (test.wait_limit): taken by \
-                     distrohop pid 10",
+                    "gave up waiting for a VM slot after 60 min (test.wait_limit): host.max_vms \
+                     = 1, taken by distrohop test x (pid 10, started 20261210-131737Z, on \
+                     distrohop-b)",
                 ),
             ),
             (
@@ -880,15 +1195,37 @@ mod tests {
                 Ok(true),
             ),
             (
-                "one MiB more than the host's memory",
+                "fail, one MiB more than the host's memory: names each VM and what frees it",
                 with_c(8193),
                 None,
                 3,
                 now,
                 Err(
                     "this VM's 8193 MiB and the 8192 MiB of the distrohop VMs running \
-                     (distrohop pid 10 (distrohop test x): 4096 MiB, distrohop-c (a distrohop \
-                     VM): 4096 MiB) are more than this host's 16384 MiB",
+                     (distrohop test x (pid 10, started 20261210-131737Z, on distrohop-b): \
+                     4096 MiB, distrohop-c (a distrohop VM): 4096 MiB) are more than this \
+                     host's 16384 MiB of memory. Stop it first (`distrohop stop c`), try again \
+                     when it ends, lower memory (`distrohop config TARGET` shows where it is \
+                     set), or add `--set test.when_busy=wait` to wait for it",
+                ),
+            ),
+            (
+                "wait, one MiB more than the host's memory: waits for the VMs running",
+                with_c(8193),
+                hour,
+                3,
+                now,
+                Ok(false),
+            ),
+            (
+                "wait, a VM bigger than the host: fails at once",
+                (seen(&[], &[], &[]), 16385),
+                hour,
+                3,
+                now,
+                Err(
+                    "this VM's 16385 MiB is more than this host's 16384 MiB of memory; lower \
+                     memory (`distrohop config TARGET` shows where it is set)",
                 ),
             ),
             (
@@ -908,25 +1245,46 @@ mod tests {
         ];
         for (row, (seen, request), wait, max_vms, waited, want) in rows {
             let q = queue(max_vms, wait, Busy);
-            let got = assess(&seen, &mine, &sibling, &q).next(&q, request, 16384, waited);
+            let got = assess(&seen, &mine, &sibling, &q)
+                .next(&q, request, 16384, waited)
+                .map(|w| w.is_none());
             match (got, want) {
                 (Ok(go), Ok(w)) => assert_eq!(go, w, "{row}"),
-                (Err(e), Err(f)) => assert!(format!("{e:#}").contains(f), "{row}: {e:#}"),
+                (Err(e), Err(f)) => assert_eq!(format!("{e:#}"), f, "{row}"),
                 (got, _) => panic!("{row}: got {got:?}, want {want:?}"),
             }
         }
-        // Slot files: max_vms 2 gives slots 1 and 2, then none while both are held.
+        // Slot files: max_vms 2 gives slots 1 and 2, then none while both are held; a kept
+        // slot is never taken. No slot is let go and locked again: another test's child,
+        // forked in between, would hold it until its exec.
         let dir = std::env::current_exe()
             .unwrap()
             .parent()
             .unwrap()
             .join("vm-slots-test");
         fs::create_dir_all(&dir).unwrap();
-        let first = take_slot(&dir, 2).unwrap().expect("slot 1");
-        let second = take_slot(&dir, 2).unwrap().expect("slot 2");
-        assert!(take_slot(&dir, 2).unwrap().is_none(), "a third slot");
+        let first = take_slot(&dir, 2, &[]).unwrap().expect("slot 1");
+        let mut second = take_slot(&dir, 2, &[]).unwrap().expect("slot 2");
+        assert!(take_slot(&dir, 2, &[]).unwrap().is_none(), "a third slot");
+        assert!(take_slot(&dir, 3, &[3]).unwrap().is_none(), "a kept slot 3");
         let held = |n| lock(&slot_path(&dir, n), libc::LOCK_SH | libc::LOCK_NB).unwrap();
         assert!(held(1).is_none() && held(2).is_none(), "slots 1 and 2 held");
+        // Starting distrohop-b empties the records no process holds that name it.
+        let (b, c) = (
+            left("distrohop run b", 1, &["distrohop-b"]).1,
+            left("distrohop run c", 1, &["distrohop-c"]).1,
+        );
+        second.set_len(0).unwrap();
+        second.write_all(b.as_bytes()).unwrap();
+        fs::write(slot_path(&dir, 3), &b).unwrap();
+        fs::write(slot_path(&dir, 4), &c).unwrap();
+        forget(&dir, "distrohop-b").unwrap();
+        let text = |n| fs::read_to_string(slot_path(&dir, n)).unwrap();
+        assert_eq!(
+            [text(2), text(3), text(4)],
+            [b, String::new(), c],
+            "slot 3 emptied; slot 2 (held) and 4 (another VM's) kept"
+        );
         drop((first, second));
     }
 }

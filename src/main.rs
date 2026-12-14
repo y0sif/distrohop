@@ -235,7 +235,7 @@ fn run(cli: Cli) -> Result<()> {
             let q = load(&[])?.queue(Use::current(Use::Interactive));
             let mine = BUILD_DOMAINS.map(|(suffix, _)| format!("{}{suffix}", t.main_domain()));
             let what = format!("distrohop build {target}");
-            let _slot = onevm::claim(&what, &mine, &[], libvirt::BUILD_SIZE.memory_mib, &q)?;
+            let _slot = onevm::claim(&what, &mine, &[], &[], libvirt::BUILD_SIZE.memory_mib, &q)?;
             b.build()
         }
         Cmd::Run { target, set } => {
@@ -530,6 +530,7 @@ fn boot(catalog: &Catalog, t: &Target, fresh: bool, s: &Settings, sets: &[String
             t.label()
         ),
         std::slice::from_ref(&domain),
+        &[],
         &[sibling.domain()],
         s.memory_mib,
         &s.queue,

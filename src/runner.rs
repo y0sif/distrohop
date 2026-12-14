@@ -116,8 +116,10 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
         .collect();
     // Its VMs run one at a time.
     let memory = vms.iter().map(|(_, s)| s.memory_mib).max().unwrap_or(0);
+    let runs: Vec<String> = vms.iter().map(|(vm, _)| vm.domain()).collect();
     let _slot = onevm::claim(
         &format!("distrohop test {}", a.scenario),
+        &runs,
         &ours,
         &[],
         memory,
