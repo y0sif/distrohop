@@ -16,6 +16,15 @@ RUN --mount=type=tmpfs,dst=/tmp \
     systemctl enable greetd.service && \
     systemctl set-default graphical.target
 
+# For the guest user (the test kit copies /etc/skel to its home): Hyprland's update news
+# seen for this version. Hyprland keeps that version in the user's data directory; the
+# build's first boot, its first start, would record 0.0.0 there, and every run would then
+# be the next start and open the news.
+RUN hyprland=$(pacman -Q hyprland) && hyprland=${hyprland#hyprland } && \
+    install -d /etc/skel/.local/share && \
+    install -d -m 0700 /etc/skel/.local/share/hyprland && \
+    printf '%s' "${hyprland%-*}" > /etc/skel/.local/share/hyprland/lastVersion
+
 ARG TEST_USER
 
 # greetd logs the guest user in to Hyprland at boot; agreety is the fallback greeter.
@@ -32,3 +41,11 @@ RUN test -n "$TEST_USER" && \
       'command = "start-hyprland"' \
       "user = \"$TEST_USER\"" \
       > /etc/greetd/config.toml
+
+# Hyprland asks for a donation on set dates once a month has passed since the first start
+# it recorded, also in the user's data directory. For every run that start would be the
+# build's first boot, so the record goes at every boot, before the login: each boot is a
+# first start, which never asks.
+RUN test -n "$TEST_USER" && \
+    printf 'r /var/home/%s/.local/share/hyprland/lastNag\n' "$TEST_USER" \
+      > /usr/lib/tmpfiles.d/50-distrohop-hyprland.conf

@@ -38,6 +38,10 @@ pub struct Desktop {
     /// desktop tweaks (`desktop_tweaks`, on for tests): nothing idles, blanks or locks.
     /// Changes that live in the run's disk only.
     pub tweaks: &'static str,
+    /// Run in the session last, after [`Desktop::per_boot`] and the tweaks: makes the
+    /// desktop read the files they wrote. Last, so a reload that fails (a service not on
+    /// D-Bus yet, which reads its files when it starts) skips no write.
+    pub reload: &'static str,
     /// Shell that opens a terminal window titled `$title` running `sh -c "$cmd"`,
     /// detached; run with the session's environment.
     pub terminal: &'static str,
@@ -71,6 +75,7 @@ const DESKTOPS: &[Desktop] = &[
                   grep -q true; then gdbus call --session --dest org.gnome.Shell \
                   --object-path /org/gnome/Shell --method org.freedesktop.DBus.Properties.Set \
                   org.gnome.Shell OverviewActive '<false>' >/dev/null; fi",
+        reload: "",
         terminal: "gnome-terminal --title=\"$title\" -- sh -c \"$cmd\"",
         // GNOME Shell takes no focus requests from clients (Shell.Eval is locked
         // since GNOME 41); a window launched from the session gets the focus.
@@ -90,6 +95,7 @@ const DESKTOPS: &[Desktop] = &[
         per_boot: "",
         // Sway has no idle blanking or lock unless configured.
         tweaks: "",
+        reload: "",
         terminal: "foot --title=\"$title\" -- sh -c \"$cmd\"",
         focus: "swaymsg \"[title=\\\"^$title\\$\\\"] focus\" >/dev/null 2>&1",
     },
@@ -111,6 +117,7 @@ const DESKTOPS: &[Desktop] = &[
                   gsettings set org.cinnamon.desktop.screensaver lock-enabled false && \
                   gsettings set org.cinnamon.settings-daemon.plugins.power sleep-display-ac 0 && \
                   xset s off",
+        reload: "",
         terminal: "gnome-terminal --title=\"$title\" -- sh -c \"$cmd\"",
         focus: "",
     },
@@ -126,31 +133,31 @@ const DESKTOPS: &[Desktop] = &[
         frame_check: true,
         wake: "",
         // The power button (`distrohop stop`) opens the logout screen, which waits for an
-        // answer: it shuts down instead. Powerdevil reads its config again when asked.
+        // answer: it shuts down instead.
         per_boot: "kwriteconfig6 --file powerdevilrc --group AC --group SuspendAndShutdown \
-                   --key PowerButtonAction 8 && \
-                   gdbus call --session --dest org.kde.Solid.PowerManagement \
-                   --object-path /org/kde/Solid/PowerManagement \
-                   --method org.kde.Solid.PowerManagement.refreshStatus >/dev/null",
+                   --key PowerButtonAction 8",
         // Plasma dims the screen and locks it after 5 min idle and turns it off after 10
-        // (Powerdevil's AC profile, the one a VM gets). The screen locker reads its config
-        // again when asked, too.
+        // (Powerdevil's AC profile, the one a VM gets).
         tweaks: "kwriteconfig6 --file kscreenlockerrc --group Daemon --key Autolock false && \
                   kwriteconfig6 --file kscreenlockerrc --group Daemon --key LockOnResume false && \
                   kwriteconfig6 --file powerdevilrc --group AC --group Display \
                   --key DimDisplayWhenIdle false && \
                   kwriteconfig6 --file powerdevilrc --group AC --group Display \
-                  --key TurnOffDisplayWhenIdle false && \
-                  gdbus call --session --dest org.freedesktop.ScreenSaver --object-path /ScreenSaver \
-                  --method org.kde.screensaver.configure >/dev/null && \
-                  gdbus call --session --dest org.kde.Solid.PowerManagement \
-                  --object-path /org/kde/Solid/PowerManagement \
-                  --method org.kde.Solid.PowerManagement.refreshStatus >/dev/null",
+                  --key TurnOffDisplayWhenIdle false",
+        // The screen locker (in KWin, up when the desktop answers) and Powerdevil (it may
+        // not be on D-Bus yet) read their config again when asked.
+        reload: "gdbus call --session --dest org.freedesktop.ScreenSaver --object-path /ScreenSaver \
+                 --method org.kde.screensaver.configure >/dev/null && \
+                 gdbus call --session --dest org.kde.Solid.PowerManagement \
+                 --object-path /org/kde/Solid/PowerManagement \
+                 --method org.kde.Solid.PowerManagement.refreshStatus >/dev/null",
         // Konsole's window caption starts with the tab title, then a space.
         terminal: "konsole -p tabtitle=\"$title\" -e sh -c \"$cmd\"",
-        // KWin's window runner finds the window by its caption and activates it.
+        // KWin's window runner finds the window by its caption and activates it. A search
+        // that ends in one of its action words (close, min, max, shade, ...) asks for that
+        // action: the trailing `activate` is the one KWin checks first, and it strips it.
         focus: "id=$(gdbus call --session --dest org.kde.KWin --object-path /WindowsRunner \
-                --method org.kde.krunner1.Match \"$title\" 2>/dev/null | \
+                --method org.kde.krunner1.Match \"$title activate\" 2>/dev/null | \
                 grep -o \"'0_{[^}]*}', '$title \" | head -n 1 | cut -d\"'\" -f2) && \
                 [ -n \"$id\" ] && gdbus call --session --dest org.kde.KWin \
                 --object-path /WindowsRunner --method org.kde.krunner1.Run \"$id\" '' >/dev/null",
@@ -171,6 +178,7 @@ const DESKTOPS: &[Desktop] = &[
         tweaks: "if grep -qs '^hl.config({ autogenerated = true })' ~/.config/hypr/hyprland.lua; then \
                   sed -i '/^hl.config({ autogenerated = true })/d' ~/.config/hypr/hyprland.lua && \
                   hyprctl reload >/dev/null; fi",
+        reload: "",
         terminal: "kitty --title \"$title\" sh -c \"$cmd\"",
         // `hyprctl dispatch` takes Lua, as Hyprland's config does; it answers ok even when
         // no window matches.
@@ -374,7 +382,7 @@ pub fn wait_ready(
             );
         }
     }
-    let settings: Vec<&str> = [d.per_boot, if tweaks { d.tweaks } else { "" }]
+    let settings: Vec<&str> = [d.per_boot, if tweaks { d.tweaks } else { "" }, d.reload]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect();

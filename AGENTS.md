@@ -61,8 +61,7 @@ cargo fmt --check
 - Fedora's bootc image differs from a plain install (read-only `/usr/local` and `/opt`, groups
   in `/usr/lib/group`): see `images/fedora/Containerfile`. Fedora layers keep `/var/log`'s
   directories: bootc labels them for SELinux at install, one made at boot gets the wrong label.
-- KDE layer: Plasma Setup marked done; for the guest user, Discover's notifier and KWallet
-  off and the Welcome Center seen. Why, in `images/kde/Containerfile`.
+- KDE layer: what it changes from stock, and why, in `images/kde/Containerfile`.
 - Ubuntu disk recipe: boot the base once before sealing (cloud-init installs snaps on first
   boot), disable systemd-networkd, mark gnome-initial-setup done for the guest user.
 - Ubuntu recipe: no updater runs at boot; how, in `recipes/ubuntu-gnome/user-data.in`.
