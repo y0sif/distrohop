@@ -434,12 +434,12 @@ impl Catalog {
                 for e in
                     std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?
                 {
-                    let e = e?;
-                    if e.file_type()?.is_file() {
-                        texts.push(
-                            std::fs::read_to_string(e.path())
-                                .with_context(|| format!("reading {}", e.path().display()))?,
-                        );
+                    // path().is_file() follows symlinks, as the install step's reads do.
+                    let path = e?.path();
+                    if path.is_file() {
+                        let bytes = std::fs::read(&path)
+                            .with_context(|| format!("reading {}", path.display()))?;
+                        texts.push(String::from_utf8_lossy(&bytes).into_owned());
                     }
                 }
                 texts
@@ -454,13 +454,13 @@ impl Catalog {
         match (swap, d.swap_gib) {
             (true, None) => bail!(
                 "target {:?}: recipe {} makes a swap partition: set swap_gib (GiB) in its \
-                 [target.disk] in targets.toml",
+                 [target.disk]",
                 t.name,
                 d.recipe
             ),
             (false, Some(_)) => bail!(
                 "target {:?}: recipe {} makes no swap partition: remove swap_gib from its \
-                 [target.disk] in targets.toml",
+                 [target.disk]",
                 t.name,
                 d.recipe
             ),
@@ -777,5 +777,24 @@ layers = ["arch", "sway", "testkit"]
                 }
             }
         }
+
+        // A --targets folder whose recipe file is a symlink: the swap check reads through it.
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = repo.join("target/test-scratch/swap-symlink");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("recipes/nixos-gnome")).unwrap();
+        std::os::unix::fs::symlink(
+            repo.join("recipes/nixos-gnome/install.sh.in"),
+            root.join("recipes/nixos-gnome/install.sh.in"),
+        )
+        .unwrap();
+        let catalog = Catalog {
+            targets: parse(EMBEDDED_TARGETS).unwrap(),
+            root: Some(root),
+        };
+        let nixos = catalog.targets.iter().find(|t| t.name == "nixos-gnome");
+        catalog
+            .check_swap(nixos.unwrap())
+            .expect("swap_gib set, the swap partition behind a symlink");
     }
 }

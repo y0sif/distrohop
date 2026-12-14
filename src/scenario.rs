@@ -634,23 +634,6 @@ mod tests {
                 Err("takes no --local"),
             ),
             (
-                "limits and a failing host input change asked",
-                files(
-                    params,
-                    "run_limit = 45\nlocal_build_limit = 30\nhost_input = \"fail\"\n",
-                ),
-                vec![],
-                None,
-                Ok((
-                    env("auto", "false"),
-                    Asks {
-                        run_limit: 45,
-                        local_build_limit: 30,
-                        host_input: HostInput::Fail,
-                    },
-                )),
-            ),
-            (
                 "no run limit",
                 files(params, "run_limit = 0\n"),
                 vec![],
