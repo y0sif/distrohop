@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # example: a small scenario that drives a whole target, a start for your own. Copy this
-# directory to .distrohop/scenarios/<your-name>/ in your app's repo and run
-# `distrohop test <your-name> --on TARGETS` from there (the contract: distrohop's
-# src/scenario.rs).
+# directory to .distrohop/scenarios/<app>-<name>/ in your app's repo (start the name with your
+# app's: the cache is kept by name) and run `distrohop test <app>-<name> --on TARGETS` from
+# there (the contract: distrohop's src/scenario.rs).
 #
 # 1. Saves the guest's /etc/os-release, over ssh.
 # 2. Opens a terminal window on the guest's screen that writes the `text` param to

@@ -283,8 +283,8 @@ fn run(cli: Cli) -> Result<()> {
             force,
             set,
         } => {
-            let here = std::env::current_dir().context("the working directory")?;
-            let found = scenario::find(&scenario, &here)?;
+            let here = std::env::current_dir().ok();
+            let found = scenario::find(&scenario, here.as_deref())?;
             let config = load(&set.set)?;
             let args = runner::TestArgs {
                 scenario: &found,

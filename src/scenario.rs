@@ -1,8 +1,6 @@
 //! Scenarios: what `distrohop test` runs on each target, and how a run is judged.
 //!
-//! A scenario is a directory. `distrohop test SCENARIO` runs the first found ([`find`]): the
-//! directory SCENARIO names when it holds a `/`; `<name>/` in the nearest `.distrohop/scenarios/`
-//! from the working directory up, where an app's repo keeps its own; the built-in one. Its files:
+//! A scenario is a directory of files, built in or in an app's `.distrohop/scenarios/` ([`find`]):
 //! - `run`, a host-side executable. It drives the booted guest with distrohop's own
 //!   subcommands (`ssh`, `session`, `tty`, `window`, `mic`, `key`, `shot`, and `stop`
 //!   then `run` to restart it on the same disk),
@@ -52,6 +50,7 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -139,17 +138,25 @@ impl Found {
     }
 }
 
-/// The scenario `distrohop test SCENARIO` runs from the directory `start`, or why there is
-/// none, in one line, before any VM starts. The first of:
+/// The scenario `distrohop test SCENARIO` runs from the directory `start` (`None`: the
+/// working directory is gone, so no app folder), or why there is none, in one line,
+/// before any VM starts. The first of:
 /// 1. SCENARIO holds a `/`: the directory it names, relative to `start` or absolute; its
 ///    name is the directory's (resolved through symlinks).
 /// 2. `<name>/` in the nearest `.distrohop/scenarios/` of `start` or a parent: the app's.
-///    An outer one is not read.
+///    An outer one is not read. When another user owns it or its `.distrohop/`, it is
+///    refused, as git refuses a repo another user owns (`/tmp/.distrohop`, say).
 /// 3. The built-in `<name>`.
-pub fn find(scenario: &str, start: &Path) -> Result<Found> {
+pub fn find(scenario: &str, start: Option<&Path>) -> Result<Found> {
+    // SAFETY: geteuid(2) only returns the caller's effective user id.
+    find_from(scenario, start, Path::new("/"), unsafe { libc::geteuid() })
+}
+
+/// [`find`], walking up from `start` no higher than `stop`, for the user `uid`.
+fn find_from(scenario: &str, start: Option<&Path>, stop: &Path, uid: u32) -> Result<Found> {
     let builtin = builtin_names();
     if scenario.contains('/') {
-        let given = start.join(scenario);
+        let given = start.map_or_else(|| PathBuf::from(scenario), |s| s.join(scenario));
         match std::fs::metadata(&given) {
             Ok(m) if m.is_dir() => {}
             Ok(_) => bail!("scenario {scenario}: not a directory"),
@@ -166,12 +173,7 @@ pub fn find(scenario: &str, start: &Path) -> Result<Found> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if !is_id(&name) {
-            bail!(
-                "scenario {scenario}: {name:?} is not a scenario name (a-z, 0-9 and '-', \
-                 starting with a letter or digit)"
-            );
-        }
+        check_id(&name).with_context(|| format!("scenario {scenario}"))?;
         let files = dir_files(&dir, &name)?;
         return Ok(Found {
             shadows_builtin: builtin.contains(&name),
@@ -180,46 +182,73 @@ pub fn find(scenario: &str, start: &Path) -> Result<Found> {
             files,
         });
     }
-    let app = start
-        .ancestors()
-        .map(|a| a.join(APP_DIR))
-        .find(|d| d.is_dir());
-    if is_id(scenario) {
-        if let Some(dir) = app.as_ref().map(|app| app.join(scenario))
-            && std::fs::symlink_metadata(&dir).is_ok()
-        {
-            let files = dir_files(&dir, scenario)?;
-            return Ok(Found {
-                name: scenario.to_string(),
-                from: Some(dir),
-                shadows_builtin: builtin.iter().any(|b| b == scenario),
-                files,
-            });
+    check_id(scenario)?;
+    let mut app = None;
+    for a in start
+        .into_iter()
+        .flat_map(Path::ancestors)
+        .take_while(|a| a.starts_with(stop))
+    {
+        let dir = a.join(APP_DIR);
+        match std::fs::metadata(&dir) {
+            Ok(m) if m.is_dir() => {}
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
+            _ => continue,
         }
-        let prefix = format!("scenarios/{scenario}/");
-        let files: Vec<(String, Vec<u8>)> = EMBEDDED_SCENARIOS
-            .iter()
-            .filter_map(|(p, bytes)| Some((p.strip_prefix(&prefix)?.to_string(), bytes.to_vec())))
-            .collect();
-        if !files.is_empty() {
-            return Ok(Found {
-                name: scenario.to_string(),
-                from: None,
-                shadows_builtin: false,
-                files: with_run(scenario, files)?,
-            });
+        for d in [a.join(".distrohop"), dir.clone()] {
+            let m = std::fs::metadata(&d)
+                .with_context(|| format!("scenario {scenario}: {}", d.display()))?;
+            if m.uid() != uid {
+                bail!(
+                    "{} is owned by another user; to run a scenario from it on purpose, give \
+                     the path: distrohop test {}",
+                    d.display(),
+                    dir.join(scenario).display()
+                );
+            }
         }
+        app = Some(dir);
+        break;
+    }
+    if let Some(app) = &app {
+        let dir = app.join(scenario);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(_) => {
+                return Ok(Found {
+                    files: dir_files(&dir, scenario)?,
+                    name: scenario.to_string(),
+                    from: Some(dir),
+                    shadows_builtin: builtin.iter().any(|b| b == scenario),
+                });
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("scenario {scenario}: {}", app.display()));
+            }
+        }
+    }
+    let prefix = format!("scenarios/{scenario}/");
+    let files: Vec<(String, Vec<u8>)> = EMBEDDED_SCENARIOS
+        .iter()
+        .filter_map(|(p, bytes)| Some((p.strip_prefix(&prefix)?.to_string(), bytes.to_vec())))
+        .collect();
+    if !files.is_empty() {
+        return Ok(Found {
+            name: scenario.to_string(),
+            from: None,
+            shadows_builtin: false,
+            files: with_run(scenario, files)?,
+        });
     }
     let mut msg = format!("no scenario named {scenario:?}");
     if let Some(app) = &app {
         let mut names: Vec<String> = std::fs::read_dir(app)
-            .map(|dir| {
-                dir.filter_map(|e| e.ok())
-                    .filter(|e| e.path().is_dir())
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
+            .with_context(|| format!("scenario {scenario}: {}", app.display()))?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| is_id(n))
+            .collect();
         names.sort();
         let names = if names.is_empty() {
             "none".to_string()
@@ -242,10 +271,20 @@ fn builtin_names() -> Vec<String> {
     names
 }
 
-/// The files of the scenario directory `dir`, read through symlinks. A scenario is flat:
-/// a subdirectory, or anything else that is not a file, is refused, not skipped.
+/// Refuses a scenario name distrohop can't make paths of.
+fn check_id(name: &str) -> Result<()> {
+    if !is_id(name) {
+        bail!(
+            "{name:?} is not a scenario name (a-z, 0-9 and '-', starting with a letter or digit)"
+        );
+    }
+    Ok(())
+}
+
+/// The files of the scenario directory `dir`, read through symlinks once it passes: a `run`,
+/// and no subdirectory or anything else that is not a file (refused, not skipped).
 fn dir_files(dir: &Path, name: &str) -> Result<Vec<(String, Vec<u8>)>> {
-    let mut files = Vec::new();
+    let mut paths = Vec::new();
     let entries =
         std::fs::read_dir(dir).with_context(|| format!("scenario {name}: {}", dir.display()))?;
     for e in entries {
@@ -259,15 +298,20 @@ fn dir_files(dir: &Path, name: &str) -> Result<Vec<(String, Vec<u8>)>> {
         if !path.is_file() {
             bail!("scenario {name}: {} is not a file", path.display());
         }
-        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
         let file = path.file_name().unwrap_or_default().to_string_lossy();
-        files.push((file.into_owned(), bytes));
+        paths.push((file.into_owned(), path));
     }
-    with_run(&format!("{name} ({})", dir.display()), files)
+    with_run(&format!("{name} ({})", dir.display()), paths)?
+        .into_iter()
+        .map(|(file, path)| {
+            let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()));
+            Ok((file, bytes?))
+        })
+        .collect()
 }
 
 /// `files`, sorted, when they hold a `run`; `what` names the scenario.
-fn with_run(what: &str, mut files: Vec<(String, Vec<u8>)>) -> Result<Vec<(String, Vec<u8>)>> {
+fn with_run<T: Ord>(what: &str, mut files: Vec<(String, T)>) -> Result<Vec<(String, T)>> {
     if !files.iter().any(|(f, _)| f == "run") {
         bail!("scenario {what} has no `run` script");
     }
@@ -863,9 +907,7 @@ mod tests {
             ),
             (
                 "the built-in example, as the runner finds it",
-                find("example", Path::new("/"))
-                    .expect("the built-in example")
-                    .files,
+                find("example", None).expect("the built-in example").files,
                 vec![],
                 None,
                 Ok((
@@ -878,7 +920,7 @@ mod tests {
             ),
             (
                 "the built-in whisrs-dictation, as the runner finds it",
-                find("whisrs-dictation", Path::new("/"))
+                find("whisrs-dictation", None)
                     .expect("the built-in whisrs-dictation")
                     .files,
                 vec![],
@@ -934,10 +976,11 @@ mod tests {
 
     /// Where `distrohop test SCENARIO` finds a scenario, or why it refuses before any VM: a
     /// path holding a `/` first, then the nearest app folder (`.distrohop/scenarios/`) from
-    /// the working directory up, then the built-in ones; files read through symlinks, a
-    /// subdirectory refused. Each row: SCENARIO, the directory it runs from, and the name,
-    /// the directory read (`None`: built in), whether it runs over a built-in one and its
-    /// file names, or a fragment of the error.
+    /// the working directory up to the fixtures' root, refused when another user owns it,
+    /// then the built-in ones; files read through symlinks, a subdirectory refused. Each row:
+    /// SCENARIO, the directory it runs from and the user it runs as, and the name, the
+    /// source the test's header shows (paths under the root) and the file names, or a
+    /// fragment of the error.
     #[test]
     fn scenario_lookup() {
         let root =
@@ -953,6 +996,7 @@ mod tests {
             ("app/.distrohop/scenarios/example/run", run),
             ("app/.distrohop/scenarios/nested/run", run),
             ("app/.distrohop/scenarios/nested/data/x", b"x"),
+            ("app/.distrohop/scenarios/smoke_test/run", run),
             ("app/inner/.distrohop/scenarios/bar/run", run),
             ("loose/example/run", run),
             ("loose/norun/params", b"a 1\n"),
@@ -975,63 +1019,59 @@ mod tests {
             std::fs::create_dir_all(link.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(root.join(to), link).unwrap();
         }
+        let mine = std::fs::metadata(&root).unwrap().uid();
+        let other = mine + 1;
         let example: &[&str] = &["params", "run", "scenario.toml"];
         let just_run: &[&str] = &["run"];
-        let foo = Ok(("foo", Some("app/.distrohop/scenarios/foo"), false, just_run));
-        let bar = Ok((
-            "bar",
-            Some("app/inner/.distrohop/scenarios/bar"),
-            false,
-            just_run,
-        ));
+        let foo = Ok(("foo", "app/.distrohop/scenarios/foo", just_run));
+        let bar = Ok(("bar", "app/inner/.distrohop/scenarios/bar", just_run));
         let apps = root.join("app/.distrohop/scenarios");
-        type Want<'a> = Result<(&'a str, Option<&'a str>, bool, &'a [&'a str]), String>;
-        let rows: Vec<(&str, String, &str, Want)> = vec![
+        type Want<'a> = Result<(&'a str, &'a str, &'a [&'a str]), String>;
+        let rows: Vec<(&str, String, (&str, u32), Want)> = vec![
             (
                 "a built-in one, no app folder up the tree",
                 "example".into(),
-                "plain",
-                Ok(("example", None, false, example)),
+                ("plain", mine),
+                Ok(("example", "built in", example)),
             ),
             (
                 "the app's, from its repo root",
                 "foo".into(),
-                "app",
+                ("app", mine),
                 foo.clone(),
             ),
             (
                 "the app's, from a subdirectory",
                 "foo".into(),
-                "app/src/deep",
+                ("app/src/deep", mine),
                 foo.clone(),
             ),
             (
                 "the app's, over a built-in one",
                 "example".into(),
-                "app",
+                ("app", mine),
                 Ok((
                     "example",
-                    Some("app/.distrohop/scenarios/example"),
-                    true,
+                    "app/.distrohop/scenarios/example, over the built-in one",
                     just_run,
                 )),
             ),
             (
                 "the nearest app folder",
                 "bar".into(),
-                "app/inner",
+                ("app/inner", mine),
                 bar.clone(),
             ),
             (
                 "a name only in an outer app folder: the built-in one",
                 "example".into(),
-                "app/inner",
-                Ok(("example", None, false, example)),
+                ("app/inner", mine),
+                Ok(("example", "built in", example)),
             ),
             (
                 "an unknown name lists the app's and the built-in ones",
                 "nope".into(),
-                "app",
+                ("app", mine),
                 Err(format!(
                     "no scenario named \"nope\"; in {}: example, foo, linked, nested; built in: \
                      example, whisrs-dictation",
@@ -1039,72 +1079,98 @@ mod tests {
                 )),
             ),
             (
+                "a name that is not a scenario name",
+                "smoke_test".into(),
+                ("app", mine),
+                Err("\"smoke_test\" is not a scenario name".into()),
+            ),
+            (
+                "an app folder another user owns",
+                "foo".into(),
+                ("app", other),
+                Err(format!(
+                    "{} is owned by another user; to run a scenario from it on purpose, give \
+                     the path: distrohop test {}/foo",
+                    root.join("app/.distrohop").display(),
+                    apps.display()
+                )),
+            ),
+            (
+                "a path into an app folder another user owns",
+                ".distrohop/scenarios/foo".into(),
+                ("app", other),
+                foo.clone(),
+            ),
+            (
                 "a path, relative, over the app's and the built-in one",
                 "../loose/example".into(),
-                "app",
-                Ok(("example", Some("loose/example"), true, just_run)),
+                ("app", mine),
+                Ok(("example", "loose/example, over the built-in one", just_run)),
             ),
             (
                 "a path, absolute",
                 root.join("app/inner/.distrohop/scenarios/bar")
                     .display()
                     .to_string(),
-                "plain",
+                ("plain", mine),
                 bar,
             ),
             (
                 "a path with no run",
                 "../loose/norun".into(),
-                "app",
+                ("app", mine),
                 Err("has no `run` script".into()),
             ),
             (
                 "a path whose directory name is not a scenario name",
                 "../loose/Bad_Name".into(),
-                "app",
+                ("app", mine),
                 Err("\"Bad_Name\" is not a scenario name".into()),
             ),
             (
                 "a path to a file",
                 "../loose/notdir".into(),
-                "app",
+                ("app", mine),
                 Err("../loose/notdir: not a directory".into()),
+            ),
+            (
+                "a path to a file, with a trailing /",
+                "../loose/notdir/".into(),
+                ("app", mine),
+                Err("../loose/notdir/: not a directory".into()),
             ),
             (
                 "a symlinked run and data file, read through the links",
                 "linked".into(),
-                "app",
+                ("app", mine),
                 Ok((
                     "linked",
-                    Some("app/.distrohop/scenarios/linked"),
-                    false,
+                    "app/.distrohop/scenarios/linked",
                     &["data", "run"],
                 )),
             ),
             (
                 "a subdirectory in a scenario",
                 "nested".into(),
-                "app",
+                ("app", mine),
                 Err("nested/data is a directory".into()),
             ),
             (
                 "a symlinked .distrohop",
                 "foo".into(),
-                "linkapp",
-                Ok((
-                    "foo",
-                    Some("linkapp/.distrohop/scenarios/foo"),
-                    false,
-                    just_run,
-                )),
+                ("linkapp", mine),
+                Ok(("foo", "linkapp/.distrohop/scenarios/foo", just_run)),
             ),
         ];
-        for (row, scenario, start, want) in rows {
-            match (want, find(&scenario, &root.join(start))) {
-                (Ok((name, from, shadows, files)), Ok(got)) => {
+        let under_root = format!("{}/", root.display());
+        for (row, scenario, (start, uid), want) in rows {
+            match (
+                want,
+                find_from(&scenario, Some(&root.join(start)), &root, uid),
+            ) {
+                (Ok((name, source, files)), Ok(got)) => {
                     assert_eq!(got.name, name, "{row}");
-                    assert_eq!(got.from, from.map(|d| root.join(d)), "{row}");
-                    assert_eq!(got.shadows_builtin, shadows, "{row}");
+                    assert_eq!(got.source().replace(&under_root, ""), source, "{row}");
                     let names: Vec<&str> = got.files.iter().map(|(f, _)| f.as_str()).collect();
                     assert_eq!(names, files, "{row}");
                 }
