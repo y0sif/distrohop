@@ -10,6 +10,7 @@
 
 mod bootc;
 mod disk;
+mod iso;
 mod sealed;
 
 use std::time::{Duration, Instant};

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use super::sealed::{BuildDomain, QEMU_IMG, Sealed, need, run_tool};
-use super::{Backend, BaseState, Booted, human_bytes};
+use super::{Backend, BaseState, Booted, human_bytes, iso};
 use crate::desktop::{self, secs};
 use crate::libvirt::{self, BUILD_SIZE, DomainSpec, KernelBoot, Size, Spice};
 use crate::ssh::{Reply, Ssh, sh_quote};
@@ -207,52 +207,11 @@ impl<'a> Disk<'a> {
         self.base.target
     }
 
-    /// The installer ISO from the cache, downloaded first if needed, its sha256
-    /// checked once per download.
+    /// The installer ISO, in the cache ([`iso::fetch`]).
     fn fetch_iso(&self) -> Result<PathBuf> {
-        let name = self
-            .spec
-            .iso_url
-            .rsplit('/')
-            .next()
-            .context("iso_url has no file name")?;
         let dir = paths::cache_root()?.join("iso");
         fs::create_dir_all(&dir)?;
-        let iso = dir.join(name);
-        if !iso.exists() {
-            need(&["curl"])?;
-            let part = dir.join(format!("{name}.part"));
-            self.base.log(&format!("downloading {}", self.spec.iso_url));
-            let status = interrupt::wait(&mut interrupt::spawn(
-                Command::new("curl")
-                    .args(["-fL", "--retry", "3", "-C", "-", "-o"])
-                    .arg(&part)
-                    .arg(&self.spec.iso_url),
-            )?)?;
-            if !status.success() {
-                bail!("downloading {} failed", self.spec.iso_url);
-            }
-            fs::rename(&part, &iso)?;
-        }
-        let ok = dir.join(format!("{name}.sha256-ok"));
-        let checked = match (fs::metadata(&ok), fs::metadata(&iso)) {
-            (Ok(m), Ok(i)) => m.modified()? >= i.modified()?,
-            _ => false,
-        };
-        if !checked {
-            self.base
-                .log(&format!("checking the sha256 of {}", iso.display()));
-            let got = sha256(&iso)?;
-            if !got.eq_ignore_ascii_case(&self.spec.iso_sha256) {
-                bail!(
-                    "{} has sha256 {got}, targets.toml says {}; delete it to download it again",
-                    iso.display(),
-                    self.spec.iso_sha256
-                );
-            }
-            fs::write(&ok, format!("{got}  {name}\n"))?;
-        }
-        Ok(iso)
+        iso::fetch(self.spec, &dir, &|msg| self.base.log(msg))
     }
 
     /// The install seed: the recipe's files with their placeholders filled, on a
@@ -824,21 +783,6 @@ fn password_hash(password: &str) -> Result<String> {
         bail!("openssl passwd failed");
     }
     Ok(String::from_utf8(out.stdout)?.trim().to_string())
-}
-
-fn sha256(path: &Path) -> Result<String> {
-    let out = Command::new("sha256sum")
-        .arg(path)
-        .output()
-        .context("running sha256sum")?;
-    if !out.status.success() {
-        bail!("sha256sum {} failed", path.display());
-    }
-    String::from_utf8(out.stdout)?
-        .split_whitespace()
-        .next()
-        .map(String::from)
-        .context("no sha256sum output")
 }
 
 #[cfg(test)]

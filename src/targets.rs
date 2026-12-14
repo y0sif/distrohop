@@ -124,6 +124,8 @@ pub struct DiskSpec {
     pub installer: Installer,
     pub iso_url: String,
     pub iso_sha256: String,
+    /// The distro's pointer to its current ISO, used when `iso_url` is gone.
+    pub iso_latest: Option<String>,
     pub recipe: String,
     #[serde(default = "default_disk_gib")]
     pub disk_gib: u32,
@@ -459,6 +461,16 @@ fn validate_disk(d: &DiskSpec) -> Result<()> {
     if d.iso_sha256.len() != 64 || !d.iso_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("iso_sha256 must be 64 hex digits");
     }
+    if let Some(latest) = &d.iso_latest {
+        let path = latest
+            .strip_prefix("https://")
+            .and_then(|r| r.split_once('/'));
+        if !path.is_some_and(|(host, file)| {
+            !host.is_empty() && !file.is_empty() && !file.ends_with('/')
+        }) {
+            bail!("iso_latest must be an https URL ending in a file name");
+        }
+    }
     if !is_id(&d.recipe) {
         bail!("recipe must name a directory under recipes/ ([a-z0-9-])");
     }
@@ -605,6 +617,14 @@ layers = ["arch", "sway", "testkit"]
                 "iso url without a file name",
                 UBUNTU.replace("https://example.org/u.iso", "https://example.org/"),
                 Some("iso_url"),
+            ),
+            (
+                "latest pointer not over https",
+                UBUNTU.replace(
+                    "recipe = ",
+                    "iso_latest = \"http://example.org/latest.txt\"\nrecipe = ",
+                ),
+                Some("iso_latest must be an https URL"),
             ),
             (
                 "bootc layer that is not a directory name",
