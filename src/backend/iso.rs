@@ -2,15 +2,16 @@
 //!
 //! The ISO targets.toml pins (`iso_url`, `iso_sha256`) comes first, and its sha256 must
 //! match exactly. Some distros prune old ISOs (Gentoo keeps its weekly builds a few
-//! weeks): when the pinned URL answers with an HTTP error and the target names
-//! `iso_latest`, the distro's pointer to its current ISO, that ISO is used instead,
-//! checked against the sha256 the distro publishes next to it (`<iso>.sha256`). Both
-//! files and the ISO come over https only, from the pointer's own directory. The build
-//! log says which ISO and which checksum were used.
+//! weeks): when the pinned URL answers that the file is gone (HTTP 404 or 410; any other
+//! failure stops the build) and the target names `iso_latest`, the distro's pointer to its
+//! current ISO, that ISO is used instead, checked against the sha256 the distro publishes
+//! next to it (`<iso>.sha256`). Both files and the ISO come over https only, from the
+//! pointer's own directory. The build log says which ISO and which checksum were used.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
@@ -21,8 +22,22 @@ use crate::targets::DiskSpec;
 /// curl's exit code when the server answered with an HTTP error (`-f`), such as 404.
 const CURL_HTTP_ERROR: i32 = 22;
 
+/// The HTTP statuses that say a file is gone for good, not just unavailable now.
+const GONE: [&str; 2] = ["404", "410"];
+
 /// curl's options that refuse anything but https, on redirects too.
 const HTTPS_ONLY: [&str; 4] = ["--proto", "=https", "--proto-redir", "=https"];
+
+/// curl's options that fail a stalled transfer: no connection in 30 s, or under 1 KB/s
+/// for 60 s.
+const STALL_LIMITS: [&str; 6] = [
+    "--connect-timeout",
+    "30",
+    "--speed-limit",
+    "1024",
+    "--speed-time",
+    "60",
+];
 
 /// The installer ISO in `dir`, downloaded first if needed; `log` gets each step.
 pub fn fetch(spec: &DiskSpec, dir: &Path, log: &dyn Fn(&str)) -> Result<PathBuf> {
@@ -37,7 +52,10 @@ pub fn fetch(spec: &DiskSpec, dir: &Path, log: &dyn Fn(&str)) -> Result<PathBuf>
         return Ok(iso);
     }
     let Some(pointer) = &spec.iso_latest else {
-        bail!("downloading {} failed", spec.iso_url);
+        bail!(
+            "downloading {} failed: the server says it is gone",
+            spec.iso_url
+        );
     };
     log(&format!(
         "{} is gone; looking up the ISO {pointer} names",
@@ -56,7 +74,7 @@ pub fn fetch(spec: &DiskSpec, dir: &Path, log: &dyn Fn(&str)) -> Result<PathBuf>
         published_sha256(&get_text(&sums)?, latest).with_context(|| format!("reading {sums}"))?;
     let iso = dir.join(latest);
     if !iso.exists() && !download(&url, dir, latest, &HTTPS_ONLY, log)? {
-        bail!("downloading {url} failed");
+        bail!("downloading {url} failed: the server says it is gone");
     }
     check(&iso, &want, &sums, log)?;
     log(&format!(
@@ -74,7 +92,7 @@ fn file_name(url: &str) -> Result<&str> {
 }
 
 /// Downloads `url` to `dir/name` through a `.part` file curl resumes; false when the
-/// server answered with an HTTP error.
+/// server says the file is gone ([`GONE`]). Any other failure is an error.
 fn download(
     url: &str,
     dir: &Path,
@@ -85,22 +103,32 @@ fn download(
     need(&["curl"])?;
     let part = dir.join(format!("{name}.part"));
     log(&format!("downloading {url}"));
-    let status = interrupt::wait(&mut interrupt::spawn(
+    let mut curl = interrupt::spawn(
         Command::new("curl")
-            .args(["-fL", "--retry", "3", "-C", "-"])
+            .args(["-fL", "--retry", "3", "-C", "-", "-w", "%{http_code}\n"])
+            .args(STALL_LIMITS)
             .args(curl_opts)
             .arg("-o")
             .arg(&part)
-            .arg(url),
-    )?)?;
-    if status.code() == Some(CURL_HTTP_ERROR) {
-        return Ok(false);
+            .arg(url)
+            .stdout(Stdio::piped()),
+    )?;
+    let status = interrupt::wait(&mut curl)?;
+    if status.success() {
+        fs::rename(&part, dir.join(name))?;
+        return Ok(true);
     }
-    if !status.success() {
-        bail!("downloading {url} failed");
+    let mut out = String::new();
+    curl.stdout
+        .take()
+        .context("curl's output")?
+        .read_to_string(&mut out)?;
+    let http = out.lines().last().unwrap_or_default();
+    match status.code() {
+        Some(CURL_HTTP_ERROR) if GONE.contains(&http) => Ok(false),
+        Some(CURL_HTTP_ERROR) => bail!("downloading {url} failed: the server answered HTTP {http}"),
+        _ => bail!("downloading {url} failed: curl {status}"),
     }
-    fs::rename(&part, dir.join(name))?;
-    Ok(true)
 }
 
 /// Checks `iso` against `want` (which `source` gives) once per download: a `.sha256-ok`
@@ -158,6 +186,7 @@ fn get_text(url: &str) -> Result<String> {
     let out = interrupt::output(
         Command::new("curl")
             .args(["-fsSL", "--retry", "3", "--max-filesize", "1048576"])
+            .args(STALL_LIMITS)
             .args(HTTPS_ONLY)
             .arg(url),
         None,
@@ -245,7 +274,12 @@ fn published_sha256(text: &str, file: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
     use super::*;
+    use crate::targets::Installer;
 
     const POINTER: &str =
         "https://distfiles.gentoo.org/releases/amd64/autobuilds/latest-install-amd64-minimal.txt";
@@ -282,7 +316,7 @@ iQFPBAEBCAA5FiEEU05CCatJ7uHBnZYWLERpXbn2BD0FAmsVousbFIAAAAAABAAO
     #[test]
     fn latest_pointer_names_an_iso_next_to_it() {
         let dir = "https://distfiles.gentoo.org/releases/amd64/autobuilds/";
-        let rows: [(&str, &str, Result<String, &str>); 6] = [
+        let rows: [(&str, &str, Result<String, &str>); 7] = [
             (
                 "clearsigned, as Gentoo publishes it",
                 GENTOO_LATEST,
@@ -309,6 +343,11 @@ iQFPBAEBCAA5FiEEU05CCatJ7uHBnZYWLERpXbn2BD0FAmsVousbFIAAAAAABAAO
             (
                 "a URL",
                 "https://elsewhere.example/install.iso 10\n",
+                Err("not a relative path"),
+            ),
+            (
+                "an escaped path out of it",
+                "%2e%2e/x86/install.iso 10\n",
                 Err("not a relative path"),
             ),
         ];
@@ -373,25 +412,133 @@ iQFPBAEBCAA5FiEEU05CCatJ7uHBnZYWLERpXbn2BD0FAmsVousbFIAAAAAABAAO
         }
     }
 
-    /// Each row checks the same file in turn: the sha256 in force must match, and a check
-    /// passed against another sha256 does not count.
+    /// Each row writes its files into the same directory in turn, then fetches its pinned
+    /// URL and sha256, with a pointer set that never answers. A row wants the ISO or an
+    /// error fragment, and the build log's steps: the pinned ISO must match the sha256 in
+    /// force (a check passed against another one does not count), and only a pinned URL
+    /// that is gone tries the pointer.
     #[test]
-    fn iso_check_needs_the_sha256_in_force() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-scratch/iso-check");
+    fn fetch_checks_the_pinned_iso_and_falls_back_only_when_gone() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-scratch/iso-fetch");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let iso = dir.join("x.iso");
-        fs::write(&iso, "distrohop\n").unwrap();
         let right = "c0ecd44b6e5c2a957f222a2e0b71e4d1ffdde9c1b77d0309a20bd96bbec6939a";
         let other = "24259e1f329bdd9d6d2efd0dd342bbedfc7b0810c793887196910f7c16ed4322";
-        let rows = [
-            ("first check, right sha256", right, true),
-            ("checked before, now another sha256", other, false),
-            ("checked before, the same sha256", right, true),
+        let marker = format!("{right}  x.iso\n");
+        let missing = format!("file://{}/y.iso", dir.display());
+        let http = status_server();
+        let answers = |status| format!("{http}/{status}/y.iso");
+        let (forbidden, not_found, removed) = (answers(403), answers(404), answers(410));
+        let pointer = "https://127.0.0.1:1/latest.txt";
+        let cached = "file:///nowhere/x.iso";
+        let iso = Ok("x.iso");
+        let fallback = Err("fetching https://127.0.0.1:1/latest.txt failed");
+        // (row, files written first, pinned URL, its sha256, the ISO or an error, log steps)
+        type Row<'a> = (
+            &'a str,
+            &'a [(&'a str, &'a str)],
+            &'a str,
+            &'a str,
+            Result<&'a str, &'a str>,
+            &'a str,
+        );
+        let rows: [Row; 7] = [
+            (
+                "first check, right sha256",
+                &[("x.iso", "distrohop\n")],
+                cached,
+                right,
+                iso,
+                "checking, installer",
+            ),
+            (
+                "checked before, now another sha256",
+                &[],
+                cached,
+                other,
+                Err("has sha256"),
+                "checking",
+            ),
+            (
+                "checked before, the same sha256, the bytes changed",
+                &[("x.iso", "changed\n"), ("x.iso.sha256-ok", &marker)],
+                cached,
+                right,
+                iso,
+                "installer",
+            ),
+            (
+                "a missing file:// URL",
+                &[],
+                &missing,
+                right,
+                Err("y.iso failed: curl exit"),
+                "downloading",
+            ),
+            (
+                "HTTP 403",
+                &[],
+                &forbidden,
+                right,
+                Err("y.iso failed: the server answered HTTP 403"),
+                "downloading",
+            ),
+            (
+                "HTTP 404",
+                &[],
+                &not_found,
+                right,
+                fallback,
+                "downloading, is gone",
+            ),
+            (
+                "HTTP 410",
+                &[],
+                &removed,
+                right,
+                fallback,
+                "downloading, is gone",
+            ),
         ];
-        for (row, want, pass) in rows {
-            let got = check(&iso, want, "the row", &|_| {});
-            assert_eq!(got.is_ok(), pass, "{row}: {got:?}");
+        for (row, files, url, sha256, want, steps) in rows {
+            for (name, text) in files {
+                fs::write(dir.join(name), text).unwrap();
+            }
+            let spec = DiskSpec {
+                installer: Installer::GentooLivecd,
+                iso_url: url.into(),
+                iso_sha256: sha256.into(),
+                iso_latest: Some(pointer.into()),
+                recipe: String::new(),
+                disk_gib: 30,
+                swap_gib: None,
+            };
+            let log = RefCell::new(Vec::new());
+            let got = fetch(&spec, &dir, &|msg| {
+                let step = ["downloading", "is gone", "checking", "installer"]
+                    .into_iter()
+                    .find(|s| msg.contains(s));
+                log.borrow_mut().extend(step);
+            });
+            assert_eq!(log.borrow().join(", "), steps, "{row}: the log's steps");
+            assert_row(row, want.map(|name| dir.join(name)), got);
         }
+    }
+
+    /// A local HTTP server that answers `GET /<status>/...` with that status; its URL.
+    fn status_server() -> String {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut conn in server.incoming().map_while(Result::ok) {
+                let mut lines = BufReader::new(&conn).lines().map_while(Result::ok);
+                let status = lines.next().unwrap_or_default();
+                let status = status.split('/').nth(1).unwrap_or("500").to_string();
+                lines.take_while(|l| !l.is_empty()).for_each(drop);
+                let head = format!("HTTP/1.1 {status} -\r\nContent-Length: 0\r\n\r\n");
+                let _ = conn.write_all(head.as_bytes());
+            }
+        });
+        url
     }
 }

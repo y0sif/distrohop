@@ -17,7 +17,7 @@
 #   iso_latest       optional, for a distro that prunes old ISOs: its https pointer to the
 #                    current ISO (Gentoo's latest-*.txt), used when iso_url is gone and
 #                    checked against the <iso>.sha256 the distro publishes next to it
-#   recipe          directory under recipes/ with the install config
+#   recipe           directory under recipes/ with the install config
 #   disk_gib         virtual size of the base disk (default 30)
 #   swap_gib         size of the swap partition, for a recipe that makes one (nixos-gnome)
 #

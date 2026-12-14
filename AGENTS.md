@@ -10,6 +10,7 @@ One Rust binary. It shells out to `podman`, `bcvk`, `virsh`, `passt`, `qemu-img`
 
 ## Build and check
 
+The gate, which CI (`.github/workflows/ci.yml`) runs on every pull request and push to main:
 ```sh
 cargo build
 cargo test
