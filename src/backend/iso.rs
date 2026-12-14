@@ -15,7 +15,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
-use super::sealed::need;
+use super::sealed::on_path;
 use crate::interrupt;
 use crate::targets::DiskSpec;
 
@@ -28,8 +28,12 @@ const GONE: [&str; 2] = ["404", "410"];
 /// curl's options that refuse anything but https, on redirects too.
 const HTTPS_ONLY: [&str; 4] = ["--proto", "=https", "--proto-redir", "=https"];
 
-/// curl's options that fail a stalled transfer: no connection in 30 s, or under 1 KB/s
-/// for 60 s.
+/// curl's limit on connecting: 30 s.
+const CONNECT_LIMIT: [&str; 2] = ["--connect-timeout", "30"];
+
+/// curl's options that fail a stalled small transfer: no connection in 30 s, or under
+/// 1 KB/s for 60 s. Not for the ISO: curl's retry after a stall restarts a first download
+/// from byte 0, so a stalled ISO download waits on TCP and a rerun resumes the `.part`.
 const STALL_LIMITS: [&str; 6] = [
     "--connect-timeout",
     "30",
@@ -100,13 +104,13 @@ fn download(
     curl_opts: &[&str],
     log: &dyn Fn(&str),
 ) -> Result<bool> {
-    need(&["curl"])?;
+    on_path(&["curl"])?;
     let part = dir.join(format!("{name}.part"));
     log(&format!("downloading {url}"));
     let mut curl = interrupt::spawn(
         Command::new("curl")
             .args(["-fL", "--retry", "3", "-C", "-", "-w", "%{http_code}\n"])
-            .args(STALL_LIMITS)
+            .args(CONNECT_LIMIT)
             .args(curl_opts)
             .arg("-o")
             .arg(&part)
@@ -182,7 +186,7 @@ fn sha256(path: &Path) -> Result<String> {
 
 /// A small text file (a pointer or a checksum file), over https only.
 fn get_text(url: &str) -> Result<String> {
-    need(&["curl"])?;
+    on_path(&["curl"])?;
     let out = interrupt::output(
         Command::new("curl")
             .args(["-fsSL", "--retry", "3", "--max-filesize", "1048576"])

@@ -426,6 +426,15 @@ pub fn run_tool(cmd: &mut Command) -> Result<()> {
 
 /// Fails unless each tool is on PATH, and the system's qemu-img is installed.
 pub fn need(tools: &[&str]) -> Result<()> {
+    on_path(tools)?;
+    if !Path::new(QEMU_IMG).exists() {
+        bail!("{QEMU_IMG} is missing (qemu-img)");
+    }
+    Ok(())
+}
+
+/// Fails unless each tool is on PATH.
+pub fn on_path(tools: &[&str]) -> Result<()> {
     for tool in tools {
         let found = std::env::var_os("PATH")
             .map(|path| std::env::split_paths(&path).any(|dir| dir.join(tool).is_file()))
@@ -433,9 +442,6 @@ pub fn need(tools: &[&str]) -> Result<()> {
         if !found {
             bail!("{tool} is not installed (not on PATH)");
         }
-    }
-    if !Path::new(QEMU_IMG).exists() {
-        bail!("{QEMU_IMG} is missing (qemu-img)");
     }
     Ok(())
 }
