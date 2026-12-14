@@ -146,7 +146,7 @@ impl<'a> Sealed<'a> {
         }
     }
 
-    /// Shell that defines `S`, which runs a command as root with the test user's sudo.
+    /// Shell that defines `S`, which runs a command as root with the guest user's sudo.
     pub fn sudo_prelude(&self) -> String {
         crate::ssh::sudo_prelude(&self.target.password)
     }

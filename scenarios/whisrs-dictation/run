@@ -32,7 +32,7 @@ backend=$DISTROHOP_PARAM_BACKEND
 relogin=$DISTROHOP_PARAM_RELOGIN
 # With --local: the build to install, done before this target booted.
 build=${DISTROHOP_LOCAL_BUILD-}
-# Where the build goes in the guest, under the test user's home.
+# Where the build goes in the guest, under the guest user's home.
 guest_local=.cache/distrohop-local
 # The build's tag, after every reason of a --local run.
 note=
@@ -123,7 +123,7 @@ await_sudo() {
   while [ $((SECONDS - t0)) -le "$secs" ]; do
     if sudo_asks; then
       asked=$((asked + 1))
-      [ "$asked" -le 2 ] || fail "sudo refused the test user's password"
+      [ "$asked" -le 2 ] || fail "sudo refused the guest user's password"
       screen sudo
       type_in "$DISTROHOP_PASSWORD"
       keys Enter
@@ -184,7 +184,8 @@ if [ "$DISTROHOP_DISTRO" = nixos ]; then
   type_in "$nixline && whisrs setup"
   keys Enter
   t_nix=$SECONDS
-  await 2700 "setup 1/12" "experimental Nix feature" "error:"
+  # 40 min, inside scenario.toml's run_limit with the steps after it.
+  await 2400 "setup 1/12" "experimental Nix feature" "error:"
   if [ "$got" = "experimental Nix feature" ]; then
     screen nix-experimental
     say "Nix: the nix command and flakes are off; again with --extra-experimental-features"
@@ -196,7 +197,7 @@ if [ "$DISTROHOP_DISTRO" = nixos ]; then
       shows "experimental Nix feature" || break
       sleep 0.2
     done
-    await 2700 "setup 1/12" "error:"
+    await 2400 "setup 1/12" "error:"
   fi
   [ "$got" = "setup 1/12" ] || { screen installer; fail "nix profile install: \"$got\" (the screen is in $last_screen)"; }
   say "nix profile install and whisrs setup's first screen after $((SECONDS - t_nix)) s"

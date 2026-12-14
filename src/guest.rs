@@ -1,5 +1,5 @@
 //! What a scenario drives a running target with, besides `ssh`, `shot`, `stop` and
-//! `run`: commands in the test user's graphical session, an interactive
+//! `run`: commands in the guest user's graphical session, an interactive
 //! terminal, a terminal window on the guest's screen, a fake microphone, and key
 //! presses. Each is a subcommand, so a scenario is a plain script.
 //!
@@ -21,7 +21,7 @@ use crate::libvirt;
 use crate::ssh::{Ssh, sh_quote};
 use crate::targets::Target;
 
-/// Runs `line` (a shell command line, as `ssh` takes one) in the test user's
+/// Runs `line` (a shell command line, as `ssh` takes one) in the guest user's
 /// graphical session, replacing this process: its output and exit code are the
 /// command's.
 pub fn session(t: &Target, ssh: &Ssh, line: &[String]) -> anyhow::Error {
@@ -240,7 +240,7 @@ impl Tty {
             .unwrap_or(false)
     }
 
-    /// Starts the terminal: a shell in the test user's graphical session, with
+    /// Starts the terminal: a shell in the guest user's graphical session, with
     /// TERM=xterm-256color, `cols` x `rows`. `log` gets everything the terminal
     /// shows, escapes included. Returns once the guest shell is about to start.
     pub fn start(

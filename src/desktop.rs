@@ -1,6 +1,6 @@
 //! When is a target's desktop up, and the per-run session settings.
 //!
-//! A desktop counts as up when the test user has a logind session of the
+//! A desktop counts as up when the guest user has a logind session of the
 //! target's type (wayland or x11), the desktop's main process runs as that user,
 //! and the desktop's own check answers (GNOME: Shell's version on D-Bus; Sway: an
 //! active output on its IPC socket). A desktop answers before it draws (GNOME by
@@ -21,7 +21,7 @@ use crate::targets::Target;
 
 pub struct Desktop {
     pub name: &'static str,
-    /// The session's main process, run by the test user.
+    /// The session's main process, run by the guest user.
     pub process: &'static str,
     /// Shell run once the process is up: exits non-zero until the desktop answers,
     /// and sets `detail` for the report.
@@ -135,7 +135,7 @@ pub fn lookup(name: &str) -> Result<&'static Desktop> {
         .with_context(|| format!("no readiness check for desktop {name:?} yet"))
 }
 
-/// Shell that gives what follows it the test user's graphical session, as a
+/// Shell that gives what follows it the guest user's graphical session, as a
 /// terminal opened in that session has it: the environment the session's systemd
 /// user manager holds (WAYLAND_DISPLAY or DISPLAY, D-Bus, XDG_CURRENT_DESKTOP,
 /// SWAYSOCK on Sway; desktops put it there for the apps and services they start),

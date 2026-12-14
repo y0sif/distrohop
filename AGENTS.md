@@ -58,7 +58,7 @@ cargo fmt --check
   bootc first boot sets it. Arch layers upgrade with `pacman -Syu --ignore linux`: Bootcrew built
   the initramfs for the base image's kernel.
 - Ubuntu disk recipe: boot the base once before sealing (cloud-init installs snaps on first
-  boot), disable systemd-networkd, mark gnome-initial-setup done for the test user.
+  boot), disable systemd-networkd, mark gnome-initial-setup done for the guest user.
 - Ubuntu recipe: no updater runs at boot; how, in `recipes/ubuntu-gnome/user-data.in`.
 - Mint recipe: no updater runs at boot; how, in `recipes/mint-cinnamon/late.sh.in`.
 - Mint boots `degraded`: stock `casper-md5check.service` fails every boot; leave it.

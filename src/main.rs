@@ -85,15 +85,6 @@ enum Cmd {
         #[command(flatten)]
         set: SetArgs,
     },
-    /// ssh into a running target as its test user, or run a command there
-    Ssh {
-        target: String,
-        /// Command to run instead of a login shell
-        #[arg(last = true)]
-        command: Vec<String>,
-    },
-    /// Save a screenshot of a running target as PNG
-    Shot { target: String, file: PathBuf },
     /// Run a scenario on each target in turn, on a test VM of its own: reset, run, judge, stop
     Test {
         /// A scenario under scenarios/
@@ -118,7 +109,16 @@ enum Cmd {
         #[command(flatten)]
         set: SetArgs,
     },
-    /// Run a command in the test user's graphical session of a running target
+    /// ssh into a running target as its guest user, or run a command there
+    Ssh {
+        target: String,
+        /// Command to run instead of a login shell
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// Save a screenshot of a running target as PNG
+    Shot { target: String, file: PathBuf },
+    /// Run a command in the guest user's graphical session of a running target
     Session {
         target: String,
         /// The command line, as `ssh` takes one

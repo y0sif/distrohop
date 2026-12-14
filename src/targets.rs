@@ -86,6 +86,10 @@ const EMBEDDED_SCENARIOS: &[(&str, &[u8])] = &[
         include_bytes!("../scenarios/whisrs-dictation/params"),
     ),
     (
+        "scenarios/whisrs-dictation/scenario.toml",
+        include_bytes!("../scenarios/whisrs-dictation/scenario.toml"),
+    ),
+    (
         "scenarios/whisrs-dictation/verdict",
         include_bytes!("../scenarios/whisrs-dictation/verdict"),
     ),
@@ -159,6 +163,8 @@ pub struct DiskSpec {
     pub recipe: String,
     #[serde(default = "default_disk_gib")]
     pub disk_gib: u32,
+    /// The swap partition a recipe makes (`@SWAP_GIB@`).
+    pub swap_gib: Option<u32>,
 }
 
 fn default_disk_gib() -> u32 {
@@ -510,7 +516,14 @@ fn validate_disk(d: &DiskSpec) -> Result<()> {
     if !is_id(&d.recipe) {
         bail!("recipe must name a directory under recipes/ ([a-z0-9-])");
     }
-    check_disk_gib(d.disk_gib)
+    check_disk_gib(d.disk_gib)?;
+    let most = d.disk_gib / 2;
+    match d.swap_gib {
+        Some(s) if s == 0 || s > most => {
+            bail!("swap_gib {s} is outside 1..={most}: half of disk_gib at most")
+        }
+        _ => Ok(()),
+    }
 }
 
 fn validate_bootc(b: &BootcSpec) -> Result<()> {
@@ -669,6 +682,16 @@ layers = ["arch", "sway", "testkit"]
                 "disk backend with a disk too large",
                 format!("{UBUNTU}disk_gib = 900\n"),
                 Some("disk_gib 900"),
+            ),
+            (
+                "swap over half the disk",
+                format!("{UBUNTU}swap_gib = 16\n"),
+                Some("swap_gib 16 is outside 1..=15"),
+            ),
+            (
+                "no swap",
+                format!("{UBUNTU}swap_gib = 0\n"),
+                Some("swap_gib 0 is outside 1..=15"),
             ),
         ];
         for (row, text, want_err) in rows {

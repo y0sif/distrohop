@@ -1,0 +1,10 @@
+# What whisrs-dictation asks of `distrohop test` (the contract: src/scenario.rs).
+
+# whisrs types through uinput in the guest: a guest input device that reaches the host fails it.
+host_input = "fail"
+# The longest target is NixOS: `nix profile install` builds whisrs from source in the guest
+# (25 to 27 min), then setup, nixos-rebuild and the dictation; 26 to 29 min in all. 45 gives
+# that half again and leaves the slot to the next target when a build stalls.
+run_limit = 45
+# A cold --local build, the builder image included, takes about 20 min; a cached one 2.
+local_build_limit = 30

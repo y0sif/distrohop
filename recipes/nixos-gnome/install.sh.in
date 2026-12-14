@@ -2,12 +2,11 @@
 # distrohop's unattended NixOS install, run as root (`sudo -i`) in the minimal ISO's live
 # system from the DISTROHOP seed CD: `distrohop build` types the command on the live
 # system's serial console, where the ISO logs the nixos user in. Output on that console.
-# The NixOS manual's UEFI install: GPT with an ext4 root, an 8 GB swap partition (a Rust
-# build from source, whisrs's Nix install, does not fit in the VM's 4 GiB without it) and a
-# 512 MB ESP, nixos-generate-config, the recipe's configuration.nix, nixos-install from the
-# ISO's own nixos channel (its packages from cache.nixos.org). Prints DISTROHOP-LATE-START
-# once its checks pass (`distrohop build` fails when that does not show soon after typing),
-# then DISTROHOP-LATE-END and powers off when it all went through.
+# The NixOS manual's UEFI install: GPT with an ext4 root, a swap partition (the target's
+# swap_gib) and a 512 MB ESP, nixos-generate-config, the recipe's configuration.nix,
+# nixos-install from the ISO's own nixos channel (its packages from cache.nixos.org). Prints
+# DISTROHOP-LATE-START once its checks pass (`distrohop build` fails when that does not show
+# soon after typing), then DISTROHOP-LATE-END and powers off when it all went through.
 set -Eeuo pipefail
 trap 'echo "DISTROHOP-NIXOS-""FAILED at line $LINENO"; exit 1' ERR
 export PS4='+ $(date -u +%T) '
@@ -45,8 +44,8 @@ getent hosts cache.nixos.org
 # Partitioning, formatting and swap, the manual's UEFI (GPT) steps; nixos-generate-config
 # records the swap that is on.
 parted -s "$disk" -- mklabel gpt
-parted -s "$disk" -- mkpart root ext4 512MB -8GB
-parted -s "$disk" -- mkpart swap linux-swap -8GB 100%
+parted -s "$disk" -- mkpart root ext4 512MB -@SWAP_GIB@GiB
+parted -s "$disk" -- mkpart swap linux-swap -@SWAP_GIB@GiB 100%
 parted -s "$disk" -- mkpart ESP fat32 1MB 512MB
 parted -s "$disk" -- set 3 esp on
 udevadm settle

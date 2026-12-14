@@ -41,7 +41,7 @@ in_target chown -R @USER@:@USER@ /home/@USER@/.ssh
 in_target usermod -p '@PASSWORD_HASH@' @USER@
 set -x
 
-# LightDM logs the test user in. Ubiquity writes this for passwd/auto-login; written
+# LightDM logs the guest user in. Ubiquity writes this for passwd/auto-login; written
 # here only when it did not.
 if ! grep -rqs '^autologin-user=@USER@$' /target/etc/lightdm/; then
   install -d /target/etc/lightdm/lightdm.conf.d
@@ -64,7 +64,7 @@ done
 printf 'APT::Periodic::Update-Package-Lists "0";\nAPT::Periodic::Unattended-Upgrade "0";\n' \
   > /target/etc/apt/apt.conf.d/20auto-upgrades
 # Update Manager starts with the session: it refreshes the package lists and
-# shows its icon and notifications. Off for the test user, as Startup
+# shows its icon and notifications. Off for the guest user, as Startup
 # Applications turns it off (cinnamon-session skips a user copy that is not a
 # whole entry, so a bare Hidden=true does nothing).
 install -d /target/home/@USER@/.config/autostart

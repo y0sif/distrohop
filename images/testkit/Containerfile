@@ -1,32 +1,30 @@
 # The test kit: what every target needs for app testing, nothing app-specific. The
-# test user logs in to Sway on its own, a terminal is on screen, audio works without
-# a sound card, and uinput is loaded. distrohop passes the user, password and ssh key
-# from targets.toml.
+# guest user logs in to Sway on its own, and audio works without a sound card. distrohop
+# passes the user, password and ssh key from targets.toml.
 #
 # The guest keeps no X11 keymap in localed (`localectl` shows X11 Layout (unset)), as
 # many minimal installs do; apps that read the layout from localed must cope with it.
 ARG BASE
 FROM ${BASE}
 
-# foot is the terminal Sway opens. PipeWire with its PulseAudio and ALSA ends (and
-# pactl) runs with or without a sound card, so a test can add a virtual microphone.
+# foot is the terminal of Sway's default config and of `distrohop window`. PipeWire with
+# its PulseAudio and ALSA ends (and pactl) runs with or without a sound card, so a test can
+# add a virtual microphone.
 RUN --mount=type=tmpfs,dst=/tmp \
     --mount=type=tmpfs,dst=/usr/lib/sysimage/cache/pacman/pkg \
     pacman -Syu --noconfirm --needed --ignore linux \
       foot alsa-lib pipewire pipewire-pulse pipewire-alsa wireplumber libpulse && \
     rm -rf /usr/lib/sysimage/log/* /var/log/* /var/cache/*
 
-RUN printf 'uinput\n' > /usr/lib/modules-load.d/uinput.conf
-
 ARG TEST_USER
 ARG TEST_PASSWORD
 ARG TEST_SSH_KEY
 
-# The test user, in wheel only. Declared in sysusers.d and written to /etc/passwd and
+# The guest user, in wheel only. Declared in sysusers.d and written to /etc/passwd and
 # /etc/shadow at build time; its home on /var gets the skeleton files `useradd -m`
 # copies, and tmpfiles.d makes it should /var start empty.
 RUN test -n "$TEST_USER" && test -n "$TEST_PASSWORD" && \
-    printf 'u %s 1000 "Test user" /var/home/%s /bin/bash\nm %s wheel\n' \
+    printf 'u %s 1000 "Guest user" /var/home/%s /bin/bash\nm %s wheel\n' \
       "$TEST_USER" "$TEST_USER" "$TEST_USER" > /usr/lib/sysusers.d/50-distrohop-user.conf && \
     systemd-sysusers && \
     printf '%s:%s\n' "$TEST_USER" "$TEST_PASSWORD" | chpasswd && \
@@ -38,7 +36,7 @@ RUN test -n "$TEST_USER" && test -n "$TEST_PASSWORD" && \
     chmod 0700 "/var/home/$TEST_USER"
 
 # distrohop logs in over ssh with the target's own key, kept in read-only /usr and
-# accepted for the test user only.
+# accepted for the guest user only.
 RUN test -n "$TEST_SSH_KEY" && \
     install -d /usr/lib/distrohop/ssh && \
     printf '%s\n' "$TEST_SSH_KEY" > "/usr/lib/distrohop/ssh/$TEST_USER.keys" && \
@@ -46,7 +44,7 @@ RUN test -n "$TEST_SSH_KEY" && \
     printf 'AuthorizedKeysFile .ssh/authorized_keys /usr/lib/distrohop/ssh/%%u.keys\n' \
       > /etc/ssh/sshd_config.d/50-distrohop.conf
 
-# greetd logs the test user in to Sway at boot; agreety is the fallback greeter.
+# greetd logs the guest user in to Sway at boot; agreety is the fallback greeter.
 # The VM's virtio GPU has no 3D: pixman renders, with a software cursor.
 RUN printf '%s\n' \
       '[terminal]' \
@@ -59,7 +57,6 @@ RUN printf '%s\n' \
       '[initial_session]' \
       'command = "env WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1 sway"' \
       "user = \"$TEST_USER\"" \
-      > /etc/greetd/config.toml && \
-    printf 'exec foot\n' > /etc/sway/config.d/90-distrohop.conf
+      > /etc/greetd/config.toml
 
 RUN bootc container lint --no-truncate

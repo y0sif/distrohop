@@ -27,18 +27,15 @@ use crate::config::{self, Config, Host, Settings, Use};
 use crate::guest::Tty;
 use crate::image;
 use crate::libvirt;
-use crate::scenario::{self, Outcome};
+use crate::scenario::{self, Asks, Outcome};
 use crate::targets::{Catalog, Instance, Target};
 use crate::{interrupt, onevm, paths};
 
-/// How long a scenario may run on one target: whisrs-dictation on NixOS builds whisrs
-/// from source in the guest (its documented Nix install), about 25 min of it.
-const SCENARIO_LIMIT: Duration = Duration::from_secs(60 * 60);
-/// `--local`'s build: a cold whisrs build, builder image included, took 20 min; a
-/// stalled download must not hold the VM slot forever.
-const LOCAL_BUILD_LIMIT: Duration = Duration::from_secs(60 * 60);
-
 const HOST_INPUT: &str = "/proc/bus/input/devices";
+
+fn minutes(m: u64) -> Duration {
+    Duration::from_secs(m * 60)
+}
 
 pub struct TestArgs<'a> {
     pub scenario: &'a str,
@@ -68,12 +65,24 @@ struct Row {
 /// Runs the test; `Ok(false)` when a target failed.
 pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
     let files = catalog.scenario_files(a.scenario)?;
-    let declared = match files.iter().find(|(f, _)| f == "params") {
-        Some((_, bytes)) => scenario::parse_params(&String::from_utf8_lossy(bytes))
-            .with_context(|| format!("scenario {}", a.scenario))?,
+    let file = |name: &str| {
+        files
+            .iter()
+            .find(|(f, _)| f == name)
+            .map(|(_, bytes)| String::from_utf8_lossy(bytes))
+    };
+    let declared = match file("params") {
+        Some(text) => {
+            scenario::parse_params(&text).with_context(|| format!("scenario {}", a.scenario))?
+        }
         None => Vec::new(),
     };
     let params = scenario::resolve_params(&declared, a.params)?;
+    let asks = match file("scenario.toml") {
+        Some(text) => scenario::parse_asks(&text)
+            .with_context(|| format!("scenario {}: scenario.toml", a.scenario))?,
+        None => Asks::default(),
+    };
     let builds = files
         .iter()
         .any(|(f, bytes)| f == "local-build" && bytes.starts_with(b"#!"));
@@ -245,7 +254,14 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
         }
     }
     let unbuilt = match &local {
-        Some(_) => local_build(&scenario_dir, &env, &root, &build).err(),
+        Some(_) => local_build(
+            &scenario_dir,
+            &env,
+            &root,
+            &build,
+            minutes(asks.local_build_limit),
+        )
+        .err(),
         None => None,
     };
     let mut rows = Vec::new();
@@ -261,7 +277,7 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
                 dir: build.clone(),
             },
             None if interrupt::interrupted() => break,
-            None => one_target(catalog, t, s, &scenario_dir, &env, &root, keep)?,
+            None => one_target(catalog, t, s, &env, &root, &asks, keep)?,
         };
         println!(
             "{}: {} in {}: {}",
@@ -321,14 +337,15 @@ pub(crate) fn new_dir(runs: &Path, stamp: &str) -> Result<PathBuf> {
     unreachable!()
 }
 
-/// `--local`: the scenario's `local-build`, once, into `out` (the contract is in
-/// [`crate::scenario`]). On failure, prints the end of its `build.log` and returns
-/// the reason every target fails with.
+/// `--local`: the scenario's `local-build`, once, into `out`, stopped after `limit` (the
+/// contract is in [`crate::scenario`]). On failure, prints the end of its `build.log` and
+/// returns the reason every target fails with.
 fn local_build(
     scenario_dir: &Path,
     env: &[(String, String)],
     root: &Path,
     out: &Path,
+    limit: Duration,
 ) -> Result<(), String> {
     let t0 = Instant::now();
     let ran = scenario::run_script(
@@ -337,10 +354,10 @@ fn local_build(
         env,
         &root.join("local-build.log"),
         "  local-build | ",
-        LOCAL_BUILD_LIMIT,
+        limit,
     );
     let (built, said) = match &ran {
-        Ok(o) => scenario::verdict(Ok(o), &[]),
+        Ok(o) => scenario::judge(Ok(o)),
         Err(_) if interrupt::interrupted() => (false, "interrupted".to_string()),
         Err(e) => (false, format!("it did not run: {e:#}")),
     };
@@ -367,14 +384,14 @@ fn host_input() -> Result<String> {
     fs::read_to_string(HOST_INPUT).with_context(|| format!("reading {HOST_INPUT}"))
 }
 
-/// The test on the VM `t`, set up as `s`.
+/// The test on the VM `t`, set up as `s`, of the scenario in `root`'s `scenario/`.
 fn one_target(
     catalog: &Catalog,
     t: &Target,
     s: &Settings,
-    scenario_dir: &Path,
     env: &[(String, String)],
     root: &Path,
+    asks: &Asks,
     keep: bool,
 ) -> Result<Row> {
     let dir = root.join(&t.name);
@@ -409,12 +426,12 @@ fn one_target(
                 env.push((k.to_string(), v.to_string()));
             }
             scenario::run_script(
-                &scenario_dir.join("run"),
+                &root.join("scenario").join("run"),
                 &dir,
                 &env,
                 &dir.join("scenario.log"),
                 &format!("  {} | ", t.name),
-                SCENARIO_LIMIT,
+                minutes(asks.run_limit),
             )
             .map_err(|e| {
                 if interrupt::interrupted() {
@@ -432,7 +449,11 @@ fn one_target(
     let after = host_input()?;
     fs::write(dir.join("host-input-after.txt"), &after)?;
     let changes = scenario::input_changes(&before, &after);
-    let (pass, reason) = scenario::verdict(ran.as_ref().map_err(String::as_str), &changes);
+    let (pass, reason) = scenario::verdict(
+        ran.as_ref().map_err(String::as_str),
+        &changes,
+        asks.host_input,
+    );
 
     if !keep {
         crate::stop_vm(catalog, t)?;
@@ -507,9 +528,9 @@ fn summary(rows: &[Row]) -> String {
 mod tests {
     use super::*;
 
-    /// `--local`'s build runs in `DISTROHOP_LOCAL_BUILD`, and a failed one gives the
-    /// reason every target fails with. Each row: the script after a check of its
-    /// directory, and Ok or the reason.
+    /// `--local`'s build runs in `DISTROHOP_LOCAL_BUILD` within the scenario's limit, and
+    /// a failed one gives the reason every target fails with. Each row: the script after
+    /// a check of its directory, its limit, and Ok or the reason.
     #[test]
     fn local_build_outcome() {
         let _scripts = scenario::SCRIPTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -518,20 +539,29 @@ mod tests {
             .parent()
             .unwrap()
             .join("local-build-test");
-        let rows: [(&str, &str, Result<(), &str>); 3] = [
-            ("built", "echo built local-abc\n", Ok(())),
+        let minute = minutes(1);
+        let rows: [(&str, &str, Duration, Result<(), &str>); 4] = [
+            ("built", "echo built local-abc\n", minute, Ok(())),
             (
                 "failed with its reason and a build.log",
                 "echo 'error[E0425]' > build.log\necho 'cargo build failed'\nexit 1\n",
+                minute,
                 Err("the local build failed: cargo build failed"),
             ),
             (
                 "failed with no reason and no build.log",
                 "exit 2\n",
+                minute,
                 Err("the local build failed: exited with code 2"),
             ),
+            (
+                "past its limit",
+                "echo building\nsleep 30\necho built local-abc\n",
+                Duration::from_secs(1),
+                Err("the local build failed: ran past its 0 min limit; last said: building"),
+            ),
         ];
-        for (i, (row, body, want)) in rows.into_iter().enumerate() {
+        for (i, (row, body, limit, want)) in rows.into_iter().enumerate() {
             let scenario_dir = dir.join(i.to_string());
             let out = scenario_dir.join("local");
             fs::create_dir_all(&out).unwrap();
@@ -547,7 +577,7 @@ mod tests {
                     out_abs.display().to_string(),
                 ),
             ];
-            let got = local_build(&scenario_dir, &env, &scenario_dir, &out);
+            let got = local_build(&scenario_dir, &env, &scenario_dir, &out, limit);
             match (&got, want) {
                 (Ok(()), Ok(())) => {}
                 (Err(why), Err(w)) => assert_eq!(why, w, "{row}"),

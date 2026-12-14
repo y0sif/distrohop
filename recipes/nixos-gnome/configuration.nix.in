@@ -21,7 +21,7 @@
   time.timeZone = "UTC";
   i18n.defaultLocale = "en_US.UTF-8";
 
-  # GNOME (Wayland only), GDM logging the test user in. The getty on tty1 races GDM's
+  # GNOME (Wayland only), GDM logging the guest user in. The getty on tty1 races GDM's
   # autologin (the NixOS wiki's GNOME page).
   services.displayManager.gdm.enable = true;
   services.desktopManager.gnome.enable = true;
@@ -59,7 +59,7 @@
     pulse.enable = true;
   };
 
-  # The test user: sudo through wheel, its password and distrohop's ssh key.
+  # The guest user: sudo through wheel, its password and distrohop's ssh key.
   users.users.@USER@ = {
     isNormalUser = true;
     uid = 1000;
@@ -68,8 +68,6 @@
     openssh.authorizedKeys.keys = [ "@SSH_PUBKEY@" ];
   };
   services.openssh.enable = true;
-
-  environment.systemPackages = with pkgs; [ acl curl ];
 
   system.stateVersion = "26.11";
 }

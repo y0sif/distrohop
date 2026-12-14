@@ -262,20 +262,23 @@ impl<'a> Disk<'a> {
         let b = &self.base.dirs.build;
         let hash = password_hash(&self.target().password)?;
         let hostname = self.target().main_domain();
+        let mut vars = vec![
+            ("@SSH_PUBKEY@", public_key.to_string()),
+            ("@PASSWORD_HASH@", hash),
+            ("@USER@", self.target().user.clone()),
+            ("@HOSTNAME@", hostname.clone()),
+        ];
+        // Unset, a recipe that makes swap fails to render: its size is the target's.
+        if let Some(gib) = self.spec.swap_gib {
+            vars.push(("@SWAP_GIB@", gib.to_string()));
+        }
+        let vars: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let mut files = Vec::new();
         for (src, dst) in kind.files {
             let template = self
                 .catalog
                 .read_file(&format!("recipes/{}/{src}", self.spec.recipe))?;
-            let text = render(
-                &template,
-                &[
-                    ("@SSH_PUBKEY@", public_key),
-                    ("@PASSWORD_HASH@", &hash),
-                    ("@USER@", &self.target().user),
-                    ("@HOSTNAME@", &hostname),
-                ],
-            )?;
+            let text = render(&template, &vars)?;
             let local = b.join(dst);
             if let Some(dir) = local.parent() {
                 fs::create_dir_all(dir)?;

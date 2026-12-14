@@ -1,4 +1,4 @@
-//! ssh into a guest as its test user, with the target's own key only: no
+//! ssh into a guest as its guest user, with the target's own key only: no
 //! `~/.ssh` config, keys, agent or known_hosts.
 
 use std::os::unix::process::CommandExt;
@@ -134,7 +134,7 @@ fn reply(out: Output) -> Reply {
     }
 }
 
-/// Shell that defines `S`, which runs a command as root with the test user's sudo.
+/// Shell that defines `S`, which runs a command as root with the guest user's sudo.
 pub fn sudo_prelude(password: &str) -> String {
     format!(
         "S() {{ echo {} | sudo -S -p '' \"$@\"; }}\n",

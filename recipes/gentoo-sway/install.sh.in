@@ -5,7 +5,7 @@
 # desktop-openrc stage 3 (its signature checked), the official binary package host,
 # the distribution kernel with dracut, GRUB. Then the test kit, the Gentoo wiki's way:
 # Sway started from tty1 with dbus-run-session, elogind, PipeWire as OpenRC user
-# services, plus sshd, sudo and the test user. `distrohop build` fills the @...@
+# services, plus sshd, sudo and the guest user. `distrohop build` fills the @...@
 # placeholders. Prints DISTROHOP-LATE-END and powers off when it all went through.
 #
 # No updater runs at boot: Gentoo has none (no cron in the stage 3, no sync job).
@@ -37,7 +37,7 @@ mkfs.vfat -F 32 -n EFI "${disk}1"
 mkfs.ext4 -q -F -L gentoo "${disk}2"
 mount "${disk}2" /mnt/gentoo
 mkdir -p /mnt/gentoo/efi
-# Swap for the install only: a package built from source needs more than 4 GiB.
+# Swap for the install only: source builds need more than BUILD_SIZE's 4 GiB (src/libvirt.rs).
 fallocate -l 2G /mnt/gentoo/install-swap
 chmod 600 /mnt/gentoo/install-swap
 mkswap /mnt/gentoo/install-swap
@@ -59,6 +59,7 @@ tar xpf "${stage##*/}" --xattrs-include='*.*' --numeric-owner -C /mnt/gentoo
 rm -f "${stage##*/}" "${stage##*/}.asc" latest-stage3-amd64-desktop-openrc.txt
 echo "$stage" > /mnt/gentoo/root/distrohop-stage3.txt
 
+# MAKEOPTS: the build VM's 4 vCPUs (BUILD_SIZE in src/libvirt.rs).
 cat >> /mnt/gentoo/etc/portage/make.conf <<'EOF'
 
 # distrohop: binary packages from the official host (checked), built ones otherwise.
@@ -115,7 +116,7 @@ env-update
 source /etc/profile
 set -xu
 
-# The test user (the Handbook's groups), its password and distrohop's key, untraced.
+# The guest user (the Handbook's groups), its password and distrohop's key, untraced.
 # Everything that needs no new package comes before the long emerge, so a mistake here
 # fails in minutes.
 useradd -m -G users,wheel,audio -s /bin/bash @USER@

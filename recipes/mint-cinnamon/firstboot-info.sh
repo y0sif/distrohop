@@ -1,5 +1,5 @@
 # Facts about a fresh Mint base, collected on its first boot before sealing.
-# `distrohop build` runs it over ssh as the test user and defines S (sudo).
+# `distrohop build` runs it over ssh as the guest user and defines S (sudo).
 echo "== versions"; S cat /root/distrohop-versions.txt; lsb_release -ds; cat /etc/linuxmint/info 2>/dev/null; uname -r; cinnamon --version; ldd --version | head -1
 echo "== installer NIC at late start"; S cat /root/distrohop-netdev-late-start.txt
 echo "== installer NIC at late end"; S cat /root/distrohop-netdev-late-end.txt

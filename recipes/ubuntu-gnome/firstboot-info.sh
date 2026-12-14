@@ -1,5 +1,5 @@
 # Facts about a fresh Ubuntu base, collected on its first boot before sealing.
-# `distrohop build` runs it over ssh as the test user and defines S (sudo).
+# `distrohop build` runs it over ssh as the guest user and defines S (sudo).
 echo "== versions"; S cat /root/distrohop-versions.txt; lsb_release -ds; uname -r; gnome-shell --version
 echo "== removed/kept server packages"; S cat /root/distrohop-removed.txt
 echo "== installer NIC at late-commands start"; S cat /root/distrohop-netdev-late-start.txt

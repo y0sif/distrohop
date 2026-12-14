@@ -37,7 +37,7 @@ d-i partman/default_filesystem string ext4
 d-i grub-installer/only_debian boolean true
 d-i grub-installer/bootdev string /dev/vda
 
-# The test user, logged in automatically.
+# The guest user, logged in automatically.
 d-i passwd/user-fullname string Tester
 d-i passwd/username string @USER@
 d-i passwd/user-password-crypted password @PASSWORD_HASH@

@@ -14,6 +14,10 @@
 //! - `local-build`, optional: a host-side executable (a `#!` script) that builds the
 //!   app from a checkout. Only a scenario with one takes `--local`; on another,
 //!   `--local` is refused before any VM starts.
+//! - `scenario.toml`, optional ([`Asks`]): `run_limit` and `local_build_limit`, the minutes
+//!   `run` may take on each target and `local-build` may take (60 each). `host_input = "fail"`
+//!   fails a run when the host's input devices changed while it ran (for a guest that makes
+//!   input devices); by default ("warn") the verdict stands and its reason names the change.
 //! - the data files it uses, next to `run`.
 //!
 //! The runner copies the directory into the run's artifacts and runs `run` from the
@@ -35,16 +39,13 @@
 //!
 //! With `--local`, the runner runs `local-build` once, before the first target and
 //! with no VM up, in the same way and environment as `run` but without the target's
-//! variables and with a 60 min limit, from `DISTROHOP_LOCAL_BUILD` (new and empty),
+//! variables and with its own limit, from `DISTROHOP_LOCAL_BUILD` (new and empty),
 //! its output saved in `local-build.log` in the run's directory. It builds
 //! `DISTROHOP_LOCAL` into `DISTROHOP_LOCAL_BUILD`, the build's own log in `build.log`
 //! there, and exits 0 when it built; its last non-empty stdout line says what it
 //! built or why it could not. When it fails, the end of `build.log` is printed, no
 //! VM starts and every target fails with its reason. `run` then installs from
 //! `DISTROHOP_LOCAL_BUILD` only.
-//!
-//! Whatever the script says, a run fails when the host's input devices changed
-//! while it ran: a guest's virtual keyboard must never reach the host.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -56,6 +57,7 @@ use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 
 use crate::interrupt;
 
@@ -183,6 +185,51 @@ pub fn local_var(checkout: &Path, builds: bool) -> Result<(String, String)> {
     ))
 }
 
+/// What a scenario's `scenario.toml` asks of the runner; a key not given keeps its default.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Asks {
+    /// Minutes `run` may take on one target.
+    pub run_limit: u64,
+    /// Minutes `local-build` may take.
+    pub local_build_limit: u64,
+    pub host_input: HostInput,
+}
+
+/// What a change in the host's input devices while `run` ran does to its verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostInput {
+    /// The run fails: a guest's input device must never reach the host.
+    Fail,
+    /// The verdict stands; its reason names the change.
+    Warn,
+}
+
+impl Default for Asks {
+    fn default() -> Asks {
+        Asks {
+            run_limit: 60,
+            local_build_limit: 60,
+            host_input: HostInput::Warn,
+        }
+    }
+}
+
+/// Parses a scenario's `scenario.toml`.
+pub fn parse_asks(text: &str) -> Result<Asks> {
+    let asks: Asks = toml::from_str(text)?;
+    for (key, min) in [
+        ("run_limit", asks.run_limit),
+        ("local_build_limit", asks.local_build_limit),
+    ] {
+        if !(1..=1440).contains(&min) {
+            bail!("{key} is in minutes, 1 to 1440, not {min}");
+        }
+    }
+    Ok(asks)
+}
+
 /// What changed between two snapshots of `/proc/bus/input/devices`, one entry per
 /// device: `+"name"` added, `-"name"` gone, `~"name"` changed.
 pub fn input_changes(before: &str, after: &str) -> Vec<String> {
@@ -248,14 +295,27 @@ pub struct Outcome {
 }
 
 /// PASS or FAIL, and the one-line reason. `ran` is the scenario's outcome, or why
-/// it did not run; `changes` is [`input_changes`] around the run.
-pub fn verdict(ran: Result<&Outcome, &str>, changes: &[String]) -> (bool, String) {
-    if !changes.is_empty() {
-        return (
-            false,
-            format!("the host's input devices changed: {}", changes.join(", ")),
-        );
+/// it did not run; `changes` is [`input_changes`] around the run, judged as `input` says.
+pub fn verdict(
+    ran: Result<&Outcome, &str>,
+    changes: &[String],
+    input: HostInput,
+) -> (bool, String) {
+    if changes.is_empty() {
+        return judge(ran);
     }
+    let changed = format!("the host's input devices changed: {}", changes.join(", "));
+    match input {
+        HostInput::Fail => (false, changed),
+        HostInput::Warn => {
+            let (pass, reason) = judge(ran);
+            (pass, format!("{reason} (warning: {changed})"))
+        }
+    }
+}
+
+/// The verdict on a script's outcome alone.
+pub fn judge(ran: Result<&Outcome, &str>) -> (bool, String) {
     let o = match ran {
         Ok(o) => o,
         Err(why) => return (false, why.to_string()),
@@ -434,55 +494,58 @@ pub fn utc_stamp(secs: u64) -> String {
 mod tests {
     use super::*;
 
-    /// What a scenario takes from the command line, refused before any VM starts when
-    /// it does not take it: the `params` file, then `--param` over its defaults, and
-    /// `--local`. Each row: the file, the given params, `--local` (the checkout, and
-    /// whether the scenario has a `local-build`), and the env it must give or the error.
+    /// What a scenario takes, refused before any VM starts when it does not take it:
+    /// the `params` file, then `--param` over its defaults, `--local`, and what its
+    /// `scenario.toml` asks. Each row: the two files, the given params, `--local` (the
+    /// checkout, and whether the scenario has a `local-build`), and the env and asks it
+    /// must give or the error.
     #[test]
     fn scenario_inputs() {
-        let file = "# name default what\nbackend auto auto|uinput the typing backend\nre-login false reboot\n";
-        type Env<'a> = Result<Vec<(&'a str, &'a str)>, &'a str>;
+        let params = "# name default what\nbackend auto auto|uinput the typing backend\nre-login false reboot\n";
+        let file = (params, "");
+        let env = |backend, re_login| {
+            vec![
+                ("DISTROHOP_PARAM_BACKEND", backend),
+                ("DISTROHOP_PARAM_RE_LOGIN", re_login),
+            ]
+        };
+        let defaults = Asks {
+            run_limit: 60,
+            local_build_limit: 60,
+            host_input: HostInput::Warn,
+        };
+        type Env<'a> = Result<(Vec<(&'a str, &'a str)>, Asks), &'a str>;
         type Local<'a> = Option<(&'a str, bool)>;
-        let rows: Vec<(&str, &str, Vec<&str>, Local, Env)> = vec![
+        // The params file and scenario.toml.
+        type Files<'a> = (&'a str, &'a str);
+        let rows: Vec<(&str, Files, Vec<&str>, Local, Env)> = vec![
             (
                 "defaults",
                 file,
                 vec![],
                 None,
-                Ok(vec![
-                    ("DISTROHOP_PARAM_BACKEND", "auto"),
-                    ("DISTROHOP_PARAM_RE_LOGIN", "false"),
-                ]),
+                Ok((env("auto", "false"), defaults.clone())),
             ),
             (
                 "one given, value with '='",
                 file,
                 vec!["re-login=a=b"],
                 None,
-                Ok(vec![
-                    ("DISTROHOP_PARAM_BACKEND", "auto"),
-                    ("DISTROHOP_PARAM_RE_LOGIN", "a=b"),
-                ]),
+                Ok((env("auto", "a=b"), defaults.clone())),
             ),
             (
                 "empty value",
                 file,
                 vec!["re-login="],
                 None,
-                Ok(vec![
-                    ("DISTROHOP_PARAM_BACKEND", "auto"),
-                    ("DISTROHOP_PARAM_RE_LOGIN", ""),
-                ]),
+                Ok((env("auto", ""), defaults.clone())),
             ),
             (
                 "an allowed value",
                 file,
                 vec!["backend=uinput"],
                 None,
-                Ok(vec![
-                    ("DISTROHOP_PARAM_BACKEND", "uinput"),
-                    ("DISTROHOP_PARAM_RE_LOGIN", "false"),
-                ]),
+                Ok((env("uinput", "false"), defaults.clone())),
             ),
             (
                 "a value not allowed",
@@ -493,7 +556,7 @@ mod tests {
             ),
             (
                 "a default not allowed",
-                "backend x auto|uinput the typing backend\n",
+                ("backend x auto|uinput the typing backend\n", ""),
                 vec![],
                 None,
                 Err("not one of auto|uinput"),
@@ -515,28 +578,28 @@ mod tests {
             ),
             (
                 "no params file",
-                "",
+                ("", ""),
                 vec!["x=1"],
                 None,
                 Err("takes no params"),
             ),
             (
                 "no default",
-                "backend\n",
+                ("backend\n", ""),
                 vec![],
                 None,
                 Err("a name and a default"),
             ),
             (
                 "bad name",
-                "Backend auto\n",
+                ("Backend auto\n", ""),
                 vec![],
                 None,
                 Err("not a param name"),
             ),
             (
                 "listed twice",
-                "a 1\na 2\n",
+                ("a 1\na 2\n", ""),
                 vec![],
                 None,
                 Err("listed twice"),
@@ -555,17 +618,49 @@ mod tests {
                 Some(("scenarios", false)),
                 Err("takes no --local"),
             ),
+            (
+                "limits and a failing host input change asked",
+                (
+                    params,
+                    "run_limit = 45\nlocal_build_limit = 30\nhost_input = \"fail\"\n",
+                ),
+                vec![],
+                None,
+                Ok((
+                    env("auto", "false"),
+                    Asks {
+                        run_limit: 45,
+                        local_build_limit: 30,
+                        host_input: HostInput::Fail,
+                    },
+                )),
+            ),
+            (
+                "no run limit",
+                (params, "run_limit = 0\n"),
+                vec![],
+                None,
+                Err("run_limit is in minutes, 1 to 1440, not 0"),
+            ),
+            (
+                "a local build limit over a day",
+                (params, "local_build_limit = 1441\n"),
+                vec![],
+                None,
+                Err("local_build_limit is in minutes, 1 to 1440, not 1441"),
+            ),
         ];
-        for (row, text, given, local, want) in rows {
+        for (row, (text, toml), given, local, want) in rows {
             let given: Vec<String> = given.into_iter().map(String::from).collect();
             let got = parse_params(text)
                 .and_then(|d| resolve_params(&d, &given))
                 .and_then(|env| match local {
                     Some((checkout, builds)) => local_var(Path::new(checkout), builds).map(|_| env),
                     None => Ok(env),
-                });
+                })
+                .and_then(|env| Ok((env, parse_asks(toml)?)));
             match (want, got) {
-                (Ok(want), Ok(got)) => {
+                (Ok((want, want_asks)), Ok((got, asks))) => {
                     let got: Vec<(String, String)> =
                         got.into_iter().map(|(n, v)| (param_var(&n), v)).collect();
                     let want: Vec<(String, String)> = want
@@ -573,6 +668,7 @@ mod tests {
                         .map(|(k, v)| (k.to_string(), v.to_string()))
                         .collect();
                     assert_eq!(got, want, "{row}");
+                    assert_eq!(asks, want_asks, "{row}");
                 }
                 (Ok(_), Err(e)) => panic!("{row}: want Ok, got {e:#}"),
                 (Err(frag), Ok(got)) => panic!("{row}: want an error with {frag:?}, got {got:?}"),
@@ -594,11 +690,13 @@ mod tests {
                           N: Name=\"whisrs virtual keyboard\"\n\
                           H: Handlers=sysrq kbd event9";
 
-    /// The verdict of a target's run: the scenario's exit and reason, overruled by
-    /// any change in the host's input devices. Each row: the snapshots before and
-    /// after, how the scenario ran, and the verdict.
+    /// The verdict of a target's run: the scenario's exit and reason, and a change in
+    /// the host's input devices, which fails it or only adds a warning, as the scenario
+    /// asks. Each row: the snapshots before and after, what the scenario asks, how it
+    /// ran, and the verdict.
     #[test]
     fn run_verdict() {
+        use HostInput::{Fail, Warn};
         let two = format!("{KBD}\n\n{MOUSE}\n\n");
         let three = format!("{KBD}\n\n{MOUSE}\n\n{WHISRS}\n\n");
         let mouse_moved = format!("{KBD}\n\n{}\n\n", MOUSE.replace("event1", "event1 js0"));
@@ -609,11 +707,12 @@ mod tests {
         };
         let pass = ran(0, "typed \"The quick\"");
         type Ran<'a> = Result<Outcome, &'a str>;
-        let rows: Vec<(&str, &str, &str, Ran, bool, &str)> = vec![
+        let rows: Vec<(&str, &str, &str, HostInput, Ran, bool, &str)> = vec![
             (
                 "pass",
                 &two,
                 &two,
+                Warn,
                 Ok(pass.clone()),
                 true,
                 "typed \"The quick\"",
@@ -622,6 +721,7 @@ mod tests {
                 "pass without a reason",
                 &two,
                 &two,
+                Warn,
                 Ok(ran(0, "")),
                 true,
                 "passed",
@@ -630,6 +730,7 @@ mod tests {
                 "fail with its reason",
                 &two,
                 &two,
+                Warn,
                 Ok(ran(1, "nothing typed")),
                 false,
                 "nothing typed",
@@ -638,6 +739,7 @@ mod tests {
                 "fail without a reason",
                 &two,
                 &two,
+                Warn,
                 Ok(ran(3, "")),
                 false,
                 "exited with code 3",
@@ -646,6 +748,7 @@ mod tests {
                 "killed",
                 &two,
                 &two,
+                Warn,
                 Ok(Outcome {
                     ended: Ended::Killed,
                     reason: String::new(),
@@ -657,6 +760,7 @@ mod tests {
                 "timed out",
                 &two,
                 &two,
+                Warn,
                 Ok(Outcome {
                     ended: Ended::TimedOut(Duration::from_secs(1800)),
                     reason: "dictating".to_string(),
@@ -668,6 +772,7 @@ mod tests {
                 "did not run",
                 &two,
                 &two,
+                Fail,
                 Err("reset failed: no desktop"),
                 false,
                 "reset failed",
@@ -676,6 +781,7 @@ mod tests {
                 "pass, but a device appeared on the host",
                 &two,
                 &three,
+                Fail,
                 Ok(pass.clone()),
                 false,
                 "changed: +\"whisrs virtual keyboard\"",
@@ -684,6 +790,7 @@ mod tests {
                 "a device went away",
                 &three,
                 &two,
+                Fail,
                 Ok(pass.clone()),
                 false,
                 "changed: -\"whisrs virtual keyboard\"",
@@ -692,6 +799,7 @@ mod tests {
                 "a device changed",
                 &two,
                 &mouse_moved,
+                Fail,
                 Ok(pass.clone()),
                 false,
                 "changed: ~\"ImPS/2 Logitech Wheel Mouse\"",
@@ -700,6 +808,7 @@ mod tests {
                 "the same devices in another order",
                 &two,
                 &swapped,
+                Fail,
                 Ok(pass.clone()),
                 false,
                 "changed: the devices' order",
@@ -708,14 +817,36 @@ mod tests {
                 "fail and a device appeared: the device wins",
                 &two,
                 &three,
+                Fail,
                 Ok(ran(1, "nothing typed")),
                 false,
                 "+\"whisrs virtual keyboard\"",
             ),
+            (
+                "pass and a device appeared, failing not asked: a warning only",
+                &two,
+                &three,
+                Warn,
+                Ok(pass.clone()),
+                true,
+                "typed \"The quick\" (warning: the host's input devices changed: +\"whisrs virtual keyboard\")",
+            ),
+            (
+                "fail and a device appeared, failing not asked: its own reason first",
+                &two,
+                &three,
+                Warn,
+                Ok(ran(1, "nothing typed")),
+                false,
+                "nothing typed (warning: the host's input devices changed: +\"whisrs virtual keyboard\")",
+            ),
         ];
-        for (row, before, after, ran, want_pass, want) in rows {
-            let (pass, reason) =
-                verdict(ran.as_ref().map_err(|e| *e), &input_changes(before, after));
+        for (row, before, after, input, ran, want_pass, want) in rows {
+            let (pass, reason) = verdict(
+                ran.as_ref().map_err(|e| *e),
+                &input_changes(before, after),
+                input,
+            );
             assert_eq!(pass, want_pass, "{row}: {reason}");
             assert!(
                 reason.contains(want),
@@ -818,7 +949,7 @@ esac
                 limit,
             )
             .unwrap_or_else(|e| panic!("{row}: {e:#}"));
-            let (pass, reason) = verdict(Ok(&outcome), &[]);
+            let (pass, reason) = judge(Ok(&outcome));
             assert_eq!(pass, want_pass, "{row}: {reason}");
             assert!(
                 reason.contains(want),

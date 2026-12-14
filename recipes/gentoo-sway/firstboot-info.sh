@@ -1,5 +1,5 @@
 # Facts about a fresh Gentoo base, collected on its first boot before sealing.
-# `distrohop build` runs it over ssh as the test user and defines S (sudo).
+# `distrohop build` runs it over ssh as the guest user and defines S (sudo).
 echo "== versions"; cat /etc/gentoo-release; S cat /root/distrohop-stage3.txt /root/distrohop-versions.txt; uname -r; sway --version; eselect profile show 2>/dev/null; ldd --version | head -1
 echo "== emerge: binary and built"; S cat /root/distrohop-emerge.txt
 echo "== installer NIC at start"; S cat /root/distrohop-netdev-start.txt

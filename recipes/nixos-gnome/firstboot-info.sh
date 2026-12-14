@@ -1,5 +1,5 @@
 # Facts about a fresh NixOS base, collected on its first boot before sealing.
-# `distrohop build` runs it over ssh as the test user and defines S (sudo).
+# `distrohop build` runs it over ssh as the guest user and defines S (sudo).
 echo "== versions"; nixos-version; S cat /root/distrohop-iso.txt; uname -r; gnome-shell --version; nix --version; readlink /run/current-system
 echo "== installer NIC at start"; S cat /root/distrohop-netdev-start.txt
 echo "== installer NIC at end"; S cat /root/distrohop-netdev-end.txt
