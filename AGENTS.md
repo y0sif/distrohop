@@ -1,8 +1,7 @@
 # distrohop: agent guide
 
-distrohop switches Linux distros and desktops in a VM, and resets them in seconds. Its main use is
-testing an app on the Linux setups its developer doesn't run: boot a target, install the app the
-way users do, run a scenario, check the result, reset. A real-machine "hop" mode comes later.
+What distrohop is, its targets, requirements and use: `README.md`. A real-machine "hop" mode
+comes later.
 
 One Rust binary. It shells out to `podman`, `bcvk`, `virsh`, `passt`, `qemu-img`, `xorriso`,
 `ssh`, `tmux`, `curl` and `openssl` instead of linking libvirt. Everything runs rootless in
@@ -32,8 +31,8 @@ cargo fmt --check
 ## Product invariants (enforced in code, for every user)
 
 - No sudo on the host. sudo inside a guest is fine.
-- Ports and SPICE listen on 127.0.0.1 only. No guest reaches the host's 127.0.0.1: its network
-  is distrohop's passt. Never run a domain `bcvk libvirt run` makes.
+- Ports and SPICE listen on 127.0.0.1 only. A guest reaches the host's 127.0.0.1 only for DNS
+  (port 53, `passt_args`): its network is distrohop's passt. Never run a domain `bcvk libvirt run` makes.
 - No host device passthrough (hostdev, evdev, input-linux, usb-host); USB only through spicevmc
   slots a SPICE client fills. A guest's uinput never reaches the host.
 - Host audio only through a SPICE client: a sound card has spice audio, nothing else.
