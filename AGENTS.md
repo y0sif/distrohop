@@ -41,7 +41,7 @@ cargo fmt --check
 - The interactive terminal is a private tmux server (`tmux -L <domain> -f /dev/null`), never
   the user's own.
 
-## Rules for agents on this machine
+## Rules for agents
 
 - Never open a viewer: `distrohop view` only with `--uri`, never virt-manager or remote-viewer.
 - Keep the defaults (one VM at a time, 4 GiB) unless the user asks. Never edit the user's
@@ -51,8 +51,7 @@ cargo fmt --check
 
 ## Gotchas
 
-- `qemu-img`: call `/usr/bin/qemu-img`. An old Android SDK `qemu-img` comes first on this
-  machine's PATH.
+- `qemu-img`: call `/usr/bin/qemu-img`, not the first one on PATH (an Android SDK ships one).
 - libvirt refuses `virsh define` for an existing name without the same `<uuid>`: reuse it.
 - Image layers can't write `/etc/hostname` (podman mounts its own in every build step); the
   bootc first boot sets it. Arch layers upgrade with `pacman -Syu --ignore linux`: Bootcrew built

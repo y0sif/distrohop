@@ -16,25 +16,25 @@ boots a throwaway layer on top of it, so a reset only deletes that layer.
 
 A target is one distro with one desktop. distrohop comes with seven:
 
-| Target | Distro | Desktop | Session | Built from |
+| Target | Distro | Desktop | Session | Backend |
 |---|---|---|---|---|
-| `arch-sway` | Arch Linux (rolling) | Sway | Wayland | bootc image |
-| `arch-hyprland` | Arch Linux (rolling) | Hyprland | Wayland | bootc image |
-| `fedora-kde` | Fedora 45 | KDE Plasma | Wayland | bootc image |
-| `gentoo-sway` | Gentoo (rolling) | Sway | Wayland | installer ISO |
-| `mint-cinnamon` | Linux Mint 22.3 | Cinnamon 6.6 | X11 | installer ISO |
-| `nixos-gnome` | NixOS 26.11 | GNOME 51 | Wayland | installer ISO |
-| `ubuntu-gnome` | Ubuntu 24.04.4 | GNOME 46 | Wayland | installer ISO |
+| `arch-sway` | Arch Linux (rolling) | Sway | Wayland | `bootc` |
+| `arch-hyprland` | Arch Linux (rolling) | Hyprland | Wayland | `bootc` |
+| `fedora-kde` | Fedora 45 | KDE Plasma | Wayland | `bootc` |
+| `gentoo-sway` | Gentoo (rolling) | Sway | Wayland | `disk` |
+| `mint-cinnamon` | Linux Mint 22.3 | Cinnamon 6.6 | X11 | `disk` |
+| `nixos-gnome` | NixOS 26.11 | GNOME 51 | Wayland | `disk` |
+| `ubuntu-gnome` | Ubuntu 24.04.4 | GNOME 46 | Wayland | `disk` |
 
-A bootc image is an operating system packaged as a container image. distrohop builds it with
-podman and installs it to a disk, in minutes. An installer ISO target installs the distro from
-its own ISO, unattended, in about an hour.
+`bootc`: the distro as a bootc image, an operating system packaged as a container image, which
+distrohop builds with podman and installs to a disk, in minutes. `disk`: distrohop installs the
+distro from its own installer ISO, unattended, in about an hour.
 
 Every target logs in to its desktop by itself as the user `tester`, password `tester`, who can
 use sudo inside the VM.
 
-Your own targets go in a `targets.toml` like this repo's (its header lists the fields), with
-`recipes/` and `images/` next to it. Pass it with `--targets FILE` or `DISTROHOP_TARGETS=FILE`.
+Your own targets go in a `targets.toml` like [this repo's](targets.toml) (its header lists the
+fields), with `recipes/` and `images/` next to it. Pass it with `--targets FILE` or `DISTROHOP_TARGETS=FILE`.
 
 ## Requirements
 
@@ -48,21 +48,22 @@ and passt where Arch does, with:
   network). distrohop looks for them where Arch Linux puts them: `/usr/bin/` and
   `/usr/share/edk2/x64/OVMF_CODE.4m.fd`.
 - `ssh`, `ssh-keygen`, `sha256sum` and `tmux`.
-- For bootc image targets: rootless podman and [bcvk](https://github.com/bootc-dev/bcvk), which
+- For `bootc` targets: rootless podman and [bcvk](https://github.com/bootc-dev/bcvk), which
   installs a bootc image to a disk.
-- For installer ISO targets: `curl`, `xorriso` and `openssl`.
+- For `disk` targets: `curl`, `xorriso` and `openssl`.
 - To see a VM's screen: virt-manager or remote-viewer.
 
 On Arch Linux:
 
 ```sh
-sudo pacman -S libvirt qemu-system-x86 qemu-img edk2-ovmf passt podman openssh tmux curl libisoburn openssl
+sudo pacman -S libvirt qemu-desktop edk2-ovmf passt podman openssh tmux curl libisoburn openssl virt-manager
 ```
 
 bcvk is in the AUR as `bootc-bcvk`.
 
 Disk: a built base takes 6 to 18 GiB (`fedora-kde` is the largest; `distrohop ls` shows each),
-plus the ISO or container images it was built from. Bases live in `~/.local/share/distrohop/`, downloads in `~/.cache/distrohop/`.
+plus the ISO or container images it was built from. Bases live in `~/.local/share/distrohop/`,
+downloads in `~/.cache/distrohop/`.
 RAM: one VM runs at a time by default, with 4 GiB and 4 CPUs.
 
 ## Install
@@ -136,8 +137,9 @@ runs on the host and drives the VM with distrohop's own commands:
 
 Built-in scenarios:
 
-- `example`: the one above, and the start for your own. Its `text` param sets the line it writes.
-- `whisrs-dictation`: a real one, where distrohop began. It installs
+- [`example`](scenarios/example/): the one above, and the start for your own. Its `text` param
+  sets the line it writes.
+- `whisrs-dictation`: a real one. It installs
   [whisrs](https://github.com/y0sif/whisrs), a dictation tool, the way its README says, runs its
   setup like a user, plays speech into a fake microphone and checks the text that arrives. Params:
   `backend` (`auto` or `uinput`) and `relogin` (`true` or `false`). With `--local CHECKOUT` it
@@ -147,9 +149,8 @@ Built-in scenarios:
 
 Keep them in your app's repo, one directory each in `.distrohop/scenarios/<name>/`. From anywhere
 in the repo, `distrohop test <name> --on TARGETS` finds the nearest one. Start each name with your
-app's name, since the cache kept between runs is per name. To start, copy `scenarios/example/`
-from this repo. A scenario with a built-in's name runs instead of the built-in one, and a
-scenario given as a path (with a `/`) runs that directory.
+app's name, since the cache kept between runs is per name. A scenario with a built-in's name
+runs instead of the built-in one, and a scenario given as a path (with a `/`) runs that directory.
 
 | File | What it is |
 |---|---|
@@ -159,10 +160,7 @@ scenario given as a path (with a `/`) runs that directory.
 | `scenario.toml` | Optional. `run_limit` and `local_build_limit`, the minutes each may take (60 by default). `host_input = "fail"` fails a run when the host's input devices changed during it; by default (`"warn"`) the reason says so. |
 | other files | Data `run` uses, next to it. Subdirectories are refused. |
 
-`run` gets the target in `DISTROHOP_TARGET`, `DISTROHOP_DISTRO`, `DISTROHOP_VERSION`,
-`DISTROHOP_DESKTOP`, `DISTROHOP_SESSION`, `DISTROHOP_USER` and `DISTROHOP_PASSWORD`; the binary
-to call in `DISTROHOP`; where to save evidence in `DISTROHOP_ARTIFACTS`; a host cache kept
-between runs in `DISTROHOP_CACHE`; and each param in `DISTROHOP_PARAM_<NAME>`. It runs with no
+`run` gets the target, the params and where to save evidence in `DISTROHOP_*` variables, and no
 access to your desktop: no display, sound server, session bus or tmux. The full contract is the
 comment at the top of [`src/scenario.rs`](src/scenario.rs).
 
