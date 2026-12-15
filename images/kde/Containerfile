@@ -38,7 +38,7 @@ RUN printf 'KEYMAP="us"\nFONT="eurlatgr"\n' > /etc/vconsole.conf && \
 # (pam_kwallet); autologin has none, so the first request for a secret (Online
 # Accounts, about 35 s after login) would open KWallet's create-a-wallet wizard, which
 # takes the keyboard focus from the window a test types into. The wallet below (empty,
-# and its salt) is one ksecretd 6.33 made through pam_kwallet's path, password empty.
+# and its salt) is one ksecretd 6.33 made with mkwallet.sh (next to this file).
 RUN welcome=$(rpm -q --qf '%{VERSION}' plasma-welcome) && \
     install -d /etc/skel/.config/autostart && \
     printf '[Desktop Entry]\nHidden=true\n' \
