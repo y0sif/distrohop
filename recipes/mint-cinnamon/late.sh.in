@@ -74,7 +74,17 @@ echo 'X-GNOME-Autostart-enabled=false' >> /target/home/@USER@/.config/autostart/
 # The Welcome Screen opens at every login until it is told not to.
 install -d /target/home/@USER@/.linuxmint/mintwelcome
 touch /target/home/@USER@/.linuxmint/mintwelcome/norun.flag
-in_target chown -R @USER@:@USER@ /home/@USER@/.config /home/@USER@/.linuxmint
+# A login keyring with an empty password, which gnome-keyring unlocks without asking, so
+# apps get the Secret Service API (org.freedesktop.secrets) as after a password login. A
+# password login makes and unlocks it with the password (pam_gnome_keyring); autologin has
+# none, so an app's first secret would open a "Choose password for new keyring" dialog.
+# gnome-keyring keeps a keyring whose password is empty as this plain text file, and with
+# no keyrings/default file the default keyring is "login".
+install -d -m 0700 /target/home/@USER@/.local/share/keyrings
+printf '[keyring]\ndisplay-name=Login\nctime=0\nmtime=0\nlock-on-idle=false\nlock-after=false\n' \
+  > /target/home/@USER@/.local/share/keyrings/login.keyring
+chmod 0600 /target/home/@USER@/.local/share/keyrings/login.keyring
+in_target chown -R @USER@:@USER@ /home/@USER@/.config /home/@USER@/.linuxmint /home/@USER@/.local
 
 in_target dpkg-query -W -f '${Package} ${Version}\n' cinnamon lightdm ubiquity-casper \
   openssh-server libc6 mintupdate mint-meta-cinnamon > /target/root/distrohop-versions.txt 2>&1 || true

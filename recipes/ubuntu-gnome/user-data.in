@@ -100,6 +100,16 @@ autoinstall:
       install -d -o @USER@ -g @USER@ -m 0755 /home/@USER@/.config
       echo yes > /home/@USER@/.config/gnome-initial-setup-done
       chown @USER@:@USER@ /home/@USER@/.config/gnome-initial-setup-done
+      # A login keyring with an empty password, which gnome-keyring unlocks without asking,
+      # so apps get the Secret Service API (org.freedesktop.secrets) as after a password
+      # login. A password login makes and unlocks it with the password (pam_gnome_keyring);
+      # autologin has none, so an app's first secret would open a "Choose password for new
+      # keyring" dialog. gnome-keyring keeps a keyring whose password is empty as this plain
+      # text file, and with no keyrings/default file the default keyring is "login".
+      install -d -o @USER@ -g @USER@ -m 0700 /home/@USER@/.local /home/@USER@/.local/share /home/@USER@/.local/share/keyrings
+      printf '[keyring]\ndisplay-name=Login\nctime=0\nmtime=0\nlock-on-idle=false\nlock-after=false\n' > /home/@USER@/.local/share/keyrings/login.keyring
+      chown @USER@:@USER@ /home/@USER@/.local/share/keyrings/login.keyring
+      chmod 0600 /home/@USER@/.local/share/keyrings/login.keyring
       # No updater runs at boot. The apt timers are Persistent, so once a base is a day
       # old every boot would catch up: apt-daily-upgrade (unattended-upgrades) about 3 min in.
       systemctl disable apt-daily.timer apt-daily-upgrade.timer

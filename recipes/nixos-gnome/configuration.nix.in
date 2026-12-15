@@ -69,5 +69,19 @@
   };
   services.openssh.enable = true;
 
+  # A login keyring with an empty password, which gnome-keyring unlocks without asking, so
+  # apps get the Secret Service API (org.freedesktop.secrets) as after a password login. A
+  # password login makes and unlocks it with the password (pam_gnome_keyring); autologin has
+  # none, so an app's first secret would open a "Choose password for new keyring" dialog.
+  # gnome-keyring keeps a keyring whose password is empty as this plain text file, and with
+  # no keyrings/default file the default keyring is "login". tmpfiles writes it at boot
+  # when it is missing.
+  systemd.tmpfiles.rules = [
+    "d /home/@USER@/.local 0700 @USER@ users -"
+    "d /home/@USER@/.local/share 0700 @USER@ users -"
+    "d /home/@USER@/.local/share/keyrings 0700 @USER@ users -"
+    "f /home/@USER@/.local/share/keyrings/login.keyring 0600 @USER@ users - [keyring]\\ndisplay-name=Login\\nctime=0\\nmtime=0\\nlock-on-idle=false\\nlock-after=false"
+  ];
+
   system.stateVersion = "26.11";
 }
