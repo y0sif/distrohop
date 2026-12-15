@@ -648,9 +648,9 @@ fn isolate(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
-/// Held by each test that writes a script and runs it: a child another test thread
-/// forks keeps that thread's script open for writing until its exec, and running the
-/// script meanwhile fails with "Text file busy".
+/// Held by each test that starts a process: a child one test thread forks keeps a
+/// script another thread is writing open until its exec, and running that script
+/// meanwhile fails with "Text file busy".
 #[cfg(test)]
 pub static SCRIPTS: Mutex<()> = Mutex::new(());
 

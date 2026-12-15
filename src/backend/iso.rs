@@ -423,6 +423,9 @@ iQFPBAEBCAA5FiEEU05CCatJ7uHBnZYWLERpXbn2BD0FAmsVousbFIAAAAAABAAO
     /// that is gone tries the pointer.
     #[test]
     fn fetch_checks_the_pinned_iso_and_falls_back_only_when_gone() {
+        let _scripts = crate::scenario::SCRIPTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-scratch/iso-fetch");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
