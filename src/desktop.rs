@@ -38,10 +38,11 @@ pub struct Desktop {
     /// desktop tweaks (`desktop_tweaks`, on for tests): nothing idles, blanks or locks.
     /// Changes that live in the run's disk only.
     pub tweaks: &'static str,
-    /// Run in the session last, after [`Desktop::per_boot`] and the tweaks: makes the
-    /// desktop read the files they wrote. Last, so a reload that fails (a service not on
-    /// D-Bus yet, which reads its files when it starts) skips no write.
-    pub reload: &'static str,
+    /// Run in the session last, after [`Desktop::per_boot`] and the tweaks, each on its
+    /// own whatever the others returned: make the desktop read the files they wrote.
+    /// Last, so a reload that fails (a service not on D-Bus yet, which reads its files
+    /// when it starts) skips no write.
+    pub reload: &'static [&'static str],
     /// Shell that opens a terminal window titled `$title` running `sh -c "$cmd"`,
     /// detached; run with the session's environment.
     pub terminal: &'static str,
@@ -75,7 +76,7 @@ const DESKTOPS: &[Desktop] = &[
                   grep -q true; then gdbus call --session --dest org.gnome.Shell \
                   --object-path /org/gnome/Shell --method org.freedesktop.DBus.Properties.Set \
                   org.gnome.Shell OverviewActive '<false>' >/dev/null; fi",
-        reload: "",
+        reload: &[],
         terminal: "gnome-terminal --title=\"$title\" -- sh -c \"$cmd\"",
         // GNOME Shell takes no focus requests from clients (Shell.Eval is locked
         // since GNOME 41); a window launched from the session gets the focus.
@@ -95,7 +96,7 @@ const DESKTOPS: &[Desktop] = &[
         per_boot: "",
         // Sway has no idle blanking or lock unless configured.
         tweaks: "",
-        reload: "",
+        reload: &[],
         terminal: "foot --title=\"$title\" -- sh -c \"$cmd\"",
         focus: "swaymsg \"[title=\\\"^$title\\$\\\"] focus\" >/dev/null 2>&1",
     },
@@ -117,7 +118,7 @@ const DESKTOPS: &[Desktop] = &[
                   gsettings set org.cinnamon.desktop.screensaver lock-enabled false && \
                   gsettings set org.cinnamon.settings-daemon.plugins.power sleep-display-ac 0 && \
                   xset s off",
-        reload: "",
+        reload: &[],
         terminal: "gnome-terminal --title=\"$title\" -- sh -c \"$cmd\"",
         focus: "",
     },
@@ -146,21 +147,26 @@ const DESKTOPS: &[Desktop] = &[
                   --key TurnOffDisplayWhenIdle false",
         // The screen locker (in KWin, up when the desktop answers) and Powerdevil (it may
         // not be on D-Bus yet) read their config again when asked.
-        reload: "gdbus call --session --dest org.freedesktop.ScreenSaver --object-path /ScreenSaver \
-                 --method org.kde.screensaver.configure >/dev/null && \
-                 gdbus call --session --dest org.kde.Solid.PowerManagement \
-                 --object-path /org/kde/Solid/PowerManagement \
-                 --method org.kde.Solid.PowerManagement.refreshStatus >/dev/null",
+        reload: &[
+            "gdbus call --session --dest org.freedesktop.ScreenSaver --object-path /ScreenSaver \
+             --method org.kde.screensaver.configure >/dev/null",
+            "gdbus call --session --dest org.kde.Solid.PowerManagement \
+             --object-path /org/kde/Solid/PowerManagement \
+             --method org.kde.Solid.PowerManagement.refreshStatus >/dev/null",
+        ],
         // Konsole's window caption starts with the tab title, then a space.
         terminal: "konsole -p tabtitle=\"$title\" -e sh -c \"$cmd\"",
-        // KWin's window runner finds the window by its caption and activates it. A search
-        // that ends in one of its action words (close, min, max, shade, ...) asks for that
-        // action: the trailing `activate` is the one KWin checks first, and it strips it.
+        // KWin's window runner finds the window by its caption. A search that ends in one
+        // of its action words (close, min, max, shade, ...; translated in a translated
+        // session) asks for that action and keeps what comes before the word, a prefix of
+        // the title, so the window still matches, with the id "<action>_<window>". Run
+        // takes the action from the id: 0_ activates.
         focus: "id=$(gdbus call --session --dest org.kde.KWin --object-path /WindowsRunner \
-                --method org.kde.krunner1.Match \"$title activate\" 2>/dev/null | \
-                grep -o \"'0_{[^}]*}', '$title \" | head -n 1 | cut -d\"'\" -f2) && \
+                --method org.kde.krunner1.Match \"$title\" 2>/dev/null | \
+                grep -o \"'[0-9]*_{[^}]*}', '$title \" | head -n 1 | cut -d\"'\" -f2) && \
                 [ -n \"$id\" ] && gdbus call --session --dest org.kde.KWin \
-                --object-path /WindowsRunner --method org.kde.krunner1.Run \"$id\" '' >/dev/null",
+                --object-path /WindowsRunner --method org.kde.krunner1.Run \"0_${id#*_}\" '' \
+                >/dev/null",
     },
     Desktop {
         name: "hyprland",
@@ -178,7 +184,7 @@ const DESKTOPS: &[Desktop] = &[
         tweaks: "if grep -qs '^hl.config({ autogenerated = true })' ~/.config/hypr/hyprland.lua; then \
                   sed -i '/^hl.config({ autogenerated = true })/d' ~/.config/hypr/hyprland.lua && \
                   hyprctl reload >/dev/null; fi",
-        reload: "",
+        reload: &[],
         terminal: "kitty --title \"$title\" sh -c \"$cmd\"",
         // `hyprctl dispatch` takes Lua, as Hyprland's config does; it answers ok even when
         // no window matches.
@@ -382,12 +388,22 @@ pub fn wait_ready(
             );
         }
     }
-    let settings: Vec<&str> = [d.per_boot, if tweaks { d.tweaks } else { "" }, d.reload]
+    let writes: Vec<&str> = [d.per_boot, if tweaks { d.tweaks } else { "" }]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect();
-    if !settings.is_empty()
-        && let Err(e) = ssh.output(&format!("{}{}", session_prelude(t), settings.join(" && ")))
+    let steps: Vec<String> = (!writes.is_empty())
+        .then(|| writes.join(" && "))
+        .into_iter()
+        .chain(d.reload.iter().map(|r| r.to_string()))
+        .map(|s| format!("{s} || rc=1\n"))
+        .collect();
+    if !steps.is_empty()
+        && let Err(e) = ssh.output(&format!(
+            "{}rc=0\n{}exit $rc\n",
+            session_prelude(t),
+            steps.concat()
+        ))
     {
         interrupt::check()?;
         eprintln!("warning: per-boot desktop settings failed: {e:#}");

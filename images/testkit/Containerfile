@@ -1,9 +1,6 @@
 # The test kit, the last layer of every bootc target: the guest user and distrohop's ssh
 # key, nothing app-specific and nothing distro-specific. The desktop layer below logs the
 # guest user in. distrohop passes the user, password and ssh key from targets.toml.
-#
-# The guest keeps no X11 keymap in localed (`localectl` shows X11 Layout (unset)), as
-# many minimal installs do; apps that read the layout from localed must cope with it.
 ARG BASE
 FROM ${BASE}
 

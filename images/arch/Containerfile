@@ -1,5 +1,7 @@
 # Arch Linux for bootc targets: the Bootcrew arch-bootc image, upgraded, with sudo and
 # sound. distrohop passes the image below this layer as BASE (targets.toml `from`).
+# No X11 keymap in localed (`localectl` shows X11 Layout (unset)), as many minimal
+# installs do; apps that read the layout from localed must cope with it.
 ARG BASE
 FROM ${BASE}
 

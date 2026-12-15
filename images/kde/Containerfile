@@ -20,19 +20,37 @@ RUN --mount=type=tmpfs,dst=/tmp \
     systemctl enable plasmalogin.service && \
     systemctl set-default graphical.target
 
+# A keyboard layout, `us`, as Fedora's installer sets one (Fedora's image has none): the
+# console keymap and font in /etc/vconsole.conf, and the X11 layout in the file
+# systemd-localed writes for it. `localectl status` shows both.
+RUN printf 'KEYMAP="us"\nFONT="eurlatgr"\n' > /etc/vconsole.conf && \
+    install -d /etc/X11/xorg.conf.d && \
+    printf '%s\n' 'Section "InputClass"' '        Identifier "system-keyboard"' \
+      '        MatchIsKeyboard "on"' '        Option "XkbLayout" "us"' 'EndSection' \
+      > /etc/X11/xorg.conf.d/00-keyboard.conf
+
 # For the guest user (the test kit copies /etc/skel to its home): no updater in the
 # session (Discover's notifier checks for updates at every login); the Welcome Center,
 # which opens at the first login, seen (every run starts from the base, so each would
-# be a first login); and KWallet off. A password login opens the wallet with the
-# password (pam_kwallet); with autologin there is none, so the first request for a
-# secret (Online Accounts, about 35 s after login) opens KWallet's create-a-wallet
-# wizard, which takes the keyboard focus from the window a test types into.
+# be a first login); and a KDE wallet with an empty password, which KWallet opens
+# without asking, so apps get the Secret Service API (org.freedesktop.secrets) as
+# after a password login. A password login makes and opens the wallet with the password
+# (pam_kwallet); autologin has none, so the first request for a secret (Online
+# Accounts, about 35 s after login) would open KWallet's create-a-wallet wizard, which
+# takes the keyboard focus from the window a test types into. The wallet below (empty,
+# and its salt) is one ksecretd 6.33 made through pam_kwallet's path, password empty.
 RUN welcome=$(rpm -q --qf '%{VERSION}' plasma-welcome) && \
     install -d /etc/skel/.config/autostart && \
     printf '[Desktop Entry]\nHidden=true\n' \
       > /etc/skel/.config/autostart/org.kde.discover.notifier.desktop && \
     printf '[General]\nLastSeenVersion=%s\n' "$welcome" > /etc/skel/.config/plasma-welcomerc && \
-    printf '[Wallet]\nEnabled=false\n' > /etc/skel/.config/kwalletrc
+    install -d -m 0700 /etc/skel/.local/share/kwalletd && \
+    printf '%s' 'S1dBTExFVAoNAA0KAAEDAgAAAAAicSYBEPfANrOqiHey3ncsUVmD7lPB1hp2U9cPPYUx25Ob1HTHloKA' | \
+      base64 -d > /etc/skel/.local/share/kwalletd/kdewallet.kwl && \
+    printf '%s' 'kv6dJtkanI9dAK99+35CSvBMlOvpCK5oxCVkrfmj0R5ct/jJ2GnnUCaKrXQI6OQko9uc8VuchtU=' | \
+      base64 -d > /etc/skel/.local/share/kwalletd/kdewallet.salt && \
+    chmod 0600 /etc/skel/.local/share/kwalletd/kdewallet.kwl \
+      /etc/skel/.local/share/kwalletd/kdewallet.salt
 
 ARG TEST_USER
 
