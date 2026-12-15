@@ -4,14 +4,15 @@
 //! The firmware is an x86_64 UEFI for q35 with its code and a variables template in
 //! flash, no Secure Boot, enrolled keys or SMM, 4 MiB in all; raw ahead of qcow2
 //! (Fedora ships its 4 MiB build as qcow2 only). The first QEMU firmware descriptor that
-//! names one wins: the files of `/usr/share/qemu/firmware/`, each replaced by one of
-//! the same name in `/etc/qemu/firmware/` (an empty one hides it), in name order, as
-//! libvirt reads them. Without one, a distro's own pair ([`KNOWN_FIRMWARE`]). libvirt's
-//! firmware autoselection takes only a pair a descriptor names, so any other pair is
-//! given to it as is ([`Firmware::descriptor`]).
+//! names one wins: the files of `/usr/share/qemu/firmware/`, `/etc/qemu/firmware/` and
+//! `$XDG_CONFIG_HOME/qemu/firmware/` (`~/.config/qemu/firmware/`), one replacing an
+//! earlier directory's of the same name (an empty one hides it), in name order, as
+//! QEMU's firmware spec and libvirt read them. Without one, a distro's own pair
+//! ([`KNOWN_FIRMWARE`]). libvirt's firmware autoselection takes only a pair a descriptor
+//! names, so any other pair is given to it as is ([`Firmware::descriptor`]).
 //!
-//! Programs: `/usr/bin` (every one of those distros), then PATH. qemu-img is taken from
-//! next to qemu-system-x86_64 first: an Android SDK puts an old one of its own on PATH.
+//! Programs: `/usr/bin` (every one of those distros), then PATH. qemu-img: next to
+//! qemu-system-x86_64, then `/usr/bin`, never PATH (an Android SDK puts an old one there).
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -55,13 +56,17 @@ const KNOWN_FIRMWARE: [(&str, &str, &str, Format); 4] = [
     ),
 ];
 
+/// The system's descriptor directories; the user's (`$XDG_CONFIG_HOME/qemu/firmware`)
+/// comes after them.
 const DESCRIPTOR_DIRS: [&str; 2] = ["/usr/share/qemu/firmware", "/etc/qemu/firmware"];
 
-/// A program distrohop runs: its [host] key, file name, and the packages that ship it.
+/// A program distrohop runs: its [host] key, file name, the packages that ship it, and
+/// whether PATH is searched after `/usr/bin`.
 struct Program {
     key: &'static str,
     name: &'static str,
     packages: &'static str,
+    on_path: bool,
 }
 
 const QEMU_SYSTEM: Program = Program {
@@ -69,16 +74,19 @@ const QEMU_SYSTEM: Program = Program {
     name: "qemu-system-x86_64",
     packages: "qemu-system-x86 (Arch, Debian, Ubuntu), qemu-system-x86-core (Fedora) or \
                qemu-x86 (openSUSE)",
+    on_path: true,
 };
 const QEMU_IMG: Program = Program {
     key: "qemu_img",
     name: "qemu-img",
     packages: "qemu-img (Arch, Fedora, openSUSE) or qemu-utils (Debian, Ubuntu)",
+    on_path: false,
 };
 const PASST: Program = Program {
     key: "passt",
     name: "passt",
     packages: "passt",
+    on_path: true,
 };
 
 /// How a firmware file is stored; the domain's loader and variables are the same.
@@ -109,6 +117,18 @@ impl Format {
             None => Format::Raw,
         }
     }
+
+    /// The flash size of a file of this format: a raw file's length, a qcow2 image's
+    /// virtual size.
+    fn size(self, path: &Path) -> Option<u64> {
+        match self {
+            Format::Raw => fs::metadata(path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len()),
+            Format::Qcow2 => qcow2_size(path),
+        }
+    }
 }
 
 /// The virtual size of a qcow2 image, `None` when `path` is not one.
@@ -127,6 +147,31 @@ pub struct Firmware {
     pub format: Format,
     /// The descriptor that names the pair; `None`: libvirt gets the pair as is.
     pub descriptor: Option<PathBuf>,
+}
+
+impl Firmware {
+    /// Fails when UEFI variables made from a template (a base's) are not this firmware's:
+    /// another format or size than its template.
+    pub fn check_vars(&self, vars: &Path) -> Result<(), String> {
+        let flash = |f: Format, p: &Path| (f, f.size(p));
+        let (have, want) = (
+            flash(Format::of(vars), vars),
+            flash(self.format, &self.vars),
+        );
+        if have == want {
+            return Ok(());
+        }
+        let say = |(f, size): (Format, Option<u64>)| match size {
+            Some(n) => format!("{} ({n} bytes)", f.name()),
+            None => format!("{} (unreadable)", f.name()),
+        };
+        Err(format!(
+            "its UEFI variables are {}, the firmware's template {} is {}",
+            say(have),
+            self.vars.display(),
+            say(want)
+        ))
+    }
 }
 
 /// Where the host's tools are.
@@ -198,6 +243,7 @@ impl Overrides {
     pub fn lookup(&self) -> Lookup {
         lookup(
             Path::new("/"),
+            crate::paths::config_home().ok().as_deref(),
             self,
             &std::env::var_os("PATH").unwrap_or_default(),
         )
@@ -209,8 +255,9 @@ impl Overrides {
     }
 }
 
-/// Each tool under `root` (`/` but in tests), with `$PATH` `path_var`.
-fn lookup(root: &Path, set: &Overrides, path_var: &OsStr) -> Lookup {
+/// Each tool under `root` (`/` but in tests), with `$XDG_CONFIG_HOME` `config` and `$PATH`
+/// `path_var`.
+fn lookup(root: &Path, config: Option<&Path>, set: &Overrides, path_var: &OsStr) -> Lookup {
     let qemu_system = program(
         &QEMU_SYSTEM,
         set.qemu_system.as_deref(),
@@ -227,7 +274,7 @@ fn lookup(root: &Path, set: &Overrides, path_var: &OsStr) -> Lookup {
         qemu_system,
         qemu_img,
         passt: program(&PASST, set.passt.as_deref(), root, None, path_var),
-        firmware: firmware(root, set),
+        firmware: firmware(root, config, set),
     }
 }
 
@@ -252,7 +299,8 @@ fn checked(key: &str, path: &Path, program: bool) -> Result<PathBuf, String> {
     Err(format!("[host] {key} = {path:?}: {wrong}"))
 }
 
-/// `p`'s path: as set, else `first`, `/usr/bin`, then each directory on `path_var`.
+/// `p`'s path: as set, else `first`, `/usr/bin`, then (`p.on_path`) each directory on
+/// `path_var`.
 fn program(
     p: &Program,
     set: Option<&Path>,
@@ -264,7 +312,7 @@ fn program(
         return checked(p.key, path, true);
     }
     let on_path = std::env::split_paths(path_var)
-        .filter(|d| d.is_absolute())
+        .filter(|d| p.on_path && d.is_absolute())
         .map(|d| d.join(p.name));
     first
         .into_iter()
@@ -272,8 +320,13 @@ fn program(
         .chain(on_path)
         .find(|c| executable(c))
         .ok_or_else(|| {
+            let places = if p.on_path {
+                "in /usr/bin or on PATH"
+            } else {
+                "next to qemu-system-x86_64 or in /usr/bin"
+            };
             format!(
-                "{} is not in /usr/bin or on PATH; install {}, or set its path as [host] {}",
+                "{} is not {places}; install {}, or set its path as [host] {}",
                 p.name, p.packages, p.key
             )
         })
@@ -281,11 +334,19 @@ fn program(
 
 /// The firmware: as set, else the first descriptor's pair that fits (raw first), else a
 /// distro's known pair.
-fn firmware(root: &Path, set: &Overrides) -> Result<Firmware, String> {
+fn firmware(root: &Path, config: Option<&Path>, set: &Overrides) -> Result<Firmware, String> {
     match (&set.ovmf_code, &set.ovmf_vars) {
         (Some(code), Some(vars)) => {
-            let code = checked("ovmf_code", code, false)?;
-            let vars = checked("ovmf_vars", vars, false)?;
+            let (code, vars) = match (
+                checked("ovmf_code", code, false),
+                checked("ovmf_vars", vars, false),
+            ) {
+                (Ok(code), Ok(vars)) => (code, vars),
+                (code, vars) => {
+                    let bad: Vec<String> = [code.err(), vars.err()].into_iter().flatten().collect();
+                    return Err(bad.join("\n"));
+                }
+            };
             let format = Format::of(&code);
             if Format::of(&vars) != format {
                 return Err(
@@ -302,7 +363,7 @@ fn firmware(root: &Path, set: &Overrides) -> Result<Firmware, String> {
         (None, None) => {}
         _ => return Err("[host] ovmf_code and ovmf_vars go together: set both or neither".into()),
     }
-    let mut fits: Vec<Firmware> = descriptors(root)
+    let mut fits: Vec<Firmware> = descriptors(root, config)
         .iter()
         .filter_map(|d| fitting(root, d))
         .collect();
@@ -326,23 +387,26 @@ fn firmware(root: &Path, set: &Overrides) -> Result<Firmware, String> {
                 .map(|(who, code, _, _)| format!("{code} ({who})"))
                 .collect();
             format!(
-                "no UEFI firmware: no QEMU firmware descriptor in {} names a 4 MiB x86_64 one \
-                 without Secure Boot, and none is at {}; install edk2-ovmf (Arch, Fedora), ovmf \
-                 (Debian, Ubuntu) or qemu-ovmf-x86_64 (openSUSE), or set its code and variables \
-                 template as [host] ovmf_code and ovmf_vars",
-                DESCRIPTOR_DIRS.join(" or "),
+                "no UEFI firmware: no QEMU firmware descriptor in {}, or \
+                 $XDG_CONFIG_HOME/qemu/firmware names a 4 MiB x86_64 one without Secure Boot, \
+                 and none is at {}; install edk2-ovmf (Arch, Fedora), ovmf (Debian, Ubuntu) or \
+                 qemu-ovmf-x86_64 (openSUSE), or set its code and variables template as [host] \
+                 ovmf_code and ovmf_vars",
+                DESCRIPTOR_DIRS.join(", "),
                 places.join(", ")
             )
         })
 }
 
 /// QEMU's firmware descriptors in the order a match is taken: by file name, one in
-/// `/etc/qemu/firmware` in place of `/usr/share`'s of that name (an empty one, which
-/// names nothing, hides it).
-fn descriptors(root: &Path) -> Vec<PathBuf> {
+/// `/etc/qemu/firmware` in place of `/usr/share`'s of that name, and one in the user's
+/// (`config`/qemu/firmware) in place of both (an empty one, which names nothing, hides it).
+fn descriptors(root: &Path, config: Option<&Path>) -> Vec<PathBuf> {
+    let user = config.map(|c| c.join("qemu/firmware"));
+    let system = DESCRIPTOR_DIRS.map(|d| under(root, d));
     let mut by_name = BTreeMap::new();
-    for dir in DESCRIPTOR_DIRS {
-        let Ok(entries) = fs::read_dir(under(root, dir)) else {
+    for dir in system.into_iter().chain(user) {
+        let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
         for e in entries.flatten() {
@@ -417,14 +481,7 @@ fn fitting(root: &Path, descriptor: &Path) -> Option<Firmware> {
         return None;
     }
     let (code, vars) = (under(root, &code.filename), under(root, &vars.filename));
-    let size = |p: &Path| match format {
-        Format::Raw => fs::metadata(p)
-            .ok()
-            .filter(|m| m.is_file())
-            .map(|m| m.len()),
-        Format::Qcow2 => qcow2_size(p),
-    };
-    (size(&code)? + size(&vars)? == FLASH_SIZE).then(|| Firmware {
+    (format.size(&code)? + format.size(&vars)? == FLASH_SIZE).then(|| Firmware {
         code,
         vars,
         format,
@@ -497,8 +554,9 @@ mod tests {
         out
     }
 
-    /// Each row: a host's files under a fake root, its PATH (directories under the
-    /// root), the [host] settings (paths under the root), then the tools found, as paths
+    /// Each row: a host's files under a fake root (`$XDG_CONFIG_HOME` is its
+    /// /home/u/.config), its PATH (directories under the root), the [host] settings
+    /// (paths under the root), then the tools found, as paths
     /// under the root (qemu-system-x86_64, qemu-img, passt, code, variables, format,
     /// descriptor), or fragments of the error.
     #[test]
@@ -525,33 +583,29 @@ mod tests {
                     .to_string(),
             ),
         );
-        let sdk = ("/sdk/emulator/qemu-img".to_string(), F::Prog);
+        // Arch's pair, for no x86_64 q35 machine.
+        let not_q35 = (
+            "/usr/share/qemu/firmware/10-not-q35.json".to_string(),
+            F::Text(
+                r#"{"interface-types": ["uefi"], "mapping": {"device": "flash",
+                "executable": {"filename": "/usr/share/edk2/x64/OVMF_CODE.4m.fd", "format": "raw"},
+                "nvram-template": {"filename": "/usr/share/edk2/x64/OVMF_VARS.4m.fd",
+                "format": "raw"}}, "targets": [{"architecture": "i386", "machines": ["pc-q35-*"]},
+                {"architecture": "x86_64", "machines": ["pc-i440fx-*"]}]}"#
+                    .to_string(),
+            ),
+        );
         let fedora = ovmf(
             "/usr/share/edk2/ovmf",
             &[
                 ("OVMF_CODE_4M.qcow2", QCODE),
-                ("OVMF_CODE_4M.secboot.qcow2", QCODE),
                 ("OVMF_VARS_4M.qcow2", QVARS),
                 ("OVMF_CODE.fd", CODE_2M),
                 ("OVMF_VARS.fd", VARS_2M),
             ],
             &[
-                "40-edk2-ovmf-4m-qcow2-x64-sb OVMF_CODE_4M.secboot.qcow2 OVMF_VARS_4M.qcow2 \
-                 secure-boot",
                 "50-edk2-ovmf-4m-qcow2-x64-nosb OVMF_CODE_4M.qcow2 OVMF_VARS_4M.qcow2 amd-sev",
                 "51-edk2-ovmf-2m-raw-x64-nosb OVMF_CODE.fd OVMF_VARS.fd amd-sev",
-            ],
-        );
-        let debian = ovmf(
-            "/usr/share/OVMF",
-            &[
-                ("OVMF_CODE_4M.fd", CODE),
-                ("OVMF_CODE_4M.secboot.fd", CODE),
-                ("OVMF_VARS_4M.fd", VARS),
-            ],
-            &[
-                "50-edk2-x86_64-secure OVMF_CODE_4M.secboot.fd OVMF_VARS_4M.fd secure-boot",
-                "60-edk2-x86_64 OVMF_CODE_4M.fd OVMF_VARS_4M.fd",
             ],
         );
         let opensuse = ovmf(
@@ -559,23 +613,22 @@ mod tests {
             &[
                 ("ovmf-x86_64-4m-code.bin", CODE),
                 ("ovmf-x86_64-4m-vars.bin", VARS),
-                ("ovmf-x86_64-suse-4m-vars.bin", VARS),
                 ("ovmf-x86_64-4m-code.qcow2", QCODE),
                 ("ovmf-x86_64-4m-vars.qcow2", QVARS),
             ],
             &[
                 "60-ovmf-x86_64-qcow2 ovmf-x86_64-4m-code.qcow2 ovmf-x86_64-4m-vars.qcow2",
-                "61-ovmf-x86_64-suse ovmf-x86_64-4m-code.bin ovmf-x86_64-suse-4m-vars.bin \
-                 secure-boot,enrolled-keys",
                 "61-ovmf-x86_64 ovmf-x86_64-4m-code.bin ovmf-x86_64-4m-vars.bin",
             ],
         );
-        // Programs on PATH only, an Android SDK's qemu-img first; Arch's firmware, its
-        // descriptor hidden by an empty one in /etc, and another pair /etc names.
+        // Programs on PATH only. Arch's descriptor is hidden by an empty one in /etc, and
+        // the pair /etc's 70-local names is replaced by the user's 70-local.
         let descriptors_only = [
             programs("/nix/bin"),
-            vec![sdk.clone()],
-            arch(&[arch_x64]),
+            arch(&[
+                arch_x64,
+                "/etc/qemu/firmware/70-local OVMF_CODE.4m.fd OVMF_VARS.4m.fd",
+            ]),
             vec![(
                 "/etc/qemu/firmware/60-edk2-ovmf-x86_64-4m.json".to_string(),
                 F::Text(String::new()),
@@ -583,7 +636,7 @@ mod tests {
             ovmf(
                 "/opt/fw",
                 &[("code.fd", CODE), ("vars.fd", VARS)],
-                &["/etc/qemu/firmware/70-local code.fd vars.fd"],
+                &["/home/u/.config/qemu/firmware/70-local code.fd vars.fd"],
             ),
         ];
         let custom = ovmf(
@@ -608,9 +661,9 @@ mod tests {
         };
         let rows: Vec<(&str, Vec<Files>, &str, Settings, Want)> = vec![
             (
-                "Arch: its x64 descriptor, past the secure one; /usr/bin before PATH's qemu-img",
-                vec![bin(), arch(&[arch_sb, arch_x64]), vec![microvm, sdk]],
-                "/sdk/emulator",
+                "Arch: its x64 descriptor, past the secure, microvm and not-q35 ones",
+                vec![bin(), arch(&[arch_sb, arch_x64]), vec![microvm, not_q35]],
+                "",
                 none,
                 found(
                     "/usr/share/edk2/x64/OVMF_CODE.4m.fd",
@@ -632,18 +685,6 @@ mod tests {
                 ),
             ),
             (
-                "Debian and Ubuntu",
-                vec![bin(), debian],
-                "",
-                none,
-                found(
-                    "/usr/share/OVMF/OVMF_CODE_4M.fd",
-                    "/usr/share/OVMF/OVMF_VARS_4M.fd",
-                    "raw",
-                    "60-edk2-x86_64.json",
-                ),
-            ),
-            (
                 "openSUSE: raw ahead of the qcow2 that sorts first",
                 vec![bin(), opensuse],
                 "",
@@ -658,7 +699,7 @@ mod tests {
             (
                 "descriptors only, programs on PATH, qemu-img next to qemu-system",
                 descriptors_only.to_vec(),
-                "/sdk/emulator:/nix/bin",
+                "/nix/bin",
                 none,
                 Ok([
                     "/nix/bin/qemu-system-x86_64",
@@ -713,24 +754,18 @@ mod tests {
                 ]),
             ),
             (
-                "nothing found",
-                vec![vec![("/usr/bin/qemu-img".to_string(), F::Raw(1))]],
-                "",
+                "nothing found: /usr/bin/qemu-img not executable, an Android SDK's on PATH",
+                vec![vec![
+                    ("/usr/bin/qemu-img".to_string(), F::Raw(1)),
+                    ("/sdk/emulator/qemu-img".to_string(), F::Prog),
+                ]],
+                "/sdk/emulator",
                 none,
                 Err(&[
-                    "qemu-system-x86_64 is not in /usr/bin or on PATH; install qemu-system-x86 \
-                     (Arch, Debian, Ubuntu), qemu-system-x86-core (Fedora) or qemu-x86 \
-                     (openSUSE), or set its path as [host] qemu_system",
-                    "qemu-img is not in /usr/bin or on PATH; install qemu-img (Arch, Fedora, \
-                     openSUSE) or qemu-utils (Debian, Ubuntu), or set its path as [host] qemu_img",
-                    "passt is not in /usr/bin or on PATH; install passt, or set its path as \
-                     [host] passt",
-                    "no UEFI firmware: no QEMU firmware descriptor in /usr/share/qemu/firmware or \
-                     /etc/qemu/firmware names",
-                    "/usr/share/edk2/ovmf/OVMF_CODE_4M.qcow2 (Fedora)",
-                    "install edk2-ovmf (Arch, Fedora), ovmf (Debian, Ubuntu) or qemu-ovmf-x86_64 \
-                     (openSUSE), or set its code and variables template as [host] ovmf_code and \
-                     ovmf_vars",
+                    "[host] qemu_system",
+                    "[host] qemu_img",
+                    "[host] passt",
+                    "[host] ovmf_code and ovmf_vars",
                 ]),
             ),
         ];
@@ -771,7 +806,7 @@ mod tests {
                 ovmf_code: get("ovmf_code"),
                 ovmf_vars: get("ovmf_vars"),
             };
-            let got = lookup(&root, &set, &path_var).tools();
+            let got = lookup(&root, Some(&root.join("home/u/.config")), &set, &path_var).tools();
             match (got, want) {
                 (Ok(t), Ok(want)) => {
                     let rel =

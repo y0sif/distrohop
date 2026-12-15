@@ -82,7 +82,8 @@ Machine-wide keys ([host] only):
   ovmf_vars = \"FILE\"                         ([host] only: looked up)
       qemu-system-x86_64, qemu-img, passt, and the UEFI firmware's code and variables
       template (both or neither), used as set. Unset: QEMU's firmware descriptors, then
-      where Arch, Fedora, Debian, Ubuntu and openSUSE put each, then PATH.
+      where Arch, Fedora, Debian, Ubuntu and openSUSE put each, then PATH (qemu-img:
+      next to qemu-system-x86_64, never PATH).
 
 Example:
   [vm]

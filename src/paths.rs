@@ -44,7 +44,12 @@ pub fn state_root() -> Result<PathBuf> {
 }
 
 pub fn config_root() -> Result<PathBuf> {
-    Ok(xdg("XDG_CONFIG_HOME", ".config")?.join("distrohop"))
+    Ok(config_home()?.join("distrohop"))
+}
+
+/// `$XDG_CONFIG_HOME`, else `~/.config`.
+pub fn config_home() -> Result<PathBuf> {
+    xdg("XDG_CONFIG_HOME", ".config")
 }
 
 pub fn uid() -> Result<u32> {

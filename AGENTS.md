@@ -37,6 +37,7 @@ cargo fmt --check
   slots a SPICE client fills. A guest's uinput never reaches the host.
 - Host audio only through a SPICE client: a sound card has spice audio, nothing else.
 - `check_domain` (`src/libvirt.rs`) checks every domain against these rules.
+- [host] paths are trusted as given: `check_domain` reads only the XML, not what they run.
 - Never write to a sealed base disk or its UEFI variables file.
 - The interactive terminal is a private tmux server (`tmux -L <domain> -f /dev/null`), never
   the user's own.

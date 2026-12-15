@@ -306,6 +306,15 @@ impl<'a> Sealed<'a> {
                 self.base_disk().display()
             );
         }
+        // The base's variables keep the format and size of the firmware it was built with.
+        if let Err(e) = tools.firmware.check_vars(&self.base_vars()) {
+            bail!(
+                "{}'s base was built with other UEFI firmware: {e}; rebuild it (delete {} \
+                 first), or change or unset [host] ovmf_code and ovmf_vars",
+                self.target.name,
+                self.dirs.base.display()
+            );
+        }
         let domain = self.target.domain();
         let t0 = Instant::now();
         if fresh {

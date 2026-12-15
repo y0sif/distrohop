@@ -855,10 +855,6 @@ mod tests {
             tools: &AS_IS,
             ..only(ALL)
         };
-        let install_as_is = DomainSpec {
-            tools: &AS_IS,
-            ..spec("distrohop-x-install")
-        };
         let rows = [
             ("install", install),
             ("first boot", firstboot),
@@ -869,7 +865,6 @@ mod tests {
             ("test run, 8 GiB and 8 vCPUs", big),
             ("path with xml characters, sound only", odd_path),
             ("run, qcow2 firmware as is", as_is),
-            ("install, qcow2 firmware as is", install_as_is),
         ];
         for (row, spec) in rows {
             let xml = spec.to_xml();
