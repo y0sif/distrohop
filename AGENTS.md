@@ -51,7 +51,7 @@ cargo fmt --check
 
 ## Gotchas
 
-- `qemu-img`: call `/usr/bin/qemu-img`, not the first one on PATH (an Android SDK ships one).
+- QEMU, passt and the firmware come from `src/tools.rs`, never PATH alone (an Android SDK's qemu-img).
 - libvirt refuses `virsh define` for an existing name without the same `<uuid>`: reuse it.
 - Image layers can't write `/etc/hostname` (podman mounts its own in every build step); the
   bootc first boot sets it. Arch layers upgrade with `pacman -Syu --ignore linux`: Bootcrew built

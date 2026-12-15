@@ -6,8 +6,11 @@ Distro hop without reinstalling.
 
 distrohop runs Linux distros and desktops in virtual machines (VMs) on your computer and resets
 them in seconds. Its main use is testing an app on the Linux setups you don't run: boot a target,
-install the app the way users do, run a scenario, check the result, reset. You can also boot a
-desktop just to try it.
+install the app the way users do, run a scenario, check the result, reset.
+
+You can also keep a target as your desktop for a while, to actually try a distro. That works,
+but distrohop is built and tested for testing apps, not for daily use, and `reset` or a rebuild
+throws the VM's disk away.
 
 Each target is built once into a sealed base, a disk image that is never written again. Every run
 boots a throwaway layer on top of it, so a reset only deletes that layer.
@@ -27,8 +30,8 @@ A target is one distro with one desktop. distrohop comes with seven:
 | `ubuntu-gnome` | Ubuntu 24.04.4 | GNOME 46 | Wayland | `disk` |
 
 `bootc`: the distro as a bootc image, an operating system packaged as a container image, which
-distrohop builds with podman and installs to a disk, in minutes. `disk`: distrohop installs the
-distro from its own installer ISO, unattended, in about an hour.
+distrohop builds with podman and installs to a disk. `disk`: distrohop downloads the distro's
+installer ISO and runs its install in a VM, unattended.
 
 Every target logs in to its desktop by itself as the user `tester`, password `tester`, who can
 use sudo inside the VM.
@@ -38,18 +41,15 @@ fields), with `recipes/` and `images/` next to it. Pass it with `--targets FILE`
 
 ## Requirements
 
-distrohop needs an x86_64 host running Arch Linux, or a distro that puts QEMU, its firmware
-and passt where Arch does, with:
+distrohop needs an x86_64 Linux host and is tested on Arch Linux. It needs:
 
 - KVM: a `/dev/kvm` your user can read and write.
 - libvirt, used as your user through its session daemon (`qemu:///session`), so no root.
   `virsh -c qemu:///session list` should work.
-- QEMU (`qemu-system-x86_64`, `qemu-img`), the OVMF UEFI firmware, and passt (the VMs'
-  network). distrohop looks for them where Arch Linux puts them: `/usr/bin/` and
-  `/usr/share/edk2/x64/OVMF_CODE.4m.fd`.
+- QEMU (`qemu-system-x86_64`, `qemu-img`), the OVMF UEFI firmware and passt (the VMs' network),
+  where Arch, Fedora, Debian, Ubuntu and openSUSE put them or your [settings](#settings) say.
 - `ssh`, `ssh-keygen`, `sha256sum` and `tmux`.
-- For `bootc` targets: rootless podman and [bcvk](https://github.com/bootc-dev/bcvk), which
-  installs a bootc image to a disk.
+- For `bootc` targets: rootless podman and [bcvk](https://github.com/bootc-dev/bcvk).
 - For `disk` targets: `curl`, `xorriso` and `openssl`.
 - To see a VM's screen: virt-manager or remote-viewer.
 
@@ -59,7 +59,9 @@ On Arch Linux:
 sudo pacman -S libvirt qemu-desktop edk2-ovmf passt podman openssh tmux curl libisoburn openssl virt-manager
 ```
 
-bcvk is in the AUR as `bootc-bcvk`.
+bcvk is in the AUR as `bootc-bcvk`. Elsewhere, QEMU, the firmware and passt are in Fedora's
+`qemu-system-x86-core qemu-img edk2-ovmf passt`, Debian's and Ubuntu's `qemu-system-x86 qemu-utils
+ovmf passt`, and openSUSE's `qemu-x86 qemu-img qemu-ovmf-x86_64 passt`.
 
 Disk: a built base takes 6 to 18 GiB (`fedora-kde` is the largest; `distrohop ls` shows each),
 plus the ISO or container images it was built from. Bases live in `~/.local/share/distrohop/`,
@@ -93,7 +95,7 @@ cargo install --path . --locked
 Build a target's base once, then boot it as often as you like:
 
 ```sh
-distrohop build arch-sway   # minutes; an installer ISO target takes about an hour
+distrohop build arch-sway   # once per target: downloads and installs it
 distrohop run arch-sway     # boots and waits for the desktop
 distrohop view arch-sway    # opens its screen in virt-manager
 distrohop ssh arch-sway     # a shell in the VM as tester
@@ -170,8 +172,8 @@ listed target's own VM runs; `--force` shuts that VM down first.
 ## Settings
 
 Settings are optional, in `~/.config/distrohop/config.toml`, and differ for you and for tests:
-sound, clipboard, USB redirection, memory, CPUs, how many VMs may run at once, and what to do when
-none is free.
+sound, clipboard, USB redirection, memory, CPUs, how many VMs may run at once, what to do when
+none is free, and where QEMU, its firmware and passt are.
 
 ```sh
 distrohop config --help        # every key, its values and defaults

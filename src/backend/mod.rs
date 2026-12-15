@@ -20,6 +20,7 @@ use anyhow::{Result, bail};
 use crate::libvirt::{Size, Spice};
 use crate::ssh::Ssh;
 use crate::targets::{BackendSpec, Catalog, Target};
+use crate::tools::Tools;
 
 /// What `distrohop ls` shows about a target's base.
 pub enum BaseState {
@@ -41,9 +42,9 @@ pub struct Booted {
 }
 
 pub trait Backend {
-    /// Builds the target's base: long, prints its progress. Fails when a base
-    /// already exists.
-    fn build(&self) -> Result<()>;
+    /// Builds the target's base with the host's `tools`: long, prints its progress.
+    /// Fails when a base already exists.
+    fn build(&self, tools: &Tools) -> Result<()>;
 
     /// Whether the base exists.
     fn base_state(&self) -> Result<BaseState>;
@@ -51,9 +52,10 @@ pub trait Backend {
     /// Starts the target's domain and returns once it has started; the caller
     /// waits for the desktop. `fresh` first throws away all state of the last run
     /// (a reset); otherwise the last run's disk is kept. The domain has `size` and a
-    /// SPICE display on 127.0.0.1 with `spice`'s extras. The caller holds a VM slot
-    /// ([`crate::onevm`]), and this domain is not running unless `fresh`.
-    fn boot(&self, fresh: bool, spice: Spice, size: Size) -> Result<Booted>;
+    /// SPICE display on 127.0.0.1 with `spice`'s extras, run by the host's `tools`. The
+    /// caller holds a VM slot ([`crate::onevm`]), and this domain is not running unless
+    /// `fresh`.
+    fn boot(&self, fresh: bool, spice: Spice, size: Size, tools: &Tools) -> Result<Booted>;
 
     /// Deletes the run's disk and UEFI variables (the domain is not running).
     fn drop_run(&self);

@@ -27,9 +27,7 @@ use crate::onevm;
 use crate::paths::TargetDirs;
 use crate::ssh::{Reply, Ssh};
 use crate::targets::Target;
-
-/// The qemu-img first on PATH can be another one (an Android SDK's): use the system's.
-pub const QEMU_IMG: &str = "/usr/bin/qemu-img";
+use crate::tools::Tools;
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(120);
 const POWEROFF_TIMEOUT: Duration = Duration::from_secs(180);
@@ -154,7 +152,7 @@ impl<'a> Sealed<'a> {
     /// Boots the unsealed base itself, read-write, in the `-firstboot` domain and
     /// waits for ssh. The domain is stopped and forgotten when the caller fails
     /// before [`FirstBoot::finish`].
-    pub fn first_boot(&self, ssh_timeout: Duration) -> Result<FirstBoot> {
+    pub fn first_boot(&self, ssh_timeout: Duration, tools: &Tools) -> Result<FirstBoot> {
         let name = format!("{}-firstboot", self.target.main_domain());
         let ssh = self.ssh()?;
         let base = self.base_disk();
@@ -175,6 +173,7 @@ impl<'a> Sealed<'a> {
             kernel_boot: None,
             cdroms: Vec::new(),
             spice: None,
+            tools,
         };
         libvirt::define(&spec, &self.dirs.build.join("firstboot.xml"))?;
         let started = Instant::now();
@@ -271,11 +270,11 @@ impl<'a> Sealed<'a> {
         }
     }
 
-    fn new_overlay(&self) -> Result<()> {
+    fn new_overlay(&self, qemu_img: &Path) -> Result<()> {
         fs::create_dir_all(&self.dirs.run)?;
         self.drop_run();
         run_tool(
-            Command::new(QEMU_IMG)
+            Command::new(qemu_img)
                 .args(["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b"])
                 .arg(self.base_disk())
                 .arg(self.overlay()),
@@ -287,7 +286,14 @@ impl<'a> Sealed<'a> {
 
     /// Boots the run's overlay, made first when missing; `fresh` throws the last
     /// run away first. `build_time` goes into the hint when there is no base.
-    pub fn boot(&self, fresh: bool, spice: Spice, size: Size, build_time: &str) -> Result<Booted> {
+    pub fn boot(
+        &self,
+        fresh: bool,
+        spice: Spice,
+        size: Size,
+        build_time: &str,
+        tools: &Tools,
+    ) -> Result<Booted> {
         if !self.sealed() {
             bail!(
                 "{0} has no base yet; build it with `distrohop build {0}` ({build_time})",
@@ -309,7 +315,7 @@ impl<'a> Sealed<'a> {
             self.drop_run();
         }
         if !self.overlay().exists() || !self.run_vars().exists() {
-            self.new_overlay()?;
+            self.new_overlay(&tools.qemu_img)?;
         }
         fs::create_dir_all(&self.dirs.logs)?;
         let console_log = &self.dirs.console_log;
@@ -332,6 +338,7 @@ impl<'a> Sealed<'a> {
             kernel_boot: None,
             cdroms: Vec::new(),
             spice: Some(spice),
+            tools,
         };
         libvirt::define(&spec, &self.dirs.run.join("domain.xml"))?;
         let reset_took = fresh.then(|| t0.elapsed());
@@ -424,16 +431,7 @@ pub fn run_tool(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
-/// Fails unless each tool is on PATH, and the system's qemu-img is installed.
-pub fn need(tools: &[&str]) -> Result<()> {
-    on_path(tools)?;
-    if !Path::new(QEMU_IMG).exists() {
-        bail!("{QEMU_IMG} is missing (qemu-img)");
-    }
-    Ok(())
-}
-
-/// Fails unless each tool is on PATH.
+/// Fails unless each tool is on PATH (QEMU, qemu-img and passt: [`crate::tools`]).
 pub fn on_path(tools: &[&str]) -> Result<()> {
     for tool in tools {
         let found = std::env::var_os("PATH")

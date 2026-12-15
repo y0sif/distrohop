@@ -24,19 +24,21 @@
 
 use std::fs::{self, File};
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use super::sealed::{Sealed, need, run_tool};
+use super::sealed::{Sealed, on_path, run_tool};
 use super::{Backend, BaseState, Booted, human_bytes};
 use crate::desktop::secs;
 use crate::interrupt;
-use crate::libvirt::{BUILD_SIZE, OVMF_VARS, Size, Spice};
+use crate::libvirt::{BUILD_SIZE, Size, Spice};
 use crate::onevm;
 use crate::ssh::{Ssh, sh_quote};
 use crate::targets::{BootcSpec, Catalog, Target};
+use crate::tools::Tools;
 
 const SSH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
@@ -108,8 +110,9 @@ impl<'a> Bootc<'a> {
     }
 
     /// `bcvk to-disk`: bootc installs the image into the base qcow2 from inside
-    /// an ephemeral VM, with systemd-boot on a composefs root.
-    fn install(&self, image: &str) -> Result<()> {
+    /// an ephemeral VM, with systemd-boot on a composefs root. The base's UEFI
+    /// variables are the firmware's template `vars`.
+    fn install(&self, image: &str, vars_template: &Path) -> Result<()> {
         let dirs = &self.base.dirs;
         let disk = self.base.base_disk();
         fs::create_dir_all(&dirs.base)?;
@@ -151,7 +154,8 @@ impl<'a> Bootc<'a> {
         // fallback path (Bootcrew images register no boot entry).
         let vars = self.base.base_vars();
         let _ = fs::remove_file(&vars);
-        fs::copy(OVMF_VARS, &vars).with_context(|| format!("copying {OVMF_VARS}"))?;
+        fs::copy(vars_template, &vars)
+            .with_context(|| format!("copying {}", vars_template.display()))?;
         fs::set_permissions(&vars, fs::Permissions::from_mode(0o644))?;
         Ok(())
     }
@@ -181,8 +185,8 @@ impl<'a> Bootc<'a> {
     }
 
     /// Boots the installed base once: hostname, facts for the build log, poweroff.
-    fn first_boot(&self) -> Result<Duration> {
-        let fb = self.base.first_boot(SSH_TIMEOUT)?;
+    fn first_boot(&self, tools: &Tools) -> Result<Duration> {
+        let fb = self.base.first_boot(SSH_TIMEOUT, tools)?;
         let script = format!(
             "{}set -e
 S true 2>/dev/null # sudo's first-use lecture
@@ -201,9 +205,9 @@ df -h /sysroot | tail -n 1
 }
 
 impl Backend for Bootc<'_> {
-    fn build(&self) -> Result<()> {
+    fn build(&self, tools: &Tools) -> Result<()> {
         self.base.check_unbuilt()?;
-        need(&["podman", "bcvk", "virsh", "ssh", "ssh-keygen", "sha256sum"])?;
+        on_path(&["podman", "bcvk", "virsh", "ssh", "ssh-keygen", "sha256sum"])?;
         let dirs = &self.base.dirs;
         for dir in [&dirs.build, &dirs.logs] {
             fs::create_dir_all(dir)?;
@@ -216,11 +220,11 @@ impl Backend for Bootc<'_> {
         onevm::check()?;
         self.base.drop_all_runs();
         let t_install = Instant::now();
-        self.install(&image)?;
+        self.install(&image, &tools.firmware.vars)?;
         let install_took = t_install.elapsed();
         self.base
             .log(&format!("installed in {}", secs(install_took)));
-        let first_boot_took = self.first_boot()?;
+        let first_boot_took = self.first_boot(tools)?;
         self.base.seal()?;
         self.base.log(&format!(
             "built in {:.1} min (images {}, install {}, first boot {}); base {}",
@@ -237,8 +241,8 @@ impl Backend for Bootc<'_> {
         Ok(self.base.base_state())
     }
 
-    fn boot(&self, fresh: bool, spice: Spice, size: Size) -> Result<Booted> {
-        self.base.boot(fresh, spice, size, "a few minutes")
+    fn boot(&self, fresh: bool, spice: Spice, size: Size, tools: &Tools) -> Result<Booted> {
+        self.base.boot(fresh, spice, size, "a few minutes", tools)
     }
 
     fn drop_run(&self) {

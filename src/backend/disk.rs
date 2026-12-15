@@ -15,12 +15,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use super::sealed::{BuildDomain, QEMU_IMG, Sealed, need, run_tool};
+use super::sealed::{BuildDomain, Sealed, on_path, run_tool};
 use super::{Backend, BaseState, Booted, human_bytes, iso};
 use crate::desktop::{self, secs};
 use crate::libvirt::{self, BUILD_SIZE, DomainSpec, KernelBoot, Size, Spice};
 use crate::ssh::{Reply, Ssh, sh_quote};
 use crate::targets::{Catalog, DiskSpec, Installer, Target};
+use crate::tools::Tools;
 use crate::{guest, interrupt};
 use crate::{onevm, paths};
 
@@ -339,7 +340,13 @@ impl<'a> Disk<'a> {
         format!("{}-install", self.target().main_domain())
     }
 
-    fn install(&self, iso: &Path, seed: &Path, kind: &InstallerKind) -> Result<Duration> {
+    fn install(
+        &self,
+        iso: &Path,
+        seed: &Path,
+        kind: &InstallerKind,
+        tools: &Tools,
+    ) -> Result<Duration> {
         let (kernel, initrd, cmdline) = self.extract_boot(iso, kind)?;
         let mut cdroms = vec![iso];
         match kind.seed {
@@ -353,7 +360,7 @@ impl<'a> Disk<'a> {
             let _ = fs::remove_file(f);
         }
         run_tool(
-            Command::new(QEMU_IMG)
+            Command::new(&tools.qemu_img)
                 .args(["create", "-q", "-f", "qcow2"])
                 .arg(&base)
                 .arg(format!("{}G", self.spec.disk_gib)),
@@ -379,6 +386,7 @@ impl<'a> Disk<'a> {
             }),
             cdroms,
             spice: None,
+            tools,
         };
         libvirt::define(&spec, &self.base.dirs.build.join("install.xml"))?;
         let t0 = Instant::now();
@@ -467,8 +475,8 @@ impl<'a> Disk<'a> {
 
     /// Boots the installed base once: the installer's leftover work, then facts
     /// for the build log, fstrim, poweroff.
-    fn first_boot(&self, kind: &InstallerKind) -> Result<Duration> {
-        let fb = self.base.first_boot(SSH_TIMEOUT)?;
+    fn first_boot(&self, kind: &InstallerKind, tools: &Tools) -> Result<Duration> {
+        let fb = self.base.first_boot(SSH_TIMEOUT, tools)?;
         let (name, ssh, t0) = (fb.domain.name.clone(), &fb.ssh, fb.started);
         let d = desktop::lookup(&self.target().desktop)?;
         let waited = ssh.script(kind.first_boot_wait)?;
@@ -516,10 +524,10 @@ impl<'a> Disk<'a> {
 }
 
 impl Backend for Disk<'_> {
-    fn build(&self) -> Result<()> {
+    fn build(&self, tools: &Tools) -> Result<()> {
         self.base.check_unbuilt()?;
         self.catalog.check_swap(self.target())?;
-        need(&[
+        on_path(&[
             "virsh",
             "xorriso",
             "ssh",
@@ -545,7 +553,7 @@ impl Backend for Disk<'_> {
         if !(installed.exists() && self.base.base_disk().exists()) {
             let _ = fs::remove_file(&first_booted);
             let seed = self.make_seed(&public_key, &kind)?;
-            let took = self.install(&iso, &seed, &kind)?;
+            let took = self.install(&iso, &seed, &kind, tools)?;
             self.base.log(&format!(
                 "install done in {:.1} min",
                 took.as_secs_f64() / 60.0
@@ -557,7 +565,7 @@ impl Backend for Disk<'_> {
                 .log("install already done, going on with the first boot");
         }
         if !first_booted.exists() {
-            let took = self.first_boot(&kind)?;
+            let took = self.first_boot(&kind, tools)?;
             self.base.log(&format!(
                 "first boot done in {:.1} min",
                 took.as_secs_f64() / 60.0
@@ -588,8 +596,8 @@ impl Backend for Disk<'_> {
         Ok(self.base.base_state())
     }
 
-    fn boot(&self, fresh: bool, spice: Spice, size: Size) -> Result<Booted> {
-        self.base.boot(fresh, spice, size, "about an hour")
+    fn boot(&self, fresh: bool, spice: Spice, size: Size, tools: &Tools) -> Result<Booted> {
+        self.base.boot(fresh, spice, size, "about an hour", tools)
     }
 
     fn drop_run(&self) {
@@ -608,7 +616,7 @@ impl Backend for Disk<'_> {
 /// Types `line` and Enter on a running domain's serial console: `virsh console` in the
 /// private tmux server `socket` ([`guest::tmux`]); the server is gone when this returns.
 fn type_on_serial(domain: &str, socket: &str, line: &str) -> Result<()> {
-    need(&["tmux"])?;
+    on_path(&["tmux"])?;
     let tmux = |args: &[&str]| guest::tmux_run(socket, args);
     // LC_ALL=C: virsh's messages in English, the one this waits for too.
     tmux(&[

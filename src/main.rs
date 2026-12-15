@@ -13,6 +13,7 @@ mod runner;
 mod scenario;
 mod ssh;
 mod targets;
+mod tools;
 
 use std::fs;
 use std::path::PathBuf;
@@ -236,11 +237,13 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Build { target } => {
             let t = catalog.get(&target)?;
             let b = for_target(t, &catalog)?;
-            let q = load(&[])?.queue(Use::current(Use::Interactive));
+            let config = load(&[])?;
+            let tools = config.tool_paths().find()?;
+            let q = config.queue(Use::current(Use::Interactive));
             let mine = BUILD_DOMAINS.map(|(suffix, _)| format!("{}{suffix}", t.main_domain()));
             let what = format!("distrohop build {target}");
             let _slot = onevm::claim(&what, &mine, &[], &[], libvirt::BUILD_SIZE.memory_mib, &q)?;
-            b.build()
+            b.build(&tools)
         }
         Cmd::Run { target, set } => {
             let (t, s) = booted_vm(&catalog, &load(&set.set)?, &target)?;
@@ -524,6 +527,7 @@ fn boot(catalog: &Catalog, t: &Target, fresh: bool, s: &Settings, sets: &[String
         return Ok(());
     }
     s.fits(&config::Host::read()?)?;
+    let tools = s.tool_paths.find()?;
     // A target's own VM and its test VM forward the same ssh port.
     let sibling = t.as_instance(match t.instance {
         Instance::Main => Instance::Test,
@@ -545,7 +549,7 @@ fn boot(catalog: &Catalog, t: &Target, fresh: bool, s: &Settings, sets: &[String
     s.check_host()?;
     let ssh = b.ssh()?;
     let t0 = Instant::now();
-    let booted = b.boot(fresh, s.spice(), s.size())?;
+    let booted = b.boot(fresh, s.spice(), s.size(), &tools)?;
     let ready = match after_start(t, &ssh, booted.started, &dirs, s) {
         Err(e) if interrupt::interrupted() => {
             let _ = libvirt::destroy(&domain);

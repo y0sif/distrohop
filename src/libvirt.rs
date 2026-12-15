@@ -27,10 +27,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
+use crate::tools::Tools;
+
 pub const URI: &str = "qemu:///session";
-pub const OVMF_CODE: &str = "/usr/share/edk2/x64/OVMF_CODE.4m.fd";
-pub const OVMF_VARS: &str = "/usr/share/edk2/x64/OVMF_VARS.4m.fd";
-const EMULATOR: &str = "/usr/bin/qemu-system-x86_64";
 
 fn virsh(args: &[&str]) -> Command {
     let mut cmd = Command::new("virsh");
@@ -245,7 +244,7 @@ pub struct DomainSpec<'a> {
     /// The uuid libvirt already has for `name`, if defined.
     pub uuid: Option<&'a str>,
     pub disk: &'a Path,
-    /// UEFI variables file; created from OVMF's template when missing.
+    /// UEFI variables file; created from the firmware's template when missing.
     pub nvram: &'a Path,
     pub serial_log: &'a Path,
     /// Host port on 127.0.0.1 forwarded to the guest's port 22.
@@ -256,6 +255,8 @@ pub struct DomainSpec<'a> {
     pub cdroms: Vec<&'a Path>,
     /// A run's SPICE display on 127.0.0.1 (`distrohop view`); `None` for a build's.
     pub spice: Option<Spice>,
+    /// The emulator, the firmware and passt.
+    pub tools: &'a Tools,
 }
 
 fn esc(s: &str) -> String {
@@ -311,20 +312,27 @@ impl DomainSpec<'_> {
         };
         // qemu's option syntax doubles a comma inside a value.
         let net_socket = self.net_socket.to_string_lossy().replace(',', ",,");
+        let fw = &self.tools.firmware;
+        // libvirt's firmware autoselection takes only a pair a descriptor names; any
+        // other pair goes to libvirt as is.
+        let (os, features) = match fw.descriptor {
+            Some(_) => (
+                " firmware='efi'",
+                "\n    <firmware>\n      <feature enabled='no' name='enrolled-keys'/>\n      \
+                 <feature enabled='no' name='secure-boot'/>\n    </firmware>",
+            ),
+            None => ("", ""),
+        };
         format!(
             "<domain type='kvm' xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'>
   <name>{name}</name>{uuid}
   <memory unit='MiB'>{memory}</memory>
   <currentMemory unit='MiB'>{memory}</currentMemory>
   <vcpu placement='static'>{vcpus}</vcpu>
-  <os firmware='efi'>
-    <type arch='x86_64' machine='q35'>hvm</type>
-    <firmware>
-      <feature enabled='no' name='enrolled-keys'/>
-      <feature enabled='no' name='secure-boot'/>
-    </firmware>
-    <loader readonly='yes' secure='no' type='pflash' format='raw'>{OVMF_CODE}</loader>
-    <nvram template='{OVMF_VARS}' templateFormat='raw' format='raw'>{nvram}</nvram>{kernel}
+  <os{os}>
+    <type arch='x86_64' machine='q35'>hvm</type>{features}
+    <loader readonly='yes' secure='no' type='pflash' format='{format}'>{code}</loader>
+    <nvram template='{vars}' templateFormat='{format}' format='{format}'>{nvram}</nvram>{kernel}
   </os>
   <features><acpi/><apic/><vmport state='off'/></features>
   <cpu mode='host-passthrough' check='none' migratable='on'/>
@@ -337,7 +345,7 @@ impl DomainSpec<'_> {
   <on_reboot>restart</on_reboot>
   <on_crash>destroy</on_crash>
   <devices>
-    <emulator>{EMULATOR}</emulator>
+    <emulator>{emulator}</emulator>
     <disk type='file' device='disk'>
       <driver name='qemu' type='qcow2' discard='unmap'/>
       <source file='{disk}'/>
@@ -363,7 +371,11 @@ impl DomainSpec<'_> {
             name = esc(self.name),
             memory = self.size.memory_mib,
             vcpus = self.size.vcpus,
+            format = fw.format.name(),
+            code = p(&fw.code),
+            vars = p(&fw.vars),
             nvram = p(self.nvram),
+            emulator = p(&self.tools.qemu_system),
             disk = p(self.disk),
             serial_log = p(self.serial_log),
             net_socket = esc(&net_socket),
@@ -398,7 +410,6 @@ impl DomainSpec<'_> {
 
 /// The nameserver a guest is given in place of a host resolver on loopback.
 const GUEST_DNS: &str = "10.0.2.3";
-const PASST: &str = "/usr/bin/passt";
 
 /// Where a domain's passt listens for qemu.
 pub fn net_socket(domain: &str) -> Result<PathBuf> {
@@ -416,18 +427,16 @@ pub struct Passt {
 
 impl Passt {
     pub fn start(spec: &DomainSpec) -> Result<Passt> {
-        if !Path::new(PASST).exists() {
-            bail!("{PASST} is missing (passt, the guests' network)");
-        }
         let pidfile = spec.net_socket.with_extension("pid");
         // One left from an earlier start of this domain would hold the ssh port.
         kill_passt(&pidfile);
         let _ = fs::remove_file(spec.net_socket);
-        let out = Command::new(PASST)
+        let passt = &spec.tools.passt;
+        let out = Command::new(passt)
             .args(spec.passt_args(&pidfile))
             .stdin(Stdio::null())
             .output()
-            .context("running passt")?;
+            .with_context(|| format!("running {}", passt.display()))?;
         if !out.status.success() {
             bail!(
                 "passt failed: {}",
@@ -737,7 +746,28 @@ fn memory_kib(xml: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use super::*;
+    use crate::tools::{Firmware, Format};
+
+    /// Tools with a firmware pair a descriptor names (`descriptor`) or one given as is.
+    fn tools(descriptor: bool, format: Format) -> Tools {
+        Tools {
+            qemu_system: "/usr/bin/qemu-system-x86_64".into(),
+            qemu_img: "/usr/bin/qemu-img".into(),
+            passt: "/usr/bin/passt".into(),
+            firmware: Firmware {
+                code: format!("/fw/CODE.{}", format.name()).into(),
+                vars: format!("/fw/VARS.{}", format.name()).into(),
+                format,
+                descriptor: descriptor.then(|| "/fw/60-x64.json".into()),
+            },
+        }
+    }
+
+    static DESCRIBED: LazyLock<Tools> = LazyLock::new(|| tools(true, Format::Raw));
+    static AS_IS: LazyLock<Tools> = LazyLock::new(|| tools(false, Format::Qcow2));
 
     fn spec<'a>(name: &'a str) -> DomainSpec<'a> {
         DomainSpec {
@@ -752,6 +782,7 @@ mod tests {
             kernel_boot: None,
             cdroms: Vec::new(),
             spice: None,
+            tools: &DESCRIBED,
         }
     }
 
@@ -764,7 +795,8 @@ mod tests {
     /// Every kind of domain distrohop defines passes [`check_domain`], has the size,
     /// graphics, sound and SPICE's extras its settings ask for (graphics only in a run),
     /// its network through its passt (the ssh forward on 127.0.0.1, the gateway not
-    /// mapped to the host), and keeps its uuid on a redefine.
+    /// mapped to the host), keeps its uuid on a redefine, and has its firmware under
+    /// libvirt's autoselection when a descriptor names it, else as is.
     #[test]
     fn domain_xml_keeps_safety_invariants() {
         let kernel = KernelBoot {
@@ -819,6 +851,14 @@ mod tests {
                 ..Spice::default()
             })
         };
+        let as_is = DomainSpec {
+            tools: &AS_IS,
+            ..only(ALL)
+        };
+        let install_as_is = DomainSpec {
+            tools: &AS_IS,
+            ..spec("distrohop-x-install")
+        };
         let rows = [
             ("install", install),
             ("first boot", firstboot),
@@ -828,11 +868,36 @@ mod tests {
             ("test run, usb redirection only", usb_only),
             ("test run, 8 GiB and 8 vCPUs", big),
             ("path with xml characters, sound only", odd_path),
+            ("run, qcow2 firmware as is", as_is),
+            ("install, qcow2 firmware as is", install_as_is),
         ];
         for (row, spec) in rows {
             let xml = spec.to_xml();
             let s = spec.spice.unwrap_or_default();
             let count = |pat: &str| xml.matches(pat).count();
+            let fw = &spec.tools.firmware;
+            let f = fw.format.name();
+            let autoselected = usize::from(fw.descriptor.is_some());
+            assert_eq!(
+                (
+                    count("<os firmware='efi'>"),
+                    count("<feature enabled='no' name='secure-boot'/>"),
+                    count(&format!(
+                        "<loader readonly='yes' secure='no' type='pflash' format='{f}'>{}</loader>",
+                        fw.code.display()
+                    )),
+                    count(&format!(
+                        "<nvram template='{}' templateFormat='{f}' format='{f}'>",
+                        fw.vars.display()
+                    )),
+                    count(&format!(
+                        "<emulator>{}</emulator>",
+                        spec.tools.qemu_system.display()
+                    )),
+                ),
+                (autoselected, autoselected, 1, 1, 1),
+                "{row}: firmware and emulator"
+            );
             let Size { memory_mib, vcpus } = spec.size;
             assert_eq!(
                 (

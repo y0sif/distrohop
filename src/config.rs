@@ -15,6 +15,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::libvirt::{Size, Spice};
 use crate::onevm::{OtherVms, Queue};
+use crate::tools::Overrides;
 
 /// The key reference, shown by `distrohop config --help`.
 pub const REFERENCE: &str = "\
@@ -74,6 +75,14 @@ Machine-wide keys ([host] only):
   max_vms = 1 or more                        ([host] only: 1)
       How many distrohop VMs may run at once, a build's included.
       The lowest limit of the commands and VMs running wins; no file or --set raises it.
+  qemu_system = \"FILE\"                       ([host] only: looked up)
+  qemu_img = \"FILE\"                          ([host] only: looked up)
+  passt = \"FILE\"                             ([host] only: looked up)
+  ovmf_code = \"FILE\"                         ([host] only: looked up)
+  ovmf_vars = \"FILE\"                         ([host] only: looked up)
+      qemu-system-x86_64, qemu-img, passt, and the UEFI firmware's code and variables
+      template (both or neither), used as set. Unset: QEMU's firmware descriptors, then
+      where Arch, Fedora, Debian, Ubuntu and openSUSE put each, then PATH.
 
 Example:
   [vm]
@@ -177,6 +186,8 @@ enum Kind {
     OneOf(&'static [&'static str]),
     /// A whole number, at least this.
     Int(u32),
+    /// An absolute path.
+    Path,
 }
 
 /// Where a key is set, with its built-in defaults.
@@ -187,8 +198,8 @@ enum Defaults {
     Vm(Option<&'static str>, Option<&'static str>),
     /// A key of a use, for every target: [vm], [interactive] and [test] only.
     Use(&'static str, &'static str),
-    /// Machine-wide: [host] only.
-    Host(&'static str),
+    /// Machine-wide: [host] only; `None`: looked up ([`crate::tools`]).
+    Host(Option<&'static str>),
 }
 
 struct Key {
@@ -256,7 +267,32 @@ const KEYS: &[Key] = &[
     Key {
         name: "max_vms",
         kind: Kind::Int(1),
-        defaults: Defaults::Host("1"),
+        defaults: Defaults::Host(Some("1")),
+    },
+    Key {
+        name: "qemu_system",
+        kind: Kind::Path,
+        defaults: Defaults::Host(None),
+    },
+    Key {
+        name: "qemu_img",
+        kind: Kind::Path,
+        defaults: Defaults::Host(None),
+    },
+    Key {
+        name: "passt",
+        kind: Kind::Path,
+        defaults: Defaults::Host(None),
+    },
+    Key {
+        name: "ovmf_code",
+        kind: Kind::Path,
+        defaults: Defaults::Host(None),
+    },
+    Key {
+        name: "ovmf_vars",
+        kind: Kind::Path,
+        defaults: Defaults::Host(None),
     },
 ];
 
@@ -288,6 +324,8 @@ impl Key {
             (Kind::OneOf(choices), toml::Value::String(s)) if choices.contains(&s.as_str()) => {
                 Ok(s.clone())
             }
+            (Kind::Path, toml::Value::String(s)) if s.starts_with('/') => Ok(s.clone()),
+            (Kind::Path, _) => Err(format!("{} must be an absolute path, not {v}", self.name)),
             (Kind::OneOf(choices), _) => {
                 let quoted: Vec<String> = choices.iter().map(|c| format!("{c:?}")).collect();
                 Err(format!(
@@ -382,6 +420,8 @@ pub struct Settings {
     pub cpus: u32,
     /// How the VM gets its slot ([`crate::onevm`]).
     pub queue: Queue,
+    /// [host]'s paths of QEMU, passt and the firmware; the rest are looked up at boot.
+    pub tool_paths: Overrides,
 }
 
 impl Settings {
@@ -648,7 +688,7 @@ impl Config {
             };
             let mut e = Entry {
                 key: k.name,
-                value: default.to_string(),
+                value: default.unwrap_or_default().to_string(),
                 source: "built-in".to_string(),
             };
             if let Some(v) = self.file.get(Section::Host, k.name) {
@@ -692,6 +732,25 @@ impl Config {
             memory_mib: value("memory").parse().unwrap_or_default(),
             cpus: value("cpus").parse().unwrap_or_default(),
             queue: self.queue(u),
+            tool_paths: self.tool_paths(),
+        }
+    }
+
+    /// The tools' paths [host] sets.
+    pub fn tool_paths(&self) -> Overrides {
+        let entries = self.host_entries();
+        let set = |name: &str| {
+            entries
+                .iter()
+                .find(|e| e.key == name && !e.value.is_empty())
+                .map(|e| PathBuf::from(&e.value))
+        };
+        Overrides {
+            qemu_system: set("qemu_system"),
+            qemu_img: set("qemu_img"),
+            passt: set("passt"),
+            ovmf_code: set("ovmf_code"),
+            ovmf_vars: set("ovmf_vars"),
         }
     }
 
@@ -735,7 +794,35 @@ impl Config {
             };
             (head, self.entries(target, u))
         });
-        let host = ("machine-wide ([host]):".to_string(), self.host_entries());
+        // The tools' paths: as set, else as looked up.
+        let found = self.tool_paths().lookup();
+        let descriptor = found
+            .firmware
+            .as_ref()
+            .ok()
+            .and_then(|f| f.descriptor.as_ref());
+        let mut host = self.host_entries();
+        for e in &mut host {
+            match (found.path(e.key), e.value.is_empty()) {
+                (Some(Ok(path)), unset) => {
+                    e.value = path.display().to_string();
+                    if unset {
+                        e.source = match (descriptor, e.key) {
+                            (Some(d), "ovmf_code" | "ovmf_vars") => {
+                                format!("looked up: descriptor {}", d.display())
+                            }
+                            _ => "looked up".to_string(),
+                        };
+                    }
+                }
+                (Some(Err(())), true) => {
+                    e.value = "-".to_string();
+                    e.source = "not found: see below".to_string();
+                }
+                _ => {}
+            }
+        }
+        let host = ("machine-wide ([host]):".to_string(), host);
         for (head, entries) in blocks.into_iter().chain([host]) {
             out.push_str(&format!("\n{head}\n"));
             let w = entries.iter().map(|e| e.key.len()).max().unwrap_or(0);
@@ -743,6 +830,12 @@ impl Config {
             for e in entries {
                 out.push_str(&format!("  {:w$}  {:wv$}  {}\n", e.key, e.value, e.source));
             }
+        }
+        if let Err(e) = found.tools() {
+            out.push_str(&format!(
+                "\nnot found:\n  {}\n",
+                format!("{e:#}").replace('\n', "\n  ")
+            ));
         }
         if target.is_none() && !self.targets.is_empty() {
             let names: Vec<&str> = self.targets.keys().map(String::as_str).collect();
@@ -1093,6 +1186,27 @@ mod tests {
                 &[],
                 Err(&["config.toml", "[target.arch-sway.host]: unknown section"]),
             ),
+            (
+                "a tool's path by --set",
+                None,
+                &["host.qemu_img=/opt/qemu/bin/qemu-img"],
+                Ok((
+                    None,
+                    Use::Test,
+                    "qemu_img",
+                    "/opt/qemu/bin/qemu-img",
+                    "flag --set host.qemu_img",
+                )),
+            ),
+            (
+                "a tool's path that is not absolute",
+                Some("[host]\novmf_code = \"OVMF_CODE.fd\"\n"),
+                &[],
+                Err(&[
+                    "config.toml",
+                    "[host] ovmf_code must be an absolute path, not \"OVMF_CODE.fd\"",
+                ]),
+            ),
         ];
         for (row, text, sets, want) in rows {
             let sets: Vec<String> = sets.iter().map(|s| s.to_string()).collect();
@@ -1132,6 +1246,7 @@ mod tests {
                 Kind::Bool => "true | false".to_string(),
                 Kind::OneOf(c) => c.iter().map(|v| show(v)).collect::<Vec<_>>().join(" | "),
                 Kind::Int(min) => format!("{min} or more"),
+                Kind::Path => "\"FILE\"".to_string(),
             };
             let defaults = match k.defaults {
                 Defaults::Vm(Some(i), Some(t)) | Defaults::Use(i, t) => {
@@ -1140,7 +1255,9 @@ mod tests {
                 Defaults::Vm(Some(i), None) => format!("([interactive] only: {})", show(i)),
                 Defaults::Vm(None, Some(t)) => format!("([test] only: {})", show(t)),
                 Defaults::Vm(None, None) => panic!("{}: a key of no use", k.name),
-                Defaults::Host(h) => format!("([host] only: {})", show(h)),
+                Defaults::Host(h) => {
+                    format!("([host] only: {})", h.map_or("looked up".to_string(), show))
+                }
             };
             let heading = match k.defaults {
                 Defaults::Vm(..) => "Keys of a target's VM",

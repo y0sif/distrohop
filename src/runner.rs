@@ -112,6 +112,8 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
     for (vm, s) in &vms {
         s.fits(&host).with_context(|| vm.name.clone())?;
     }
+    // Each boot looks them up again; a missing one fails here, before any VM stops.
+    a.config.tool_paths().find()?;
     // The listed targets' VMs: their own are stopped below (with --force), and their
     // test VMs are this test's.
     let ours: Vec<String> = targets
