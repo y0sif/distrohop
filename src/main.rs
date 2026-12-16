@@ -49,8 +49,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// List every target (each distro with each desktop it has a layer for), whether its
-    /// maintainers tested it, its base and VM
+    /// List every target, listed in a targets file or composed (each bootc distro with each
+    /// desktop it has a layer for), whether its maintainers tested it, its base and VM
     Ls,
     /// Build a target's base
     Build { target: String },

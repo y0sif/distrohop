@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::desktop::session_prelude;
+use crate::desktop::{group, session_prelude};
 use crate::interrupt;
 use crate::libvirt;
 use crate::ssh::{Ssh, sh_quote};
@@ -62,14 +62,16 @@ until {focus}; do
   sleep 0.2
 done
 ",
-            focus = d.focus
+            focus = group(&d.focus)
         )
     };
+    // The terminal runs in a shell of its own in a new session, so all of it is detached.
+    let terminal = format!("title=$1 cmd=$2\n{}", group(&d.terminal));
     let script = format!(
         "{prelude}title={title}
 cmd={cmd}
 rm -f {pidfile}
-setsid -f {terminal} >/dev/null 2>&1 </dev/null
+setsid -f bash -c {terminal} distrohop-terminal \"$title\" \"$cmd\" >/dev/null 2>&1 </dev/null
 i=0
 until [ -s {pidfile} ]; do
   i=$((i+1)); [ $i -lt 100 ] || {{ echo \"the terminal for window $title did not start its command\" >&2; exit 1; }}
@@ -79,7 +81,7 @@ done
 ",
         prelude = session_prelude(t),
         cmd = sh_quote(&cmd),
-        terminal = d.terminal,
+        terminal = sh_quote(&terminal),
     );
     let out = ssh
         .script(&script)

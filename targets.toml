@@ -10,22 +10,27 @@
 #   from             image its layer builds on
 #   layer            its layer, under images/; a composed target's layers are this one,
 #                    images/<distro>-<desktop> and images/testkit (user and password tester)
-#   number           1 to 99, never changed: a composed target's ssh port is
-#                    22000 + 100 x its distro's number + its desktop's number
+#   number           1 to 99, never changed: a composed target's ssh port is 22000 +
+#                    100 x its distro's number + its desktop's; yours take 50 to 99 (one
+#                    you redefine may keep its own), distrohop's 1 to 49
 #
-# desktops/<name>.toml, a desktop. Its shell runs as the guest user, in the session; in a
-# """ string a backslash ending a line joins the next one, in a ''' string it stays as is.
-#   number           1 to 99, never changed (see [[distro]])
+# desktops/<name>.toml, a desktop. Its shell runs as the guest user: per_boot, tweaks,
+# reload, terminal and focus in the session, answers and wake over plain ssh (no DISPLAY,
+# WAYLAND_DISPLAY or SWAYSOCK).
+#   number           as a distro's (see [[distro]])
 #   session          "wayland" or "x11", a composed target's
 #   process          the session's main process
 #   answers          exits 0 once the desktop is up, and sets $detail ("GNOME Shell 46")
+#   frame_check      default true: then also wait for a frame that is not the boot screen
+#   wake             optional, makes a screen still dark after that draw; S <cmd> is sudo
 #   terminal         opens a window titled $title running sh -c "$cmd"
 #   focus            optional, exits 0 once that window has the keyboard focus, giving it
 #                    the focus if it can
 #   per_boot         optional, run after every boot; tweaks: after it, for tests (nothing
-#                    blanks or locks); reload, wake, frame_check: src/desktop.rs
+#                    blanks or locks)
+#   reload           optional, run last, one by one: make the desktop read what they wrote
 #
-# [[target]]:
+# [[target]], or only name and ssh_port to pin the port of the composed target of that name:
 #   name             used in commands, libvirt domain names and data dirs ([a-z0-9-])
 #   distro, version  the distro and its release
 #   desktop          a desktop in desktops/
@@ -72,9 +77,6 @@ version = "45"
 from = "quay.io/fedora/fedora-bootc:45"
 layer = "fedora"
 number = 2
-
-# arch-sway, arch-hyprland and fedora-kde are listed to keep their ssh ports; composed,
-# they would get 22102, 22105 and 22204.
 
 [[target]]
 name = "ubuntu-gnome"
@@ -150,47 +152,17 @@ recipe = "nixos-gnome"
 # A Rust build from source in a 4 GiB VM (Nix installs build from source) needs the swap.
 swap_gib = 8
 
+# arch-sway, arch-hyprland and fedora-kde keep their ssh ports; composed, they would get
+# 22102, 22105 and 22204.
+
 [[target]]
 name = "arch-sway"
-distro = "arch"
-version = "rolling"
-desktop = "sway"
-session = "wayland"
-backend = "bootc"
 ssh_port = 2298
-user = "tester"
-password = "tester"
-
-[target.bootc]
-from = "ghcr.io/bootcrew/arch-bootc:latest"
-layers = ["arch", "arch-sway", "testkit"]
 
 [[target]]
 name = "arch-hyprland"
-distro = "arch"
-version = "rolling"
-desktop = "hyprland"
-session = "wayland"
-backend = "bootc"
 ssh_port = 2302
-user = "tester"
-password = "tester"
-
-[target.bootc]
-from = "ghcr.io/bootcrew/arch-bootc:latest"
-layers = ["arch", "arch-hyprland", "testkit"]
 
 [[target]]
 name = "fedora-kde"
-distro = "fedora"
-version = "45"
-desktop = "kde"
-session = "wayland"
-backend = "bootc"
 ssh_port = 2303
-user = "tester"
-password = "tester"
-
-[target.bootc]
-from = "quay.io/fedora/fedora-bootc:45"
-layers = ["fedora", "fedora-kde", "testkit"]

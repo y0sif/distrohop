@@ -37,14 +37,14 @@ pub struct Desktop {
     pub session: Session,
     /// The session's main process, run by the guest user.
     pub process: String,
-    /// Shell run once the process is up: exits non-zero until the desktop answers,
-    /// and sets `detail` for the report.
+    /// Shell run over plain ssh, without the session's environment, once the process
+    /// is up: exits non-zero until the desktop answers, and sets `detail` for the report.
     pub answers: String,
     /// Also wait for a frame that is not the boot splash.
     #[serde(default = "yes")]
     pub frame_check: bool,
-    /// Shell run, with `S` (sudo) defined, when the screen is still dark after the
-    /// frame wait: makes the desktop draw. Empty: nothing to try.
+    /// Shell run over plain ssh, with `S` (sudo) defined, when the screen is still dark
+    /// after the frame wait: makes the desktop draw. Empty: nothing to try.
     #[serde(default)]
     pub wake: String,
     /// Run in the session (its environment, as [`session_prelude`] gives it) after
@@ -62,8 +62,8 @@ pub struct Desktop {
     /// when it starts) skips no write.
     #[serde(default)]
     pub reload: Vec<String>,
-    /// Shell that opens a terminal window titled `$title` running `sh -c "$cmd"`,
-    /// detached; run with the session's environment.
+    /// Shell that opens a terminal window titled `$title` running `sh -c "$cmd"`; run
+    /// with the session's environment, detached, in a `bash` of its own.
     pub terminal: String,
     /// Shell that exits 0 once the window titled `$title` has the keyboard focus,
     /// giving it the focus if it can. Empty when the desktop lets no client do
@@ -117,6 +117,12 @@ impl Desktop {
             .collect();
         format!("{}|{}", self.process, wrapped.replace('.', "\\."))
     }
+}
+
+/// A desktop file's shell `s` as one command: a `# comment` in it can't take in what
+/// follows, and `&&`, `||` and redirections apply to all of its lines.
+pub fn group(s: &str) -> String {
+    format!("{{\n{s}\n}}")
 }
 
 /// Shell that gives what follows it the guest user's graphical session, as a
@@ -184,7 +190,7 @@ pgrep -u {user} -x {pattern} >/dev/null || exit 1
 echo \"$detail, {session} session $sid $state\"",
         session = t.session,
         pattern = sh_quote(&t.desktop.process_pattern()),
-        answers = t.desktop.answers,
+        answers = group(&t.desktop.answers),
     )
 }
 
@@ -274,7 +280,7 @@ pub fn wait_ready(
     if d.frame_check {
         on_screen = wait_frame(&domain, scratch, started)?;
         if on_screen.is_none() && !d.wake.is_empty() {
-            let wake = format!("{}{}", sudo_prelude(&t.password), d.wake);
+            let wake = format!("{}{}\n", sudo_prelude(&t.password), group(&d.wake));
             match ssh.script(&wake) {
                 Ok(_) => {
                     on_screen = wait_frame(&domain, scratch, started)?;
@@ -292,17 +298,18 @@ pub fn wait_ready(
             );
         }
     }
-    let writes: Vec<&str> = [
+    let writes: Vec<String> = [
         d.per_boot.as_str(),
         if tweaks { d.tweaks.as_str() } else { "" },
     ]
     .into_iter()
     .filter(|s| !s.is_empty())
+    .map(group)
     .collect();
     let steps: Vec<String> = (!writes.is_empty())
         .then(|| writes.join(" && "))
         .into_iter()
-        .chain(d.reload.iter().cloned())
+        .chain(d.reload.iter().filter(|s| !s.is_empty()).map(|s| group(s)))
         .map(|s| format!("{s} || rc=1\n"))
         .collect();
     if !steps.is_empty()
