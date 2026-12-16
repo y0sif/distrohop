@@ -23,7 +23,7 @@ Bump `version` in `Cargo.toml` (and `Cargo.lock`), merge, tag `vX.Y.Z` on main a
 `.github/workflows/release.yml` builds the static musl binary, fails unless the tag is `v` + that
 version, and drafts a release with `distrohop-linux-x86_64.tar.gz` and `SHA256SUMS`: add the notes,
 publish. Then `cargo publish`, and update the AUR's `distrohop` (`pkgver`, the tag archive's
-`sha256sums`) and `distrohop-git`, each with `makepkg --printsrcinfo > .SRCINFO`.
+`sha256sums`, `makepkg --printsrcinfo > .SRCINFO`); `distrohop-git` follows the tags by itself.
 
 ## How it works
 
