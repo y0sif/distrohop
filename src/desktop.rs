@@ -187,7 +187,7 @@ done
 [ -n \"$sid\" ] || exit 1
 state=$(loginctl show-session \"$sid\" -p State --value)
 pgrep -u {user} -x {pattern} >/dev/null || exit 1
-{answers}
+{answers} || exit 1
 echo \"$detail, {session} session $sid $state\"",
         session = t.session,
         pattern = sh_quote(&t.desktop.process_pattern()),
