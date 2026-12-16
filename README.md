@@ -44,26 +44,28 @@ fields), with `recipes/` and `images/` next to it. Pass it with `--targets FILE`
 distrohop needs an x86_64 Linux host and is tested on Arch Linux. It needs:
 
 - KVM: a `/dev/kvm` your user can read and write.
-- libvirt, used as your user through its session daemon (`qemu:///session`), so no root.
-  `virsh -c qemu:///session list` should work.
+- libvirt's session daemon, as your user (no root): `virsh -c qemu:///session list` should work.
 - QEMU (`qemu-system-x86_64`, `qemu-img`), the OVMF UEFI firmware and passt (the VMs' network),
   where Arch, Fedora, Debian, Ubuntu and openSUSE put them or your [settings](#settings) say.
 - `ssh`, `ssh-keygen`, `sha256sum` and `tmux`.
-- For `bootc` targets: rootless podman and [bcvk](https://github.com/bootc-dev/bcvk).
+- For `bootc` targets: rootless podman, [bcvk](https://github.com/bootc-dev/bcvk) and virtiofsd.
 - For `disk` targets: `curl`, `xorriso` and `openssl`.
 - To see a VM's screen: virt-manager or remote-viewer.
 
-On Arch Linux:
+On Arch Linux (bcvk is in the AUR as `bootc-bcvk`):
 
 ```sh
 sudo pacman -S libvirt qemu-desktop edk2-ovmf passt podman openssh tmux curl libisoburn openssl virt-manager
 ```
 
-bcvk is in the AUR as `bootc-bcvk` and in Fedora as `bcvk`. Elsewhere, QEMU, the firmware and
-passt are in Fedora's `qemu-system-x86-core qemu-img edk2-ovmf passt`, Debian's and Ubuntu's
-`qemu-system-x86 qemu-utils ovmf passt`, and openSUSE's `qemu-x86 qemu-img qemu-ovmf-x86_64 passt`.
-Ubuntu 24.04's passt can't carry the VMs' network and its virtiofsd is too old for bcvk: set a
-current [passt](https://passt.top) as `[host] passt` and a current virtiofsd as `VIRTIOFSD_BIN`.
+Elsewhere, libvirt, QEMU, the firmware and passt are Fedora's `libvirt-daemon-driver-qemu
+libvirt-client qemu-system-x86-core qemu-img edk2-ovmf passt` and Ubuntu's `libvirt-daemon
+libvirt-clients qemu-system-x86 qemu-utils ovmf passt`; QEMU, the firmware and passt are Debian's
+`qemu-system-x86 qemu-utils ovmf passt` and openSUSE's `qemu-x86 qemu-img qemu-ovmf-x86_64 passt`.
+For `bootc` targets, Fedora has `bcvk` and `virtiofsd`, Ubuntu `virtiofsd`. Ubuntu 24.04's
+passt can't carry the VMs' network and its virtiofsd is too old for bcvk: set a current
+[passt](https://passt.top) as `[host] passt`, and give `distrohop build` a current virtiofsd in its
+environment as `VIRTIOFSD_BIN`.
 
 Disk: a built base takes 6 to 18 GiB in `~/.local/share/distrohop/` (`distrohop ls` shows each),
 plus the ISO (in `~/.cache/distrohop/`) or container images it was built from.

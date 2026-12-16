@@ -242,7 +242,7 @@ impl Backend for Bootc<'_> {
     }
 
     fn boot(&self, fresh: bool, spice: Spice, size: Size, tools: &Tools) -> Result<Booted> {
-        self.base.boot(fresh, spice, size, "a few minutes", tools)
+        self.base.boot(fresh, spice, size, tools)
     }
 
     fn drop_run(&self) {

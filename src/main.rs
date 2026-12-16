@@ -50,7 +50,7 @@ struct Cli {
 enum Cmd {
     /// List the targets, their bases and VMs
     Ls,
-    /// Build a target's base (minutes for a bootc target, about an hour for a disk one)
+    /// Build a target's base
     Build { target: String },
     /// Boot a target and wait for its desktop; keeps the disk of its last run
     Run {

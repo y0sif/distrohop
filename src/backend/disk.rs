@@ -597,7 +597,7 @@ impl Backend for Disk<'_> {
     }
 
     fn boot(&self, fresh: bool, spice: Spice, size: Size, tools: &Tools) -> Result<Booted> {
-        self.base.boot(fresh, spice, size, "about an hour", tools)
+        self.base.boot(fresh, spice, size, tools)
     }
 
     fn drop_run(&self) {

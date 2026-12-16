@@ -827,6 +827,11 @@ mod tests {
                         name,
                     ];
                     assert_eq!(got, want, "{row}");
+                    // A base's UEFI variables: its template's pass, raw 4 MiB ones only raw.
+                    let (fw, raw) = (&t.firmware, root.join("raw-vars"));
+                    File::create(&raw).and_then(|f| f.set_len(540_672)).unwrap();
+                    assert_eq!(fw.check_vars(&fw.vars), Ok(()), "{row}");
+                    assert_eq!(fw.check_vars(&raw).is_ok(), want[5] == "raw", "{row}");
                 }
                 (Err(e), Err(frags)) => {
                     let msg = format!("{e:#}");

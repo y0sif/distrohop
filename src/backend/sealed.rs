@@ -285,18 +285,11 @@ impl<'a> Sealed<'a> {
     }
 
     /// Boots the run's overlay, made first when missing; `fresh` throws the last
-    /// run away first. `build_time` goes into the hint when there is no base.
-    pub fn boot(
-        &self,
-        fresh: bool,
-        spice: Spice,
-        size: Size,
-        build_time: &str,
-        tools: &Tools,
-    ) -> Result<Booted> {
+    /// run away first.
+    pub fn boot(&self, fresh: bool, spice: Spice, size: Size, tools: &Tools) -> Result<Booted> {
         if !self.sealed() {
             bail!(
-                "{0} has no base yet; build it with `distrohop build {0}` ({build_time})",
+                "{0} has no base yet; build it with `distrohop build {0}`",
                 self.target.name
             );
         }
