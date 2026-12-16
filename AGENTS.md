@@ -17,6 +17,14 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
+## Release
+
+Bump `version` in `Cargo.toml` (and `Cargo.lock`), merge, tag `vX.Y.Z` on main and push the tag.
+`.github/workflows/release.yml` builds the static musl binary, fails unless the tag is `v` + that
+version, and drafts a release with `distrohop-linux-x86_64.tar.gz` and `SHA256SUMS`: add the notes,
+publish. Then `cargo publish`, and update the AUR's `distrohop` (`pkgver`, the tag archive's
+`sha256sums`) and `distrohop-git`, each with `makepkg --printsrcinfo > .SRCINFO`.
+
 ## How it works
 
 - **Targets**: a distro with a desktop, listed in `targets.toml` or composed from a

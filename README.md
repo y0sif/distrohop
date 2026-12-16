@@ -44,7 +44,7 @@ those of the same name.
 
 ## Requirements
 
-distrohop needs an x86_64 Linux host and is tested on Arch Linux. It needs:
+distrohop runs on x86_64 Linux hosts. It needs:
 
 - KVM: a `/dev/kvm` your user can read and write.
 - libvirt's session daemon, as your user (no root): `virsh -c qemu:///session list` should work.
@@ -76,22 +76,26 @@ RAM: one VM runs at a time by default, with 4 GiB and 4 CPUs.
 
 ## Install
 
-distrohop is one Rust binary. Install it with cargo (Rust 1.88 or newer):
+distrohop is one binary that carries the targets, their files and the built-in scenarios, so it
+needs no other files. The release binary is static and runs on any x86_64 Linux:
 
 ```sh
-cargo install --git https://github.com/y0sif/distrohop --locked
+curl -fLO https://github.com/y0sif/distrohop/releases/latest/download/distrohop-linux-x86_64.tar.gz
+tar -xzf distrohop-linux-x86_64.tar.gz distrohop
+install -Dm755 distrohop ~/.local/bin/distrohop
 ```
 
-The binary carries the targets, their files and the built-in scenarios, so it needs no other
-files.
-
 <details>
-<summary>From a checkout</summary>
+<summary>Arch Linux (AUR) and cargo</summary>
+
+The AUR packages pull in what distrohop always needs, and list what bootc and disk targets add
+as optional dependencies. cargo needs Rust 1.88 or newer.
 
 ```sh
-git clone https://github.com/y0sif/distrohop
-cd distrohop
-cargo install --path . --locked
+yay -S distrohop        # the latest release
+yay -S distrohop-git    # the main branch
+cargo install distrohop --locked
+cargo install --git https://github.com/y0sif/distrohop --locked   # the main branch
 ```
 
 </details>
