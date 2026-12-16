@@ -413,7 +413,7 @@ const GUEST_DNS: &str = "10.0.2.3";
 
 /// Where a domain's passt listens for qemu.
 pub fn net_socket(domain: &str) -> Result<PathBuf> {
-    Ok(crate::paths::runtime_dir()?.join(format!("{domain}.passt.sock")))
+    Ok(crate::paths::passt_dir()?.join(format!("{domain}.passt.sock")))
 }
 
 /// A domain's network: a passt process distrohop starts right before the domain,

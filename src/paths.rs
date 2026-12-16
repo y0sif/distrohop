@@ -7,11 +7,11 @@
 //! console logs and build logs.
 //! The settings file is `$XDG_CONFIG_HOME/distrohop/config.toml` ([`crate::config`]).
 //! Downloads go to `$XDG_CACHE_HOME/distrohop/`, the artifacts of `distrohop test`
-//! runs to `$XDG_STATE_HOME/distrohop/runs/`, the VM lock and passt's sockets to
-//! `$XDG_RUNTIME_DIR/distrohop/`.
+//! runs to `$XDG_STATE_HOME/distrohop/runs/`, the VM lock to `$XDG_RUNTIME_DIR/distrohop/`,
+//! passt's sockets to `/tmp/distrohop-<uid>/` ([`passt_dir`]).
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
@@ -58,7 +58,28 @@ pub fn uid() -> Result<u32> {
         .uid())
 }
 
-/// `$XDG_RUNTIME_DIR/distrohop` (the VM lock, passt's sockets), else a private
+/// `/tmp/distrohop-<uid>`, private: passt's sockets and pid files. AppArmor's passt
+/// profile (Debian, Ubuntu) lets passt write in /tmp and the home directory only, SELinux's
+/// (Fedora) in /tmp and the runtime directory but not below the home directory.
+pub fn passt_dir() -> Result<PathBuf> {
+    let uid = uid()?;
+    let dir = PathBuf::from(format!("/tmp/distrohop-{uid}"));
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(e).with_context(|| format!("creating {}", dir.display()));
+        }
+        _ => {}
+    }
+    // /tmp is shared: not another user's directory, or a link.
+    let m = fs::symlink_metadata(&dir).with_context(|| format!("reading {}", dir.display()))?;
+    if !m.is_dir() || m.uid() != uid {
+        bail!("{} is not a directory of yours", dir.display());
+    }
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
+/// `$XDG_RUNTIME_DIR/distrohop` (the VM lock, a scenario's tmux), else a private
 /// directory under the temp dir.
 pub fn runtime_dir() -> Result<PathBuf> {
     let dir = match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
