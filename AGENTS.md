@@ -58,11 +58,11 @@ cargo fmt --check
 - libvirt refuses `virsh define` for an existing name without the same `<uuid>`: reuse it.
 - Image layers can't write `/etc/hostname` (podman mounts its own in every build step); the
   bootc first boot sets it. Arch layers upgrade with `pacman -Syu --ignore linux`: Bootcrew built
-  the initramfs for the base image's kernel.
+  the initramfs for the base image's kernel. Its pacman.conf skips `/usr/share/doc` (NoExtract).
 - Fedora's bootc image differs from a plain install (read-only `/usr/local` and `/opt`, groups
   in `/usr/lib/group`): see `images/fedora/Containerfile`. Fedora layers keep `/var/log`'s
   directories (why: `images/fedora-kde/Containerfile`).
-- KDE layer: what it changes from stock, and why, in `images/fedora-kde/Containerfile`.
+- A desktop layer says in its Containerfile what it changes from stock (popups), and why.
 - Ubuntu disk recipe: boot the base once before sealing (cloud-init installs snaps on first
   boot), disable systemd-networkd, mark gnome-initial-setup done for the guest user.
 - Ubuntu recipe: no updater runs at boot; how, in `recipes/ubuntu-gnome/user-data.in`.
@@ -71,6 +71,6 @@ cargo fmt --check
 - Gentoo recipe: the Handbook's install, no updater at boot; in `recipes/gentoo-sway/install.sh.in`.
 - NixOS recipe: typed on the ISO's serial console (`Typed`, `src/backend/disk.rs`); in `recipes/nixos-gnome/`.
 - OpenRC guests have no systemd user manager: see `session_prelude` and `mic_setup`.
-- GNOME, Cinnamon, KDE and Xfce blank, lock or sleep when idle, and Hyprland's first config
-  shows a warning bar: off under `desktop_tweaks` (`tweaks` in `desktops/<name>.toml`).
+- Idle blanking, locks and sleep, and Hyprland's first-config warning bar: off under
+  `desktop_tweaks` (`tweaks` in `desktops/<name>.toml`).
 - GNOME Shell 46 can stall dark at start when a keyboard appears: see `wake` in `desktops/gnome.toml`.

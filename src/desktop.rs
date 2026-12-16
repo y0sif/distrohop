@@ -349,8 +349,10 @@ mod tests {
     fn process_pattern_matches_the_wrapped_comm() {
         let rows = [
             ("cinnamon", "cinnamon|\\.cinnamon-wrapp"),
+            ("cosmic", "cosmic-comp|\\.cosmic-comp-wr"),
             ("gnome", "gnome-shell|\\.gnome-shell-wr"),
             ("hyprland", "Hyprland|\\.Hyprland-wrapp"),
+            ("i3", "i3|\\.i3-wrapped"),
             ("kde", "plasmashell|\\.plasmashell-wr"),
             ("sway", "sway|\\.sway-wrapped"),
             ("xfce", "xfce4-session|\\.xfce4-session-"),

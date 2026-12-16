@@ -1,0 +1,41 @@
+# COSMIC (Wayland): the cosmic group, as Arch's COSMIC page installs it, with COSMIC
+# Greeter's greetd logging the guest user in at boot. vulkan-swrast is the Vulkan driver
+# COSMIC needs, for a VM with no 3D. No secret store: gnome-keyring is only an optional
+# dependency of Arch's COSMIC. spice-vdagent gives a SPICE viewer clipboard and resize: its
+# udev rule starts the daemon when the VM has the agent channel, and its user unit starts
+# the session agent with the graphical session. cosmic-term is the terminal.
+ARG BASE
+FROM ${BASE}
+
+RUN --mount=type=tmpfs,dst=/tmp \
+    --mount=type=tmpfs,dst=/usr/lib/sysimage/cache/pacman/pkg \
+    pacman -Syu --noconfirm --needed --ignore linux \
+      cosmic vulkan-swrast mesa spice-vdagent && \
+    rm -rf /usr/lib/sysimage/log/* /var/log/* /var/cache/* && \
+    systemctl enable cosmic-greeter.service && \
+    systemctl set-default graphical.target
+
+# For the guest user (the test kit copies /etc/skel to its home): COSMIC's first-login
+# setup done. It opens at every login until it is, and every run would be a first login.
+RUN install -d /etc/skel/.config && \
+    touch /etc/skel/.config/cosmic-initial-setup-done
+
+# COSMIC Greeter's greetd logs in through a PAM service of its own: login's, plus the
+# session type Wayland, which COSMIC Greeter sets for the sessions it starts. greetd's
+# initial session (the autologin) sets none, and logind would register a tty session.
+RUN printf '%s\n' '#%PAM-1.0' \
+      'auth       include      login' \
+      'account    include      login' \
+      'session    required     pam_env.so readenv=0 conffile=/etc/greetd/cosmic-greetd-env.conf' \
+      'session    include      login' \
+      > /etc/pam.d/cosmic-greetd && \
+    printf 'XDG_SESSION_TYPE DEFAULT=wayland\n' > /etc/greetd/cosmic-greetd-env.conf && \
+    sed -i 's/^service = "login"$/service = "cosmic-greetd"/' /etc/greetd/cosmic-greeter.toml && \
+    grep -qx 'service = "cosmic-greetd"' /etc/greetd/cosmic-greeter.toml
+
+ARG TEST_USER
+
+# COSMIC Greeter's greetd logs the guest user in at boot.
+RUN test -n "$TEST_USER" && \
+    printf '\n[initial_session]\ncommand = "start-cosmic"\nuser = "%s"\n' "$TEST_USER" \
+      >> /etc/greetd/cosmic-greeter.toml

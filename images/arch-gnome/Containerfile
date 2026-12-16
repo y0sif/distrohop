@@ -1,0 +1,37 @@
+# GNOME (Wayland): the gnome group, as Arch's GNOME page installs it, with GDM logging the
+# guest user in at boot. gnome-terminal is the terminal (desktops/gnome.toml; the group's
+# own is GNOME Console). spice-vdagent gives a SPICE viewer clipboard and resize: its udev
+# rule starts the daemon when the VM has the agent channel, and its user unit starts the
+# session agent with the graphical session.
+ARG BASE
+FROM ${BASE}
+
+RUN --mount=type=tmpfs,dst=/tmp \
+    --mount=type=tmpfs,dst=/usr/lib/sysimage/cache/pacman/pkg \
+    pacman -Syu --noconfirm --needed --ignore linux \
+      gnome gnome-terminal mesa spice-vdagent && \
+    rm -rf /usr/lib/sysimage/log/* /var/log/* /var/cache/* && \
+    systemctl enable gdm.service && \
+    systemctl set-default graphical.target
+
+# For the guest user (the test kit copies /etc/skel to its home): GNOME Shell's welcome
+# dialog seen, in the user's dconf database, as after a first login (every run would be
+# one, and the dialog takes the keyboard); and the empty-password login keyring, as in
+# recipes/ubuntu-gnome/user-data.in, which says why.
+RUN --mount=type=tmpfs,dst=/tmp \
+    shell=$(pacman -Q gnome-shell) && shell=${shell#gnome-shell } && shell=${shell#*:} && \
+    printf "[org/gnome/shell]\nwelcome-dialog-last-shown-version='%s'\n" "${shell%-*}" \
+      > /tmp/shell && \
+    install -d /etc/skel/.config/dconf && \
+    dconf compile /etc/skel/.config/dconf/user /tmp && \
+    install -d /etc/skel/.local/share && \
+    install -d -m 0700 /etc/skel/.local/share/keyrings && \
+    printf '[keyring]\ndisplay-name=Login\nctime=0\nmtime=0\nlock-on-idle=false\nlock-after=false\n' \
+      > /etc/skel/.local/share/keyrings/login.keyring && \
+    chmod 0600 /etc/skel/.local/share/keyrings/login.keyring
+
+ARG TEST_USER
+
+RUN test -n "$TEST_USER" && \
+    printf '%s\n' '[daemon]' 'AutomaticLoginEnable=True' "AutomaticLogin=$TEST_USER" \
+      > /etc/gdm/custom.conf

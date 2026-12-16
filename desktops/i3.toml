@@ -1,0 +1,15 @@
+number = 7
+session = "x11"
+process = "i3"
+# The IPC socket is $I3SOCK in the session: $XDG_RUNTIME_DIR/i3/ipc-socket.<pid>.
+answers = '''
+pid=$(pgrep -u "$(id -u)" -xo i3) && sock="/run/user/$(id -u)/i3/ipc-socket.$pid" && i3-msg -s "$sock" -t get_outputs 2>/dev/null | grep -q '"active":true' || exit 1
+detail="i3 $(i3-msg -s "$sock" -t get_version | sed -n 's/.*"human_readable":"\([^ "]*\).*/\1/p')"
+'''
+# i3 draws no wallpaper: its screen is black but for the bar.
+frame_check = false
+# i3 has no idle blanking or lock of its own; the X server's screensaver blanks the
+# display after 10 min, and its DPMS turns it off.
+tweaks = "xset s off -dpms"
+terminal = 'xterm -T "$title" -e sh -c "$cmd"'
+focus = 'i3-msg "[title=\"^$title\$\"] focus" >/dev/null 2>&1; [ "$(xdotool getactivewindow getwindowname 2>/dev/null)" = "$title" ]'

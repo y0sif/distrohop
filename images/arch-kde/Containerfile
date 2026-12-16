@@ -1,0 +1,37 @@
+# KDE Plasma (Wayland): plasma-meta, as Arch's KDE page installs it, with Plasma Login
+# Manager (in plasma-meta) logging the guest user in at boot. konsole is the terminal,
+# noto-fonts Plasma's font. spice-vdagent gives a SPICE viewer clipboard and resize: its
+# udev rule starts the daemon when the VM has the agent channel, and its user unit starts
+# the session agent with the graphical session.
+ARG BASE
+FROM ${BASE}
+
+RUN --mount=type=tmpfs,dst=/tmp \
+    --mount=type=tmpfs,dst=/usr/lib/sysimage/cache/pacman/pkg \
+    pacman -Syu --noconfirm --needed --ignore linux \
+      plasma-meta konsole noto-fonts mesa spice-vdagent && \
+    rm -rf /usr/lib/sysimage/log/* /var/log/* /var/cache/* && \
+    systemctl enable plasmalogin.service && \
+    systemctl set-default graphical.target
+
+# For the guest user (the test kit copies /etc/skel to its home): the Welcome Center seen,
+# and the empty-password KDE wallet; why both, in images/fedora-kde/Containerfile, whose
+# wallet (made by the same kwallet, 6.33) this is.
+RUN welcome=$(pacman -Q plasma-welcome) && welcome=${welcome#plasma-welcome } && \
+    install -d /etc/skel/.config && \
+    printf '[General]\nLastSeenVersion=%s\n' "${welcome%-*}" > /etc/skel/.config/plasma-welcomerc && \
+    install -d /etc/skel/.local/share && \
+    install -d -m 0700 /etc/skel/.local/share/kwalletd && \
+    printf '%s' 'S1dBTExFVAoNAA0KAAEDAgAAAAAicSYBEPfANrOqiHey3ncsUVmD7lPB1hp2U9cPPYUx25Ob1HTHloKA' | \
+      base64 -d > /etc/skel/.local/share/kwalletd/kdewallet.kwl && \
+    printf '%s' 'kv6dJtkanI9dAK99+35CSvBMlOvpCK5oxCVkrfmj0R5ct/jJ2GnnUCaKrXQI6OQko9uc8VuchtU=' | \
+      base64 -d > /etc/skel/.local/share/kwalletd/kdewallet.salt && \
+    chmod 0600 /etc/skel/.local/share/kwalletd/kdewallet.kwl \
+      /etc/skel/.local/share/kwalletd/kdewallet.salt
+
+ARG TEST_USER
+
+RUN test -n "$TEST_USER" && \
+    install -d /etc/plasmalogin.conf.d && \
+    printf '%s\n' '[Autologin]' "User=$TEST_USER" 'Session=plasma' \
+      > /etc/plasmalogin.conf.d/50-distrohop-autologin.conf

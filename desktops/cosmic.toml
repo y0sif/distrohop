@@ -1,0 +1,23 @@
+number = 8
+session = "wayland"
+process = "cosmic-comp"
+# cosmic-session starts the settings daemon once the compositor is up.
+answers = """
+gdbus call --session --dest com.system76.CosmicSettingsDaemon \
+  --object-path /com/system76/CosmicSettingsDaemon \
+  --method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1 || exit 1
+detail="COSMIC $(cosmic-session --version 2>/dev/null | cut -d' ' -f2)"
+"""
+# The power button (`distrohop stop`) opens a "Shut down now?" dialog, and nobody answers:
+# it shuts down instead (the user's system action wins over the default).
+per_boot = '''
+d=~/.config/cosmic/com.system76.CosmicSettings.Shortcuts/v1 && mkdir -p "$d" && printf '%s\n' '{ PowerOff: "systemctl poweroff" }' > "$d/system_actions"
+'''
+# cosmic-idle turns the display off and locks after 15 min idle, and suspends after 30.
+tweaks = '''
+d=~/.config/cosmic/com.system76.CosmicIdle/v1 && mkdir -p "$d" && echo None > "$d/screen_off_time" && echo None > "$d/suspend_on_ac_time"
+'''
+# cosmic-term takes no title: the command sets it first, with an escape sequence.
+terminal = '''cosmic-term -- sh -c 'printf "\033]2;%s\007" "$0"; exec sh -c "$1"' "$title" "$cmd"'''
+# No focus: cosmic-comp takes no focus requests from clients; a window launched from the
+# session gets the focus.

@@ -36,6 +36,10 @@ const EMBEDDED_FILES: &[(&str, &str)] = &[
         include_str!("../desktops/cinnamon.toml"),
     ),
     (
+        "desktops/cosmic.toml",
+        include_str!("../desktops/cosmic.toml"),
+    ),
+    (
         "desktops/gnome.toml",
         include_str!("../desktops/gnome.toml"),
     ),
@@ -43,6 +47,7 @@ const EMBEDDED_FILES: &[(&str, &str)] = &[
         "desktops/hyprland.toml",
         include_str!("../desktops/hyprland.toml"),
     ),
+    ("desktops/i3.toml", include_str!("../desktops/i3.toml")),
     ("desktops/kde.toml", include_str!("../desktops/kde.toml")),
     ("desktops/sway.toml", include_str!("../desktops/sway.toml")),
     ("desktops/xfce.toml", include_str!("../desktops/xfce.toml")),
@@ -95,8 +100,28 @@ const EMBEDDED_FILES: &[(&str, &str)] = &[
         include_str!("../images/arch/Containerfile"),
     ),
     (
+        "images/arch-cinnamon/Containerfile",
+        include_str!("../images/arch-cinnamon/Containerfile"),
+    ),
+    (
+        "images/arch-cosmic/Containerfile",
+        include_str!("../images/arch-cosmic/Containerfile"),
+    ),
+    (
+        "images/arch-gnome/Containerfile",
+        include_str!("../images/arch-gnome/Containerfile"),
+    ),
+    (
         "images/arch-hyprland/Containerfile",
         include_str!("../images/arch-hyprland/Containerfile"),
+    ),
+    (
+        "images/arch-i3/Containerfile",
+        include_str!("../images/arch-i3/Containerfile"),
+    ),
+    (
+        "images/arch-kde/Containerfile",
+        include_str!("../images/arch-kde/Containerfile"),
     ),
     (
         "images/arch-sway/Containerfile",
@@ -830,7 +855,7 @@ layers = ["arch", "arch-sway", "testkit"]
         let dup_name = format!("{UBUNTU}{}", UBUNTU.replace("2297", "2299"));
         let dup_port = format!("{UBUNTU}{}", SWAY.replace("2298", "2297"));
         let xfce = include_str!("../desktops/xfce.toml");
-        let lxqt = xfce.replace("number = 6", "number = 7");
+        let lxqt = xfce.replace("number = 6", "number = 99");
         let layer = "ARG BASE\nFROM ${BASE}\n";
         type Files = Vec<(&'static str, String)>;
         type Want<'a> = Result<&'a [(&'a str, u16)], &'a str>;
@@ -842,7 +867,12 @@ layers = ["arch", "arch-sway", "testkit"]
                 "an empty file adds nothing",
                 file(""),
                 Ok(&[
+                    ("arch-cinnamon", 22103),
+                    ("arch-cosmic", 22108),
+                    ("arch-gnome", 22101),
                     ("arch-hyprland", 2302),
+                    ("arch-i3", 22107),
+                    ("arch-kde", 22104),
                     ("arch-sway", 2298),
                     ("arch-xfce", 22106),
                     ("fedora-kde", 2303),
@@ -881,7 +911,7 @@ layers = ["arch", "arch-sway", "testkit"]
                     ("desktops/lxqt.toml", lxqt.clone()),
                     ("images/arch-lxqt/Containerfile", layer.to_string()),
                 ],
-                Ok(&[("arch-lxqt", 22107), ("arch-xfce", 22106)]),
+                Ok(&[("arch-lxqt", 22199), ("arch-xfce", 22106)]),
             ),
             (
                 "a desktop next to the file wins over the built-in one",
@@ -889,7 +919,7 @@ layers = ["arch", "arch-sway", "testkit"]
                     ("targets.toml", String::new()),
                     ("desktops/xfce.toml", lxqt.clone()),
                 ],
-                Ok(&[("arch-xfce", 22107)]),
+                Ok(&[("arch-xfce", 22199)]),
             ),
             (
                 "a distro in the file wins over the built-in one",
@@ -924,7 +954,7 @@ layers = ["arch", "arch-sway", "testkit"]
                     ("targets.toml", String::new()),
                     (
                         "desktops/lxqt.toml",
-                        "number = 7\nsession = \"x11\"\nprocess = \"a\"\nanswers = \"b\"\n"
+                        "number = 99\nsession = \"x11\"\nprocess = \"a\"\nanswers = \"b\"\n"
                             .to_string(),
                     ),
                 ],
