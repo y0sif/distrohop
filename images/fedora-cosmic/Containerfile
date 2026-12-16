@@ -20,7 +20,8 @@ RUN --mount=type=tmpfs,dst=/tmp \
 
 # For the guest user (the test kit copies /etc/skel to its home): COSMIC's first-login
 # setup done. It opens at every login until it is, and every run would be a first login.
-RUN install -d /etc/skel/.config && \
+RUN grep -qF .config/cosmic-initial-setup-done /usr/bin/cosmic-initial-setup && \
+    install -d /etc/skel/.config && \
     touch /etc/skel/.config/cosmic-initial-setup-done
 
 # COSMIC Greeter's greetd logs in through a PAM service of its own: COSMIC Greeter's, plus
@@ -44,6 +45,8 @@ ARG TEST_PASSWORD
 # started with the user's service manager and opened with the guest's password as its
 # systemd credential (why: images/fedora-sway/Containerfile).
 RUN test -n "$TEST_USER" && test -n "$TEST_PASSWORD" && \
+    grep -qx 'ImportCredential=oo7.keyring-encryption-password' /usr/lib/systemd/user/oo7-daemon.service && \
+    ! grep -q '^\[initial_session\]' /etc/greetd/cosmic-greeter.toml && \
     systemctl --global enable oo7-daemon.service && \
     printf '\n[initial_session]\ncommand = "start-cosmic"\nuser = "%s"\n' "$TEST_USER" \
       >> /etc/greetd/cosmic-greeter.toml && \

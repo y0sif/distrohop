@@ -4,6 +4,7 @@
 # name wins. `distrohop ls` lists them all.
 #
 # tested             the targets this file's maintainers tested; `distrohop ls` marks them
+#                    (a built-in one only while your files change no part of it)
 #
 # [[distro]], a bootc distro targets are composed on:
 #   name, version    the distro and its release
@@ -28,7 +29,8 @@
 #                    the focus if it can
 #   per_boot         optional, run after every boot; tweaks: after it, for tests (nothing
 #                    blanks or locks)
-#   reload           optional, run last, one by one: make the desktop read what they wrote
+#   reload           optional list of strings, run last, one by one: make the desktop read
+#                    what they wrote
 #
 # [[target]], or only name and ssh_port to pin the port of the composed target of that name:
 #   name             used in commands, libvirt domain names and data dirs ([a-z0-9-])
@@ -37,7 +39,8 @@
 #   desktop_version  optional, shown by `distrohop ls`
 #   session          "wayland" or "x11"
 #   backend          "disk" (unattended install from an ISO) or "bootc" (OCI image)
-#   ssh_port         host port on 127.0.0.1 forwarded to the guest's ssh; one per target
+#   ssh_port         host port on 127.0.0.1 forwarded to the guest's ssh; one per target,
+#                    2400 to 2999 in your files (one you redefine may keep its own)
 #   user, password   the guest user: autologin, sudo inside the guest
 #
 # backend = "disk" takes a [target.disk] table:

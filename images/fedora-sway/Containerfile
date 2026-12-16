@@ -27,6 +27,7 @@ ARG TEST_PASSWORD
 # with the user's service manager, with the guest's password as its systemd credential
 # (why: images/fedora-gnome/Containerfile).
 RUN test -n "$TEST_USER" && test -n "$TEST_PASSWORD" && \
+    grep -qx 'ImportCredential=oo7.keyring-encryption-password' /usr/lib/systemd/user/oo7-daemon.service && \
     systemctl --global enable oo7-daemon.service && \
     install -d /etc/sddm.conf.d && \
     printf '%s\n' '[Autologin]' "User=$TEST_USER" 'Session=sway.desktop' \

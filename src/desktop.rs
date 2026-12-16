@@ -120,9 +120,10 @@ impl Desktop {
 }
 
 /// A desktop file's shell `s` as one command: a `# comment` in it can't take in what
-/// follows, and `&&`, `||` and redirections apply to all of its lines.
+/// follows, and `&&`, `||` and redirections apply to all of its lines. It exits as `s`
+/// does; an `s` of only comments does nothing.
 pub fn group(s: &str) -> String {
-    format!("{{\n{s}\n}}")
+    format!("{{ :\n{s}\n}}")
 }
 
 /// Shell that gives what follows it the guest user's graphical session, as a
@@ -371,5 +372,51 @@ mod tests {
             .collect();
         let want: Vec<(&str, String)> = rows.iter().map(|(n, p)| (*n, p.to_string())).collect();
         assert_eq!(got, want, "one row per desktop file, in name order");
+    }
+
+    /// A desktop file's snippet, grouped, is one command that exits as the snippet does,
+    /// through the bash the guest runs it in. Each row: the snippets, joined by `&&`
+    /// after grouping, then what bash prints and its exit code.
+    #[test]
+    fn group_runs_a_snippet_as_one_command() {
+        let rows: [(&str, &[&str], &str, i32); 5] = [
+            (
+                "only a comment",
+                &["# nothing to turn off", "echo next"],
+                "next\n",
+                0,
+            ),
+            ("empty", &["", "echo next"], "next\n", 0),
+            (
+                "a trailing comment, then another snippet",
+                &["echo one # the first", "echo two"],
+                "one\ntwo\n",
+                0,
+            ),
+            ("several lines", &["echo one\necho two"], "one\ntwo\n", 0),
+            (
+                "a failing last line",
+                &["echo one\nfalse", "echo two"],
+                "one\n",
+                1,
+            ),
+        ];
+        for (row, snippets, out, code) in rows {
+            let script: Vec<String> = snippets.iter().map(|s| super::group(s)).collect();
+            let got = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(script.join(" && "))
+                .output()
+                .unwrap_or_else(|e| panic!("{row}: {e}"));
+            assert_eq!(
+                (
+                    String::from_utf8_lossy(&got.stdout).as_ref(),
+                    got.status.code()
+                ),
+                (out, Some(code)),
+                "{row}: {}",
+                String::from_utf8_lossy(&got.stderr)
+            );
+        }
     }
 }

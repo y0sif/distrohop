@@ -16,8 +16,9 @@ RUN --mount=type=tmpfs,dst=/tmp \
 
 # For the guest user (the test kit copies /etc/skel to its home): the Welcome Center seen,
 # and the empty-password KDE wallet; why both, in images/fedora-kde/Containerfile, whose
-# wallet (made by the same kwallet, 6.33) this is.
+# wallet this is.
 RUN welcome=$(pacman -Q plasma-welcome) && welcome=${welcome#plasma-welcome } && \
+    welcome=${welcome#*:} && \
     install -d /etc/skel/.config && \
     printf '[General]\nLastSeenVersion=%s\n' "${welcome%-*}" > /etc/skel/.config/plasma-welcomerc && \
     install -d /etc/skel/.local/share && \

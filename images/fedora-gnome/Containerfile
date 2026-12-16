@@ -37,6 +37,7 @@ ARG TEST_PASSWORD
 # systemd credential oo7.keyring-encryption-password: the guest's, as after a password
 # login.
 RUN test -n "$TEST_USER" && test -n "$TEST_PASSWORD" && \
+    grep -qx 'ImportCredential=oo7.keyring-encryption-password' /usr/lib/systemd/user/oo7-daemon.service && \
     printf '%s\n' '[daemon]' 'AutomaticLoginEnable=True' "AutomaticLogin=$TEST_USER" \
       > /etc/gdm/custom.conf && \
     install -d -m 0700 /etc/skel/.config/credstore && \

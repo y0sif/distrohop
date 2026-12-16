@@ -21,7 +21,8 @@ RUN --mount=type=tmpfs,dst=/tmp \
 # For the guest user (the test kit copies /etc/skel to its home): no updater in the
 # session. dnfdragora-updater (XDG autostart) has dnf5daemon-server fetch every repo's
 # metadata at each login, and a shutdown meanwhile waits for it.
-RUN install -d /etc/skel/.config/autostart && \
+RUN test -f /etc/xdg/autostart/org.mageia.dnfdragora-updater.desktop && \
+    install -d /etc/skel/.config/autostart && \
     printf '[Desktop Entry]\nHidden=true\n' \
       > /etc/skel/.config/autostart/org.mageia.dnfdragora-updater.desktop
 
@@ -32,6 +33,7 @@ ARG TEST_PASSWORD
 # with the user's service manager and opened with the guest's password as its systemd
 # credential (why: images/fedora-sway/Containerfile).
 RUN test -n "$TEST_USER" && test -n "$TEST_PASSWORD" && \
+    grep -qx 'ImportCredential=oo7.keyring-encryption-password' /usr/lib/systemd/user/oo7-daemon.service && \
     systemctl --global enable oo7-daemon.service && \
     install -d /etc/lightdm/lightdm.conf.d && \
     printf '%s\n' '[Seat:*]' "autologin-user=$TEST_USER" 'autologin-session=xfce' \

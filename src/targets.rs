@@ -7,7 +7,8 @@
 //! `images/<distro>-<desktop>/` exists. Its layers are the distro's, that one and
 //! [`TESTKIT`]; its ssh port is [`COMPOSED_PORTS`] + 100 × the distro's number + the
 //! desktop's, so adding a distro or a desktop never moves a port. Numbers under
-//! [`USER_NUMBERS`] are the built-in ones', so a later built-in one never takes a user's.
+//! [`USER_NUMBERS`] are the built-in ones', and listed ports have [`BUILT_IN_PORTS`] and
+//! [`USER_PORTS`], so a later built-in one never takes a user's.
 //! A listed target wins over the composed one of its name; one with only a name and an
 //! ssh port pins the composed one's port.
 //!
@@ -177,6 +178,10 @@ const COMPOSED_PORTS: u16 = 22000;
 /// Distro and desktop numbers from this one to 99 are for users' files; the built-in ones
 /// are below it.
 const USER_NUMBERS: u16 = 50;
+
+/// The ssh ports of listed targets and pins: the built-in file's, and users' files'.
+const BUILT_IN_PORTS: std::ops::RangeInclusive<u16> = 2297..=2399;
+const USER_PORTS: std::ops::RangeInclusive<u16> = 2400..=2999;
 
 /// The last layer of every composed target: the guest user and distrohop's ssh key.
 const TESTKIT: &str = "testkit";
@@ -463,6 +468,15 @@ impl Catalog {
             root,
         };
         c.desktops = c.read_desktops()?;
+        // The built-in targets' ports: a user's file may keep the one of a name it redefines.
+        let kept_ports: BTreeMap<String, u16> = match own {
+            Some(_) => Catalog::assemble(None, None)?
+                .targets
+                .into_iter()
+                .map(|t| (t.name, t.ssh_port))
+                .collect(),
+            None => BTreeMap::new(),
+        };
         // Each by name, with whether the built-in file has it.
         let mut distros: BTreeMap<String, (Distro, bool)> = BTreeMap::new();
         let mut listed: BTreeMap<String, (Listed, bool)> = BTreeMap::new();
@@ -492,9 +506,13 @@ impl Catalog {
                                 .unwrap_or_else(|| "no distro and desktop make it".to_string())
                         );
                     }
+                    check_port(port, built_in, kept_ports.get(&name).copied())
+                        .with_context(|| format!("target {name:?}"))?;
                     listed.insert(name, (Listed::Pin(port), built_in));
                 }
                 for t in file.targets {
+                    check_port(t.ssh_port, built_in, kept_ports.get(&t.name).copied())
+                        .with_context(|| format!("target {:?}", t.name))?;
                     listed.insert(t.name.clone(), (Listed::Whole(Box::new(t)), built_in));
                 }
                 tested.extend(file.tested.into_iter().map(|n| (n, built_in)));
@@ -558,6 +576,11 @@ impl Catalog {
         }
         for (name, from_built_in) in tested {
             if !c.names().contains(&name.as_str()) {
+                // A user's folder hid it (an images/<name>/ with no Containerfile): nothing
+                // to mark. The built-in file's names are checked as it loads alone, above.
+                if from_built_in && own.is_some() {
+                    continue;
+                }
                 bail!("tested: there is no target {name:?}");
             }
             if !from_built_in || built_in.contains(&name) {
@@ -977,6 +1000,30 @@ fn check_number(kind: &str, number: u16, built_in: bool, kept: Option<u16>) -> R
     Ok(())
 }
 
+/// Refuses a listed target's or a pin's ssh port outside its file's range:
+/// [`BUILT_IN_PORTS`] for a built-in one, [`USER_PORTS`] for a user's, unless it is `kept`,
+/// the port of the built-in target the user's redefines.
+fn check_port(port: u16, built_in: bool, kept: Option<u16>) -> Result<()> {
+    let (b, u) = (&BUILT_IN_PORTS, &USER_PORTS);
+    if built_in && !b.contains(&port) {
+        bail!(
+            "ssh_port {port} is outside the built-in targets' ports, {} to {}",
+            b.start(),
+            b.end()
+        );
+    }
+    if !built_in && !u.contains(&port) && kept != Some(port) {
+        bail!(
+            "ssh_port {port} is outside the ports for your targets: use one from {} to {}{}",
+            u.start(),
+            u.end(),
+            kept.map(|p| format!(", or {p}, the built-in target's"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
 fn check_image(from: &str) -> Result<()> {
     if from.trim().is_empty() || from.contains(char::is_whitespace) {
         bail!("from must be an image reference");
@@ -1051,7 +1098,11 @@ layers = ["arch", "arch-sway", "testkit"]
     #[test]
     fn targets_file_validation() {
         let dup_name = format!("{UBUNTU}{}", UBUNTU.replace("2297", "2299"));
-        let dup_port = format!("{UBUNTU}{}", SWAY.replace("2298", "2297"));
+        let dup_port = format!(
+            "{}{}",
+            UBUNTU.replace("2297", "2400"),
+            SWAY.replace("2298", "2400")
+        );
         let xfce = include_str!("../desktops/xfce.toml");
         let lxqt = xfce.replace("number = 6", "number = 99");
         let layer = "ARG BASE\nFROM ${BASE}\n";
@@ -1061,7 +1112,9 @@ layers = ["arch", "arch-sway", "testkit"]
                  layer = \"arch\"\nnumber = {number}\n"
             )
         };
-        let pin = |name: &str| format!("[[target]]\nname = \"{name}\"\nssh_port = 2400\n");
+        let pin_at =
+            |name: &str, port: u16| format!("[[target]]\nname = \"{name}\"\nssh_port = {port}\n");
+        let pin = |name: &str| pin_at(name, 2400);
         type Files = Vec<(&'static str, String)>;
         type Want<'a> = Result<&'a [(&'a str, u16, bool)], &'a str>;
         let file = |text: &str| vec![("targets.toml", text.to_string())];
@@ -1257,9 +1310,58 @@ layers = ["arch", "arch-sway", "testkit"]
                 Err("terminal is empty"),
             ),
             (
-                "a port a composed target has",
+                "targets the file redefines keep their built-in ports",
+                file(&format!("{SWAY}{}", pin_at("arch-xfce", 22106))),
+                Ok(&[("arch-sway", 2298, false), ("arch-xfce", 22106, false)]),
+            ),
+            (
+                "a target the file redefines at another target's port",
                 file(&UBUNTU.replace("2297", "22106")),
-                Err("ssh_port 22106 is already used by arch-xfce"),
+                Err(
+                    "ssh_port 22106 is outside the ports for your targets: use one from 2400 \
+                     to 2999, or 2297, the built-in target's",
+                ),
+            ),
+            (
+                "a new target at the next port after the built-in ones",
+                file(
+                    &UBUNTU
+                        .replace("\"ubuntu-gnome\"\ndistro", "\"ubuntu-mine\"\ndistro")
+                        .replace("2297", "2304"),
+                ),
+                Err(
+                    "ssh_port 2304 is outside the ports for your targets: use one from 2400 to 2999",
+                ),
+            ),
+            (
+                "a pin of a new composed target outside the user ports",
+                vec![
+                    ("targets.toml", pin_at("arch-lxqt", 22199)),
+                    ("desktops/lxqt.toml", lxqt.clone()),
+                    ("images/arch-lxqt/Containerfile", layer.to_string()),
+                ],
+                Err("target \"arch-lxqt\": ssh_port 22199 is outside the ports for your targets"),
+            ),
+            (
+                "a built-in tested target a folder without its layer hides",
+                vec![
+                    ("targets.toml", String::new()),
+                    ("images/arch-gnome/notes", String::new()),
+                ],
+                Ok(&[("arch-xfce", 22106, true)]),
+            ),
+            (
+                "two distro and desktop pairs that make one name",
+                vec![
+                    ("targets.toml", distro("arch-a", 50)),
+                    ("desktops/b.toml", lxqt.clone()),
+                    (
+                        "desktops/a-b.toml",
+                        xfce.replace("number = 6", "number = 98"),
+                    ),
+                    ("images/arch-a-b/Containerfile", layer.to_string()),
+                ],
+                Err("two distro and desktop pairs make the target \"arch-a-b\""),
             ),
             (
                 "a tested name that is no target",

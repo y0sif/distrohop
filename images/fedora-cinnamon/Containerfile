@@ -25,6 +25,7 @@ ARG TEST_PASSWORD
 # without it the first app asking for a secret opens Cinnamon's modal "Authentication
 # required" dialog (why: images/fedora-gnome/Containerfile).
 RUN test -n "$TEST_USER" && test -n "$TEST_PASSWORD" && \
+    grep -qx 'ImportCredential=oo7.keyring-encryption-password' /usr/lib/systemd/user/oo7-daemon.service && \
     install -d /etc/lightdm/lightdm.conf.d && \
     printf '%s\n' '[Seat:*]' "autologin-user=$TEST_USER" 'autologin-session=cinnamon' \
       > /etc/lightdm/lightdm.conf.d/50-distrohop-autologin.conf && \
