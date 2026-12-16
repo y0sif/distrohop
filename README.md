@@ -59,13 +59,14 @@ On Arch Linux:
 sudo pacman -S libvirt qemu-desktop edk2-ovmf passt podman openssh tmux curl libisoburn openssl virt-manager
 ```
 
-bcvk is in the AUR as `bootc-bcvk`. Elsewhere, QEMU, the firmware and passt are in Fedora's
-`qemu-system-x86-core qemu-img edk2-ovmf passt`, Debian's and Ubuntu's `qemu-system-x86 qemu-utils
-ovmf passt`, and openSUSE's `qemu-x86 qemu-img qemu-ovmf-x86_64 passt`.
+bcvk is in the AUR as `bootc-bcvk` and in Fedora as `bcvk`. Elsewhere, QEMU, the firmware and
+passt are in Fedora's `qemu-system-x86-core qemu-img edk2-ovmf passt`, Debian's and Ubuntu's
+`qemu-system-x86 qemu-utils ovmf passt`, and openSUSE's `qemu-x86 qemu-img qemu-ovmf-x86_64 passt`.
+Ubuntu 24.04's passt can't carry the VMs' network and its virtiofsd is too old for bcvk: set a
+current [passt](https://passt.top) as `[host] passt` and a current virtiofsd as `VIRTIOFSD_BIN`.
 
-Disk: a built base takes 6 to 18 GiB (`fedora-kde` is the largest; `distrohop ls` shows each),
-plus the ISO or container images it was built from. Bases live in `~/.local/share/distrohop/`,
-downloads in `~/.cache/distrohop/`.
+Disk: a built base takes 6 to 18 GiB in `~/.local/share/distrohop/` (`distrohop ls` shows each),
+plus the ISO (in `~/.cache/distrohop/`) or container images it was built from.
 RAM: one VM runs at a time by default, with 4 GiB and 4 CPUs.
 
 ## Install
