@@ -1,0 +1,21 @@
+number = 3
+session = "x11"
+process = "cinnamon"
+answers = """
+v=$(gdbus call --session --dest org.Cinnamon --object-path /org/Cinnamon \
+  --method org.freedesktop.DBus.Properties.Get org.Cinnamon CinnamonVersion 2>/dev/null) || exit 1
+detail="Cinnamon $(printf '%s' "$v" | tr -dc '0-9.')"
+"""
+# The power button (`distrohop stop`) asks what to do, and nobody answers: it shuts down
+# instead.
+per_boot = "gsettings set org.cinnamon.settings-daemon.plugins.power button-power shutdown"
+# Cinnamon starts its screensaver (blank, then lock) after 5 min idle, its power plugin
+# puts the display to sleep after 30 min, and the X server's own screensaver, left on,
+# blanks it after 10 min.
+tweaks = """
+gsettings set org.cinnamon.desktop.session idle-delay 0 && \
+  gsettings set org.cinnamon.desktop.screensaver lock-enabled false && \
+  gsettings set org.cinnamon.settings-daemon.plugins.power sleep-display-ac 0 && \
+  xset s off
+"""
+terminal = 'gnome-terminal --title="$title" -- sh -c "$cmd"'

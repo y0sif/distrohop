@@ -1,0 +1,48 @@
+number = 4
+session = "wayland"
+process = "plasmashell"
+# KWin's version is Plasma's.
+answers = """
+gdbus call --session --dest org.kde.plasmashell --object-path /PlasmaShell \
+  --method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1 || exit 1
+v=$(gdbus call --session --dest org.kde.KWin --object-path /KWin \
+  --method org.kde.KWin.supportInformation 2>/dev/null | grep -o 'KWin version: [0-9.]*')
+detail="Plasma $(printf '%s' "$v" | tr -dc '0-9.')"
+"""
+# The power button (`distrohop stop`) opens the logout screen, which waits for an answer:
+# it shuts down instead.
+per_boot = """
+kwriteconfig6 --file powerdevilrc --group AC --group SuspendAndShutdown \
+  --key PowerButtonAction 8
+"""
+# Plasma dims the screen and locks it after 5 min idle and turns it off after 10
+# (Powerdevil's AC profile, the one a VM gets).
+tweaks = """
+kwriteconfig6 --file kscreenlockerrc --group Daemon --key Autolock false && \
+  kwriteconfig6 --file kscreenlockerrc --group Daemon --key LockOnResume false && \
+  kwriteconfig6 --file powerdevilrc --group AC --group Display \
+  --key DimDisplayWhenIdle false && \
+  kwriteconfig6 --file powerdevilrc --group AC --group Display \
+  --key TurnOffDisplayWhenIdle false
+"""
+# The screen locker (in KWin, up when the desktop answers) and Powerdevil (it may not be on
+# D-Bus yet) read their config again when asked.
+reload = [
+  "gdbus call --session --dest org.freedesktop.ScreenSaver --object-path /ScreenSaver --method org.kde.screensaver.configure >/dev/null",
+  "gdbus call --session --dest org.kde.Solid.PowerManagement --object-path /org/kde/Solid/PowerManagement --method org.kde.Solid.PowerManagement.refreshStatus >/dev/null",
+]
+# Konsole's window caption starts with the tab title, then a space.
+terminal = 'konsole -p tabtitle="$title" -e sh -c "$cmd"'
+# KWin's window runner finds the window by its caption. A search that ends in one of its
+# action words (close, min, max, shade, ...; translated in a translated session) asks for
+# that action and keeps what comes before the word, a prefix of the title, so the window
+# still matches, with the id "<action>_<window>". Run takes the action from the id: 0_
+# activates.
+focus = """
+id=$(gdbus call --session --dest org.kde.KWin --object-path /WindowsRunner \
+  --method org.kde.krunner1.Match "$title" 2>/dev/null | \
+  grep -o "'[0-9]*_{[^}]*}', '$title " | head -n 1 | cut -d"'" -f2) && \
+  [ -n "$id" ] && gdbus call --session --dest org.kde.KWin \
+  --object-path /WindowsRunner --method org.kde.krunner1.Run "0_${id#*_}" '' \
+  >/dev/null
+"""

@@ -17,27 +17,30 @@ boots a throwaway layer on top of it, so a reset only deletes that layer.
 
 ## Targets
 
-A target is one distro with one desktop. distrohop comes with seven:
+A target is one distro with one desktop, named `<distro>-<desktop>`. `distrohop ls` lists every
+target, and whether its maintainers tested it.
 
-| Target | Distro | Desktop | Session | Backend |
-|---|---|---|---|---|
-| `arch-sway` | Arch Linux (rolling) | Sway | Wayland | `bootc` |
-| `arch-hyprland` | Arch Linux (rolling) | Hyprland | Wayland | `bootc` |
-| `fedora-kde` | Fedora 45 | KDE Plasma | Wayland | `bootc` |
-| `gentoo-sway` | Gentoo (rolling) | Sway | Wayland | `disk` |
-| `mint-cinnamon` | Linux Mint 22.3 | Cinnamon 6.6 | X11 | `disk` |
-| `nixos-gnome` | NixOS 26.11 | GNOME 51 | Wayland | `disk` |
-| `ubuntu-gnome` | Ubuntu 24.04.4 | GNOME 46 | Wayland | `disk` |
+`bootc` targets combine a distro with a desktop: a bootc image, an operating system packaged as a
+container image, which distrohop builds with podman from a distro layer and a desktop layer and
+installs to a disk. Each desktop with a layer for a distro makes a target, like `arch-xfce`:
 
-`bootc`: the distro as a bootc image, an operating system packaged as a container image, which
-distrohop builds with podman and installs to a disk. `disk`: distrohop downloads the distro's
-installer ISO and runs its install in a VM, unattended.
+| Distro | Desktops |
+|---|---|
+| Arch Linux (rolling) | Hyprland and Sway (Wayland), Xfce (X11) |
+| Fedora 45 | KDE Plasma (Wayland) |
+
+`disk` targets have one desktop each: distrohop downloads the distro's installer ISO and runs
+its install in a VM, unattended. They are `gentoo-sway` (Gentoo, rolling), `nixos-gnome`
+(NixOS 26.11, GNOME 51) and `ubuntu-gnome` (Ubuntu 24.04.4, GNOME 46) on Wayland, and
+`mint-cinnamon` (Linux Mint 22.3, Cinnamon 6.6) on X11.
 
 Every target logs in to its desktop by itself as the user `tester`, password `tester`, who can
 use sudo inside the VM.
 
-Your own targets go in a `targets.toml` like [this repo's](targets.toml) (its header lists the
-fields), with `recipes/` and `images/` next to it. Pass it with `--targets FILE` or `DISTROHOP_TARGETS=FILE`.
+Your own targets, distros and desktops go in a `targets.toml` like [this repo's](targets.toml)
+(its header lists the fields), with `desktops/`, `recipes/` and `images/` next to it. Pass it
+with `--targets FILE` or `DISTROHOP_TARGETS=FILE`: it adds to the built-in ones, and wins over
+those of the same name.
 
 ## Requirements
 
@@ -79,7 +82,7 @@ distrohop is one Rust binary. Install it with cargo (Rust 1.88 or newer):
 cargo install --git https://github.com/y0sif/distrohop --locked
 ```
 
-The binary carries the targets, their recipes and the built-in scenarios, so it needs no other
+The binary carries the targets, their files and the built-in scenarios, so it needs no other
 files.
 
 <details>

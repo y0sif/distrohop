@@ -1,0 +1,27 @@
+number = 6
+session = "x11"
+process = "xfce4-session"
+# The session manager is idle (state 1) once it has started the session's programs.
+answers = """
+gdbus call --session --dest org.xfce.SessionManager --object-path /org/xfce/SessionManager \
+  --method org.xfce.Session.Manager.GetState 2>/dev/null | grep -q '(uint32 1,)' || exit 1
+v=$(gdbus call --session --dest org.xfce.SessionManager --object-path /org/xfce/SessionManager \
+  --method org.xfce.Session.Manager.GetInfo 2>/dev/null)
+detail="Xfce $(printf '%s' "$v" | cut -d"'" -f4)"
+"""
+# The power button (`distrohop stop`) asks what to do, and nobody answers: it shuts down
+# instead.
+per_boot = """
+xfconf-query -c xfce4-power-manager -p /xfce4-power-manager/power-button-action \
+  -n -t uint -s 4
+"""
+# The power manager puts the display to sleep when idle, and the X server's own
+# screensaver, which it leaves on, blanks it after 10 min.
+tweaks = """
+xfconf-query -c xfce4-power-manager -p /xfce4-power-manager/dpms-enabled -n -t bool -s false && \
+  xset s off
+"""
+# Its own process: a window opened in a running xfce4-terminal would not get this
+# environment.
+terminal = 'xfce4-terminal --disable-server --title="$title" -x sh -c "$cmd"'
+focus = 'xdotool search --onlyvisible --name "^$title\$" windowactivate >/dev/null 2>&1; [ "$(xdotool getactivewindow getwindowname 2>/dev/null)" = "$title" ]'

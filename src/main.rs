@@ -38,7 +38,8 @@ const BUILD_DOMAINS: [(&str, &str); 2] = [("-install", "installing"), ("-firstbo
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
-    /// targets.toml to use instead of the built-in one (recipes/ and images/ next to it)
+    /// A targets.toml to add to the built-in targets; it and the desktops/, recipes/ and
+    /// images/ next to it win over built-in ones of the same name
     #[arg(long, global = true, env = "DISTROHOP_TARGETS", value_name = "FILE")]
     targets: Option<PathBuf>,
 
@@ -48,7 +49,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// List the targets, their bases and VMs
+    /// List every target (each distro with each desktop it has a layer for), whether its
+    /// maintainers tested it, its base and VM
     Ls,
     /// Build a target's base
     Build { target: String },
@@ -442,13 +444,14 @@ fn ls(catalog: &Catalog) -> Result<()> {
         "SYSTEM".to_string(),
         "BACKEND".to_string(),
         "SSH".to_string(),
+        "TESTED".to_string(),
         "BASE".to_string(),
         "VM".to_string(),
     ]];
     for t in &catalog.targets {
         let desktop = match &t.desktop_version {
-            Some(v) => format!("{} {v}", t.desktop),
-            None => t.desktop.clone(),
+            Some(v) => format!("{} {v}", t.desktop.name),
+            None => t.desktop.name.clone(),
         };
         let base = match for_target(t, catalog).and_then(|b| b.base_state()) {
             Ok(BaseState::Missing) => "not built".to_string(),
@@ -463,11 +466,12 @@ fn ls(catalog: &Catalog) -> Result<()> {
             format!("{} {}, {desktop}, {}", t.distro, t.version, t.session),
             t.backend.kind().to_string(),
             t.ssh_port.to_string(),
+            if catalog.tested(t) { "yes" } else { "no" }.to_string(),
             base,
             vm_state(t)?,
         ]);
     }
-    let widths: Vec<usize> = (0..6)
+    let widths: Vec<usize> = (0..7)
         .map(|c| rows.iter().map(|r| r[c].len()).max().unwrap_or(0))
         .collect();
     for row in rows {

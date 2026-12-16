@@ -1,5 +1,8 @@
 //! When is a target's desktop up, and the per-run session settings.
 //!
+//! Each desktop is a file, `desktops/<name>.toml` ([`Desktop`] has its keys), built in
+//! or next to a targets file ([`crate::targets`]).
+//!
 //! A desktop counts as up when the guest user has a logind session of the
 //! target's type (wayland or x11), the desktop's main process runs as that user,
 //! and the desktop's own check answers (GNOME: Shell's version on D-Bus; Sway: an
@@ -11,189 +14,100 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
+use serde::Deserialize;
 
 use crate::image;
 use crate::interrupt;
 use crate::libvirt;
 use crate::ssh::{Reply, Ssh, sh_quote, sudo_prelude};
-use crate::targets::Target;
+use crate::targets::{Session, Target};
 
+/// One `desktops/<name>.toml`. The shell keys lose their trailing whitespace.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Desktop {
-    pub name: &'static str,
+    /// The file's name.
+    #[serde(skip)]
+    pub name: String,
+    /// 1 to 99, never changed: the last two digits of the ssh port of every target
+    /// composed with it ([`crate::targets`]).
+    pub number: u16,
+    /// The session of a target composed with it.
+    pub session: Session,
     /// The session's main process, run by the guest user.
-    pub process: &'static str,
+    pub process: String,
     /// Shell run once the process is up: exits non-zero until the desktop answers,
     /// and sets `detail` for the report.
-    pub answers: &'static str,
+    pub answers: String,
     /// Also wait for a frame that is not the boot splash.
+    #[serde(default = "yes")]
     pub frame_check: bool,
     /// Shell run, with `S` (sudo) defined, when the screen is still dark after the
     /// frame wait: makes the desktop draw. Empty: nothing to try.
-    pub wake: &'static str,
+    #[serde(default)]
+    pub wake: String,
     /// Run in the session (its environment, as [`session_prelude`] gives it) after
     /// every boot, whoever uses the VM: what distrohop itself relies on.
-    pub per_boot: &'static str,
+    #[serde(default)]
+    pub per_boot: String,
     /// Run in the session after [`Desktop::per_boot`] when the settings ask for
     /// desktop tweaks (`desktop_tweaks`, on for tests): nothing idles, blanks or locks.
     /// Changes that live in the run's disk only.
-    pub tweaks: &'static str,
+    #[serde(default)]
+    pub tweaks: String,
     /// Run in the session last, after [`Desktop::per_boot`] and the tweaks, each on its
     /// own whatever the others returned: make the desktop read the files they wrote.
     /// Last, so a reload that fails (a service not on D-Bus yet, which reads its files
     /// when it starts) skips no write.
-    pub reload: &'static [&'static str],
+    #[serde(default)]
+    pub reload: Vec<String>,
     /// Shell that opens a terminal window titled `$title` running `sh -c "$cmd"`,
     /// detached; run with the session's environment.
-    pub terminal: &'static str,
+    pub terminal: String,
     /// Shell that exits 0 once the window titled `$title` has the keyboard focus,
     /// giving it the focus if it can. Empty when the desktop lets no client do
     /// that; a window opened from the session gets the focus there.
-    pub focus: &'static str,
+    #[serde(default)]
+    pub focus: String,
 }
 
-const DESKTOPS: &[Desktop] = &[
-    Desktop {
-        name: "gnome",
-        process: "gnome-shell",
-        answers: "v=$(gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell \
-                  --method org.freedesktop.DBus.Properties.Get org.gnome.Shell ShellVersion 2>/dev/null) || exit 1\n\
-                  detail=\"GNOME Shell $(printf '%s' \"$v\" | tr -dc '0-9.')\"",
-        frame_check: true,
-        // GNOME Shell 46 can stall before its first frame when a keyboard appears
-        // while it starts (an app's uinput keyboard at login): the output is on but
-        // empty, and input goes nowhere, until that keyboard is gone. Leaving its VT
-        // and coming back makes it set the mode again and draw.
-        wake: "vt=$(S fgconsole) && S chvt $((vt == 3 ? 4 : 3)) && sleep 1 && S chvt \"$vt\"",
-        per_boot: "",
-        // GNOME blanks and locks after 5 min idle; a test run must not. Upstream GNOME
-        // starts in the overview, where keys go to its search and not to a window opened
-        // later: leave it when it is open (Ubuntu's starts on the desktop).
-        tweaks: "gsettings set org.gnome.desktop.session idle-delay 0 && \
-                  gsettings set org.gnome.desktop.screensaver lock-enabled false && \
-                  if gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell \
-                  --method org.freedesktop.DBus.Properties.Get org.gnome.Shell OverviewActive | \
-                  grep -q true; then gdbus call --session --dest org.gnome.Shell \
-                  --object-path /org/gnome/Shell --method org.freedesktop.DBus.Properties.Set \
-                  org.gnome.Shell OverviewActive '<false>' >/dev/null; fi",
-        reload: &[],
-        terminal: "gnome-terminal --title=\"$title\" -- sh -c \"$cmd\"",
-        // GNOME Shell takes no focus requests from clients (Shell.Eval is locked
-        // since GNOME 41); a window launched from the session gets the focus.
-        focus: "",
-    },
-    Desktop {
-        name: "sway",
-        process: "sway",
-        // The IPC socket is $SWAYSOCK in the session: sway-ipc.<uid>.<pid>.sock.
-        answers: "pid=$(pgrep -u \"$(id -u)\" -xo sway) && \
-                  sock=\"/run/user/$(id -u)/sway-ipc.$(id -u).$pid.sock\" && \
-                  swaymsg -s \"$sock\" -r -t get_outputs 2>/dev/null | grep -Eq '\"active\": ?true' || exit 1\n\
-                  detail=\"Sway $(swaymsg -s \"$sock\" -r -t get_version | \
-                  sed -n 's/.*\"human_readable\": *\"\\([^\"]*\\)\".*/\\1/p')\"",
-        frame_check: true,
-        wake: "",
-        per_boot: "",
-        // Sway has no idle blanking or lock unless configured.
-        tweaks: "",
-        reload: &[],
-        terminal: "foot --title=\"$title\" -- sh -c \"$cmd\"",
-        focus: "swaymsg \"[title=\\\"^$title\\$\\\"] focus\" >/dev/null 2>&1",
-    },
-    Desktop {
-        name: "cinnamon",
-        process: "cinnamon",
-        answers: "v=$(gdbus call --session --dest org.Cinnamon --object-path /org/Cinnamon \
-                  --method org.freedesktop.DBus.Properties.Get org.Cinnamon CinnamonVersion 2>/dev/null) || exit 1\n\
-                  detail=\"Cinnamon $(printf '%s' \"$v\" | tr -dc '0-9.')\"",
-        frame_check: true,
-        wake: "",
-        // The power button (`distrohop stop`) asks what to do, and nobody answers: it
-        // shuts down instead.
-        per_boot: "gsettings set org.cinnamon.settings-daemon.plugins.power button-power shutdown",
-        // Cinnamon starts its screensaver (blank, then lock) after 5 min idle, its
-        // power plugin puts the display to sleep after 30 min, and the X server's own
-        // screensaver, left on, blanks it after 10 min.
-        tweaks: "gsettings set org.cinnamon.desktop.session idle-delay 0 && \
-                  gsettings set org.cinnamon.desktop.screensaver lock-enabled false && \
-                  gsettings set org.cinnamon.settings-daemon.plugins.power sleep-display-ac 0 && \
-                  xset s off",
-        reload: &[],
-        terminal: "gnome-terminal --title=\"$title\" -- sh -c \"$cmd\"",
-        focus: "",
-    },
-    Desktop {
-        name: "kde",
-        process: "plasmashell",
-        // KWin's version is Plasma's.
-        answers: "gdbus call --session --dest org.kde.plasmashell --object-path /PlasmaShell \
-                  --method org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1 || exit 1\n\
-                  v=$(gdbus call --session --dest org.kde.KWin --object-path /KWin \
-                  --method org.kde.KWin.supportInformation 2>/dev/null | grep -o 'KWin version: [0-9.]*')\n\
-                  detail=\"Plasma $(printf '%s' \"$v\" | tr -dc '0-9.')\"",
-        frame_check: true,
-        wake: "",
-        // The power button (`distrohop stop`) opens the logout screen, which waits for an
-        // answer: it shuts down instead.
-        per_boot: "kwriteconfig6 --file powerdevilrc --group AC --group SuspendAndShutdown \
-                   --key PowerButtonAction 8",
-        // Plasma dims the screen and locks it after 5 min idle and turns it off after 10
-        // (Powerdevil's AC profile, the one a VM gets).
-        tweaks: "kwriteconfig6 --file kscreenlockerrc --group Daemon --key Autolock false && \
-                  kwriteconfig6 --file kscreenlockerrc --group Daemon --key LockOnResume false && \
-                  kwriteconfig6 --file powerdevilrc --group AC --group Display \
-                  --key DimDisplayWhenIdle false && \
-                  kwriteconfig6 --file powerdevilrc --group AC --group Display \
-                  --key TurnOffDisplayWhenIdle false",
-        // The screen locker (in KWin, up when the desktop answers) and Powerdevil (it may
-        // not be on D-Bus yet) read their config again when asked.
-        reload: &[
-            "gdbus call --session --dest org.freedesktop.ScreenSaver --object-path /ScreenSaver \
-             --method org.kde.screensaver.configure >/dev/null",
-            "gdbus call --session --dest org.kde.Solid.PowerManagement \
-             --object-path /org/kde/Solid/PowerManagement \
-             --method org.kde.Solid.PowerManagement.refreshStatus >/dev/null",
-        ],
-        // Konsole's window caption starts with the tab title, then a space.
-        terminal: "konsole -p tabtitle=\"$title\" -e sh -c \"$cmd\"",
-        // KWin's window runner finds the window by its caption. A search that ends in one
-        // of its action words (close, min, max, shade, ...; translated in a translated
-        // session) asks for that action and keeps what comes before the word, a prefix of
-        // the title, so the window still matches, with the id "<action>_<window>". Run
-        // takes the action from the id: 0_ activates.
-        focus: "id=$(gdbus call --session --dest org.kde.KWin --object-path /WindowsRunner \
-                --method org.kde.krunner1.Match \"$title\" 2>/dev/null | \
-                grep -o \"'[0-9]*_{[^}]*}', '$title \" | head -n 1 | cut -d\"'\" -f2) && \
-                [ -n \"$id\" ] && gdbus call --session --dest org.kde.KWin \
-                --object-path /WindowsRunner --method org.kde.krunner1.Run \"0_${id#*_}\" '' \
-                >/dev/null",
-    },
-    Desktop {
-        name: "hyprland",
-        process: "Hyprland",
-        // hyprctl -i 0: the user's first Hyprland instance, found in $XDG_RUNTIME_DIR/hypr.
-        answers: "hyprctl -i 0 -j monitors 2>/dev/null | grep -q '\"name\"' || exit 1\n\
-                  detail=\"Hyprland $(hyprctl -i 0 -j version | \
-                  sed -n 's/^ *\"version\": *\"\\([^\"]*\\)\".*/\\1/p')\"",
-        frame_check: true,
-        wake: "",
-        per_boot: "",
-        // Hyprland has no idle blanking or lock unless hypridle runs. The config it writes at
-        // the first login shows a warning bar over the top of the screen until its
-        // `autogenerated` line is gone.
-        tweaks: "if grep -qs '^hl.config({ autogenerated = true })' ~/.config/hypr/hyprland.lua; then \
-                  sed -i '/^hl.config({ autogenerated = true })/d' ~/.config/hypr/hyprland.lua && \
-                  hyprctl reload >/dev/null; fi",
-        reload: &[],
-        terminal: "kitty --title \"$title\" sh -c \"$cmd\"",
-        // `hyprctl dispatch` takes Lua, as Hyprland's config does; it answers ok even when
-        // no window matches.
-        focus: "hyprctl dispatch \"hl.dsp.focus({window = \\\"title:^$title\\$\\\"})\" >/dev/null 2>&1; \
-                hyprctl -j activewindow | grep -q \"\\\"title\\\": \\\"$title\\\"\"",
-    },
-];
+fn yes() -> bool {
+    true
+}
 
 impl Desktop {
+    /// The desktop `name` from the text of its file.
+    pub fn parse(name: &str, text: &str) -> Result<Desktop> {
+        let mut d: Desktop = toml::from_str(text)?;
+        d.name = name.to_string();
+        let shell = [
+            &mut d.process,
+            &mut d.answers,
+            &mut d.wake,
+            &mut d.per_boot,
+            &mut d.tweaks,
+            &mut d.terminal,
+            &mut d.focus,
+        ];
+        for s in shell.into_iter().chain(d.reload.iter_mut()) {
+            s.truncate(s.trim_end().len());
+        }
+        if !(1..=99).contains(&d.number) {
+            bail!("number {} is outside 1..=99", d.number);
+        }
+        for (key, value) in [
+            ("process", &d.process),
+            ("answers", &d.answers),
+            ("terminal", &d.terminal),
+        ] {
+            if value.is_empty() {
+                bail!("{key} is empty");
+            }
+        }
+        Ok(d)
+    }
+
     /// A `pgrep -x` pattern for the main process: its name, or the name it runs under on
     /// NixOS, where makeWrapper starts `.<name>-wrapped` (the kernel keeps 15 bytes of it).
     pub fn process_pattern(&self) -> String {
@@ -205,13 +119,6 @@ impl Desktop {
     }
 }
 
-pub fn lookup(name: &str) -> Result<&'static Desktop> {
-    DESKTOPS
-        .iter()
-        .find(|d| d.name == name)
-        .with_context(|| format!("no readiness check for desktop {name:?} yet"))
-}
-
 /// Shell that gives what follows it the guest user's graphical session, as a
 /// terminal opened in that session has it: the environment the session's systemd
 /// user manager holds (WAYLAND_DISPLAY or DISPLAY, D-Bus, XDG_CURRENT_DESKTOP,
@@ -220,9 +127,6 @@ pub fn lookup(name: &str) -> Result<&'static Desktop> {
 /// desktop's main process started; the session type, and no trace of ssh. Fails
 /// when there is no graphical session.
 pub fn session_prelude(t: &Target) -> String {
-    let (process, pattern) = lookup(&t.desktop)
-        .map(|d| (d.process, d.process_pattern()))
-        .unwrap_or_default();
     format!(
         r#"distrohop_keep() {{
   case ${{1%%=*}} in
@@ -260,13 +164,13 @@ if [ -z "${{WAYLAND_DISPLAY:-}}${{DISPLAY:-}}" ]; then
 fi
 unset distrohop_from
 "#,
-        pattern = sh_quote(&pattern),
-        name = process,
+        pattern = sh_quote(&t.desktop.process_pattern()),
+        name = t.desktop.process,
         session = t.session,
     )
 }
 
-fn probe_script(d: &Desktop, t: &Target) -> String {
+fn probe_script(t: &Target) -> String {
     let user = sh_quote(&t.user);
     format!(
         "sid=''
@@ -279,8 +183,8 @@ pgrep -u {user} -x {pattern} >/dev/null || exit 1
 {answers}
 echo \"$detail, {session} session $sid $state\"",
         session = t.session,
-        pattern = sh_quote(&d.process_pattern()),
-        answers = d.answers,
+        pattern = sh_quote(&t.desktop.process_pattern()),
+        answers = t.desktop.answers,
     )
 }
 
@@ -331,9 +235,9 @@ pub fn wait_ready(
     timeout: Duration,
     tweaks: bool,
 ) -> Result<Ready> {
-    let d = lookup(&t.desktop)?;
+    let d = &t.desktop;
     let domain = t.domain();
-    let script = probe_script(d, t);
+    let script = probe_script(t);
     let mut ssh_at = None;
     let (answered, detail) = loop {
         if !libvirt::is_running(&domain)? {
@@ -352,7 +256,7 @@ pub fn wait_ready(
             bail!(
                 "no {} desktop {} after start (ssh {}); screenshot: {}; the VM is still \
                  running (`distrohop stop {}`)",
-                t.desktop,
+                d.name,
                 secs(timeout),
                 if ssh_at.is_some() {
                     "up"
@@ -388,14 +292,17 @@ pub fn wait_ready(
             );
         }
     }
-    let writes: Vec<&str> = [d.per_boot, if tweaks { d.tweaks } else { "" }]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect();
+    let writes: Vec<&str> = [
+        d.per_boot.as_str(),
+        if tweaks { d.tweaks.as_str() } else { "" },
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect();
     let steps: Vec<String> = (!writes.is_empty())
         .then(|| writes.join(" && "))
         .into_iter()
-        .chain(d.reload.iter().map(|r| r.to_string()))
+        .chain(d.reload.iter().cloned())
         .map(|s| format!("{s} || rc=1\n"))
         .collect();
     if !steps.is_empty()
@@ -436,23 +343,24 @@ fn wait_frame(domain: &str, scratch: &Path, started: Instant) -> Result<Option<D
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     /// The pattern matches the main process's name, or the kernel's 15-byte comm of
-    /// NixOS's `.<name>-wrapped`, dots escaped: one row per desktop.
+    /// NixOS's `.<name>-wrapped`, dots escaped: one row per built-in desktop file.
     #[test]
     fn process_pattern_matches_the_wrapped_comm() {
         let rows = [
-            ("gnome", "gnome-shell|\\.gnome-shell-wr"),
-            ("sway", "sway|\\.sway-wrapped"),
             ("cinnamon", "cinnamon|\\.cinnamon-wrapp"),
-            ("kde", "plasmashell|\\.plasmashell-wr"),
+            ("gnome", "gnome-shell|\\.gnome-shell-wr"),
             ("hyprland", "Hyprland|\\.Hyprland-wrapp"),
+            ("kde", "plasmashell|\\.plasmashell-wr"),
+            ("sway", "sway|\\.sway-wrapped"),
+            ("xfce", "xfce4-session|\\.xfce4-session-"),
         ];
-        assert_eq!(rows.len(), DESKTOPS.len(), "one row per desktop");
-        for (name, want) in rows {
-            let d = lookup(name).unwrap_or_else(|e| panic!("{name}: {e:#}"));
-            assert_eq!(d.process_pattern(), want, "{name}");
-        }
+        let catalog = crate::targets::Catalog::load(None).unwrap();
+        let got: Vec<(&str, String)> = catalog
+            .desktops()
+            .map(|d| (d.name.as_str(), d.process_pattern()))
+            .collect();
+        let want: Vec<(&str, String)> = rows.iter().map(|(n, p)| (*n, p.to_string())).collect();
+        assert_eq!(got, want, "one row per desktop file, in name order");
     }
 }

@@ -1,8 +1,34 @@
-# distrohop targets: one [[target]] per distro and desktop.
+# distrohop targets. A target is one distro with one desktop: listed here as a [[target]],
+# or composed. Each [[distro]] with each desktop in desktops/ makes the target
+# <distro>-<desktop> when images/<distro>-<desktop>/ holds its layer; a [[target]] of that
+# name wins. `distrohop ls` lists them all.
 #
+# tested             the targets this file's maintainers tested; `distrohop ls` marks them
+#
+# [[distro]], a bootc distro targets are composed on:
+#   name, version    the distro and its release
+#   from             image its layer builds on
+#   layer            its layer, under images/; a composed target's layers are this one,
+#                    images/<distro>-<desktop> and images/testkit (user and password tester)
+#   number           1 to 99, never changed: a composed target's ssh port is
+#                    22000 + 100 x its distro's number + its desktop's number
+#
+# desktops/<name>.toml, a desktop. Its shell runs as the guest user, in the session; in a
+# """ string a backslash ending a line joins the next one, in a ''' string it stays as is.
+#   number           1 to 99, never changed (see [[distro]])
+#   session          "wayland" or "x11", a composed target's
+#   process          the session's main process
+#   answers          exits 0 once the desktop is up, and sets $detail ("GNOME Shell 46")
+#   terminal         opens a window titled $title running sh -c "$cmd"
+#   focus            optional, exits 0 once that window has the keyboard focus, giving it
+#                    the focus if it can
+#   per_boot         optional, run after every boot; tweaks: after it, for tests (nothing
+#                    blanks or locks); reload, wake, frame_check: src/desktop.rs
+#
+# [[target]]:
 #   name             used in commands, libvirt domain names and data dirs ([a-z0-9-])
 #   distro, version  the distro and its release
-#   desktop          desktop or compositor; picks how readiness is probed
+#   desktop          a desktop in desktops/
 #   desktop_version  optional, shown by `distrohop ls`
 #   session          "wayland" or "x11"
 #   backend          "disk" (unattended install from an ISO) or "bootc" (OCI image)
@@ -26,6 +52,28 @@
 #   layers           directories under images/ holding a Containerfile, built in order,
 #                    each on the one before; each starts `ARG BASE` / `FROM ${BASE}`
 #   disk_gib         virtual size of the base disk (default 20)
+
+tested = [
+  "arch-hyprland", "arch-sway", "arch-xfce", "fedora-kde",
+  "gentoo-sway", "mint-cinnamon", "nixos-gnome", "ubuntu-gnome",
+]
+
+[[distro]]
+name = "arch"
+version = "rolling"
+from = "ghcr.io/bootcrew/arch-bootc:latest"
+layer = "arch"
+number = 1
+
+[[distro]]
+name = "fedora"
+version = "45"
+from = "quay.io/fedora/fedora-bootc:45"
+layer = "fedora"
+number = 2
+
+# arch-sway, arch-hyprland and fedora-kde are listed to keep their ssh ports; composed,
+# they would get 22102, 22105 and 22204.
 
 [[target]]
 name = "ubuntu-gnome"
@@ -114,7 +162,7 @@ password = "tester"
 
 [target.bootc]
 from = "ghcr.io/bootcrew/arch-bootc:latest"
-layers = ["arch", "sway", "testkit"]
+layers = ["arch", "arch-sway", "testkit"]
 
 [[target]]
 name = "arch-hyprland"
@@ -129,7 +177,7 @@ password = "tester"
 
 [target.bootc]
 from = "ghcr.io/bootcrew/arch-bootc:latest"
-layers = ["arch", "hyprland", "testkit"]
+layers = ["arch", "arch-hyprland", "testkit"]
 
 [[target]]
 name = "fedora-kde"
@@ -144,4 +192,4 @@ password = "tester"
 
 [target.bootc]
 from = "quay.io/fedora/fedora-bootc:45"
-layers = ["fedora", "kde", "testkit"]
+layers = ["fedora", "fedora-kde", "testkit"]

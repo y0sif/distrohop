@@ -1,0 +1,30 @@
+# Xfce (X11) with LightDM logging the guest user in to it at boot. LightDM is the login
+# manager Arch's Xfce page suggests, and it registers the X11 session with logind, where
+# distrohop looks for it (greetd with startx would register a tty session). The xfce4
+# group has no screen locker (xfce4-screensaver and light-locker are not in it); blanking
+# and display sleep are off under desktop_tweaks, with xset. spice-vdagent gives a SPICE
+# viewer clipboard and resize: its udev rule starts the daemon when the VM has the agent
+# channel, and its XDG autostart entry starts the session agent. xfce4-terminal is the
+# terminal, xdotool gives a window the focus (desktops/xfce.toml).
+ARG BASE
+FROM ${BASE}
+
+RUN --mount=type=tmpfs,dst=/tmp \
+    --mount=type=tmpfs,dst=/usr/lib/sysimage/cache/pacman/pkg \
+    pacman -Syu --noconfirm --needed --ignore linux \
+      xfce4 xorg-server lightdm lightdm-gtk-greeter polkit ttf-dejavu mesa spice-vdagent \
+      xdotool xorg-xset && \
+    rm -rf /usr/lib/sysimage/log/* /var/log/* /var/cache/* && \
+    systemctl enable lightdm.service && \
+    systemctl set-default graphical.target
+
+ARG TEST_USER
+
+# LightDM logs the guest user in to Xfce at boot. Arch's lightdm-autologin PAM file lets
+# in only members of the autologin group: the test kit's systemd-sysusers adds the user.
+RUN test -n "$TEST_USER" && \
+    install -d /etc/lightdm/lightdm.conf.d && \
+    printf '%s\n' '[Seat:*]' "autologin-user=$TEST_USER" 'autologin-session=xfce' \
+      > /etc/lightdm/lightdm.conf.d/50-distrohop-autologin.conf && \
+    printf 'g autologin -\nm %s autologin\n' "$TEST_USER" \
+      > /usr/lib/sysusers.d/50-distrohop-autologin.conf

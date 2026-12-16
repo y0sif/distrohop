@@ -1,22 +1,51 @@
-//! The target catalog: `targets.toml` and the recipe files it points at.
+//! The target catalog: `targets.toml`, the desktops, and the recipe and layer files they
+//! point at.
 //!
-//! The binary embeds the repo's `targets.toml`, recipes and image layers.
-//! `--targets FILE` (or `DISTROHOP_TARGETS`) loads another file instead; its
-//! recipes and layers are then read from `recipes/` and `images/` next to it.
-//! Scenarios are found apart from it ([`crate::scenario::find`]). Every target is
-//! validated on load, so a bad file fails before any VM work starts.
+//! A target is one distro with one desktop. A targets file lists some (`[[target]]`);
+//! the others are composed: a bootc distro (`[[distro]]`) and a desktop
+//! (`desktops/<name>.toml`) make the target `<distro>-<desktop>` when the layer
+//! `images/<distro>-<desktop>/` exists. Its layers are the distro's, that one and
+//! [`TESTKIT`]; its ssh port is [`COMPOSED_PORTS`] + 100 × the distro's number + the
+//! desktop's, so adding a distro or a desktop never moves a port. A listed target wins
+//! over the composed one of its name.
+//!
+//! The binary embeds the repo's `targets.toml`, desktops, recipes and image layers.
+//! `--targets FILE` (or `DISTROHOP_TARGETS`) adds a file to them: its targets and
+//! distros, and the `desktops/<name>.toml`, `recipes/<recipe>/` and `images/<layer>/`
+//! next to it, win over the built-in ones of the same name. Scenarios are found apart
+//! from it ([`crate::scenario::find`]). Every target is validated on load, so a bad file
+//! fails before any VM work starts.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::desktop::Desktop;
+
 const EMBEDDED_TARGETS: &str = include_str!("../targets.toml");
 
-/// Recipe and image files built into the binary, by path relative to the repo root.
+/// Desktop, recipe and image files built into the binary, by path relative to the repo
+/// root.
 const EMBEDDED_FILES: &[(&str, &str)] = &[
+    (
+        "desktops/cinnamon.toml",
+        include_str!("../desktops/cinnamon.toml"),
+    ),
+    (
+        "desktops/gnome.toml",
+        include_str!("../desktops/gnome.toml"),
+    ),
+    (
+        "desktops/hyprland.toml",
+        include_str!("../desktops/hyprland.toml"),
+    ),
+    ("desktops/kde.toml", include_str!("../desktops/kde.toml")),
+    ("desktops/sway.toml", include_str!("../desktops/sway.toml")),
+    ("desktops/xfce.toml", include_str!("../desktops/xfce.toml")),
     (
         "recipes/ubuntu-gnome/user-data.in",
         include_str!("../recipes/ubuntu-gnome/user-data.in"),
@@ -66,26 +95,39 @@ const EMBEDDED_FILES: &[(&str, &str)] = &[
         include_str!("../images/arch/Containerfile"),
     ),
     (
-        "images/sway/Containerfile",
-        include_str!("../images/sway/Containerfile"),
+        "images/arch-hyprland/Containerfile",
+        include_str!("../images/arch-hyprland/Containerfile"),
     ),
     (
-        "images/hyprland/Containerfile",
-        include_str!("../images/hyprland/Containerfile"),
+        "images/arch-sway/Containerfile",
+        include_str!("../images/arch-sway/Containerfile"),
+    ),
+    (
+        "images/arch-xfce/Containerfile",
+        include_str!("../images/arch-xfce/Containerfile"),
     ),
     (
         "images/fedora/Containerfile",
         include_str!("../images/fedora/Containerfile"),
     ),
     (
-        "images/kde/Containerfile",
-        include_str!("../images/kde/Containerfile"),
+        "images/fedora-kde/Containerfile",
+        include_str!("../images/fedora-kde/Containerfile"),
     ),
     (
         "images/testkit/Containerfile",
         include_str!("../images/testkit/Containerfile"),
     ),
 ];
+
+/// A composed target's ssh port is this + 100 × its distro's number + its desktop's.
+const COMPOSED_PORTS: u16 = 22000;
+
+/// The last layer of every composed target: the guest user and distrohop's ssh key.
+const TESTKIT: &str = "testkit";
+
+/// A composed target's guest user and password.
+const GUEST: &str = "tester";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -180,8 +222,27 @@ impl BackendSpec {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawFile {
+    /// Targets the file's maintainers tested.
+    #[serde(default)]
+    tested: Vec<String>,
+    #[serde(default)]
+    distro: Vec<Distro>,
     #[serde(default)]
     target: Vec<RawTarget>,
+}
+
+/// A distro bootc targets are composed on.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Distro {
+    name: String,
+    version: String,
+    /// The image its layer builds on.
+    from: String,
+    /// Its own layer, under images/.
+    layer: String,
+    /// 1 to 99, never changed: the hundreds of its composed targets' ssh ports.
+    number: u16,
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,7 +281,7 @@ pub struct Target {
     pub name: String,
     pub distro: String,
     pub version: String,
-    pub desktop: String,
+    pub desktop: Arc<Desktop>,
     pub desktop_version: Option<String>,
     pub session: Session,
     pub ssh_port: u16,
@@ -262,41 +323,96 @@ impl Target {
     }
 }
 
-/// The loaded targets plus where their recipe files come from.
+/// Every target, listed and composed, plus where their files come from.
 pub struct Catalog {
+    /// By name.
     pub targets: Vec<Target>,
-    /// Directory holding `recipes/` and `images/`; `None` reads the embedded copies.
+    /// Names the targets files' maintainers tested.
+    tested: Vec<String>,
+    desktops: BTreeMap<String, Arc<Desktop>>,
+    /// The `--targets` file's directory, whose files win over the built-in ones.
     root: Option<PathBuf>,
 }
 
+/// One targets file, validated.
+struct File {
+    tested: Vec<String>,
+    distros: Vec<Distro>,
+    targets: Vec<Target>,
+}
+
 impl Catalog {
-    /// Loads `path`, or the embedded `targets.toml` when `path` is `None`.
+    /// The built-in catalog, plus the targets file at `path`.
     pub fn load(path: Option<&Path>) -> Result<Catalog> {
-        match path {
-            None => Ok(Catalog {
-                targets: parse(EMBEDDED_TARGETS).context("built-in targets.toml")?,
-                root: None,
-            }),
-            Some(path) => {
-                let text = std::fs::read_to_string(path)
-                    .with_context(|| format!("reading {}", path.display()))?;
-                let targets = parse(&text).with_context(|| format!("{}", path.display()))?;
-                let root = path
-                    .parent()
-                    .map(|p| {
-                        if p.as_os_str().is_empty() {
-                            PathBuf::from(".")
-                        } else {
-                            p.to_path_buf()
-                        }
-                    })
-                    .unwrap_or_else(|| PathBuf::from("."));
-                Ok(Catalog {
-                    targets,
-                    root: Some(root),
-                })
+        let Some(path) = path else {
+            return Catalog::assemble(None, None);
+        };
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let root = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        Catalog::assemble(Some((&text, &path.display().to_string())), Some(root))
+    }
+
+    /// The built-in catalog plus `own`, a targets file's text and name, in `root`.
+    fn assemble(own: Option<(&str, &str)>, root: Option<PathBuf>) -> Result<Catalog> {
+        let mut c = Catalog {
+            targets: Vec::new(),
+            tested: Vec::new(),
+            desktops: BTreeMap::new(),
+            root,
+        };
+        c.desktops = c.read_desktops()?;
+        let mut distros = BTreeMap::new();
+        let mut listed = BTreeMap::new();
+        for (text, name) in [(EMBEDDED_TARGETS, "built-in targets.toml")]
+            .into_iter()
+            .chain(own)
+        {
+            let file = c.parse(text).with_context(|| name.to_string())?;
+            c.tested.extend(file.tested);
+            distros.extend(file.distros.into_iter().map(|d| (d.name.clone(), d)));
+            listed.extend(file.targets.into_iter().map(|t| (t.name.clone(), t)));
+        }
+        let mut numbers = BTreeMap::new();
+        for d in distros.values() {
+            if let Some(other) = numbers.insert(d.number, &d.name) {
+                bail!("distro {:?}: number {} is {other}'s too", d.name, d.number);
             }
         }
+        let mut composed = BTreeMap::new();
+        for d in distros.values() {
+            for k in c.desktops.values() {
+                let name = format!("{}-{}", d.name, k.name);
+                if listed.contains_key(&name) || !c.has_layer(&name) {
+                    continue;
+                }
+                let t = c
+                    .compose(d, k)
+                    .with_context(|| format!("distro {:?} with desktop {:?}", d.name, k.name))?;
+                if composed.insert(name.clone(), t).is_some() {
+                    bail!("two distro and desktop pairs make the target {name:?}");
+                }
+            }
+        }
+        listed.append(&mut composed);
+        c.targets = listed.into_values().collect();
+        let mut ports = BTreeMap::new();
+        for t in &c.targets {
+            if let Some(other) = ports.insert(t.ssh_port, &t.name) {
+                bail!(
+                    "target {:?}: ssh_port {} is already used by {other}",
+                    t.name,
+                    t.ssh_port
+                );
+            }
+        }
+        if let Some(bad) = c.tested.iter().find(|n| !c.names().contains(&n.as_str())) {
+            bail!("tested: there is no target {bad:?}");
+        }
+        Ok(c)
     }
 
     pub fn get(&self, name: &str) -> Result<&Target> {
@@ -313,25 +429,243 @@ impl Catalog {
         self.targets.iter().map(|t| t.name.as_str()).collect()
     }
 
+    /// Whether the maintainers of a targets file tested `t`.
+    pub fn tested(&self, t: &Target) -> bool {
+        self.tested.contains(&t.name)
+    }
+
+    #[cfg(test)]
+    pub fn desktops(&self) -> impl Iterator<Item = &Arc<Desktop>> {
+        self.desktops.values()
+    }
+
     /// Reads a file of the repo layout (`recipes/<recipe>/<file>`,
-    /// `images/<layer>/Containerfile`).
+    /// `images/<layer>/Containerfile`, `desktops/<name>.toml`).
     pub fn read_file(&self, rel: &str) -> Result<String> {
-        match &self.root {
-            Some(root) => {
-                let path = root.join(rel);
-                std::fs::read_to_string(&path)
-                    .with_context(|| format!("reading {}", path.display()))
-            }
-            None => EMBEDDED_FILES
-                .iter()
-                .find(|(p, _)| *p == rel)
-                .map(|(_, text)| (*text).to_string())
-                .with_context(|| format!("{rel} is not built into this binary")),
+        match self.local(rel) {
+            Some(path) => std::fs::read_to_string(&path)
+                .with_context(|| format!("reading {}", path.display())),
+            None => embedded(rel)
+                .map(str::to_string)
+                .with_context(|| match &self.root {
+                    Some(root) => format!("{} has no {rel}, nor is it built in", root.display()),
+                    None => format!("{rel} is not built into this binary"),
+                }),
         }
     }
-}
 
-impl Catalog {
+    /// Where `rel` is next to the targets file: when its recipe or layer directory, or
+    /// its desktop file, is there. `None`: it is the built-in one.
+    fn local(&self, rel: &str) -> Option<PathBuf> {
+        let root = self.root.as_ref()?;
+        let top: PathBuf = Path::new(rel).iter().take(2).collect();
+        root.join(top).exists().then(|| root.join(rel))
+    }
+
+    fn has_layer(&self, layer: &str) -> bool {
+        let rel = format!("images/{layer}/Containerfile");
+        match self.local(&rel) {
+            Some(path) => path.is_file(),
+            None => embedded(&rel).is_some(),
+        }
+    }
+
+    /// The built-in desktops and those in `desktops/` next to the targets file, by name.
+    fn read_desktops(&self) -> Result<BTreeMap<String, Arc<Desktop>>> {
+        let mut names: BTreeSet<String> = EMBEDDED_FILES
+            .iter()
+            .filter_map(|(p, _)| p.strip_prefix("desktops/")?.strip_suffix(".toml"))
+            .map(String::from)
+            .collect();
+        if let Some(dir) = self.root.as_ref().map(|r| r.join("desktops"))
+            && dir.is_dir()
+        {
+            for e in
+                std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?
+            {
+                if let Some(name) = e?
+                    .file_name()
+                    .to_str()
+                    .and_then(|f| f.strip_suffix(".toml"))
+                {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+        let mut desktops = BTreeMap::new();
+        let mut numbers = BTreeMap::new();
+        for name in names {
+            let rel = format!("desktops/{name}.toml");
+            let place = match self.local(&rel) {
+                Some(path) => path.display().to_string(),
+                None => format!("built-in {rel}"),
+            };
+            if !is_id(&name) {
+                bail!("{place}: a desktop's name is lowercase letters, digits and '-'");
+            }
+            let d = Desktop::parse(&name, &self.read_file(&rel)?).with_context(|| place.clone())?;
+            if let Some(other) = numbers.insert(d.number, name.clone()) {
+                bail!("{place}: number {} is {other}'s too", d.number);
+            }
+            desktops.insert(name, Arc::new(d));
+        }
+        Ok(desktops)
+    }
+
+    /// Parses and validates a targets file.
+    fn parse(&self, text: &str) -> Result<File> {
+        let raw: RawFile = toml::from_str(text)?;
+        let mut names = HashSet::new();
+        let mut targets = Vec::with_capacity(raw.target.len());
+        for t in raw.target {
+            let name = t.name.clone();
+            if !names.insert(name.clone()) {
+                bail!("target {name:?} is listed twice");
+            }
+            targets.push(
+                self.validate(t)
+                    .with_context(|| format!("target {name:?}"))?,
+            );
+        }
+        names.clear();
+        for d in &raw.distro {
+            if !names.insert(d.name.clone()) {
+                bail!("distro {:?} is listed twice", d.name);
+            }
+            self.validate_distro(d)
+                .with_context(|| format!("distro {:?}", d.name))?;
+        }
+        Ok(File {
+            tested: raw.tested,
+            distros: raw.distro,
+            targets,
+        })
+    }
+
+    /// The target of distro `d` with desktop `k`.
+    fn compose(&self, d: &Distro, k: &Desktop) -> Result<Target> {
+        let name = format!("{}-{}", d.name, k.name);
+        self.validate(RawTarget {
+            distro: d.name.clone(),
+            version: d.version.clone(),
+            desktop: k.name.clone(),
+            desktop_version: None,
+            session: k.session,
+            backend: BackendKind::Bootc,
+            ssh_port: COMPOSED_PORTS + 100 * d.number + k.number,
+            user: GUEST.to_string(),
+            password: GUEST.to_string(),
+            disk: None,
+            bootc: Some(BootcSpec {
+                from: d.from.clone(),
+                layers: vec![d.layer.clone(), name.clone(), TESTKIT.to_string()],
+                disk_gib: default_bootc_disk_gib(),
+            }),
+            name,
+        })
+    }
+
+    fn validate(&self, t: RawTarget) -> Result<Target> {
+        if !is_id(&t.name) {
+            bail!(
+                "name must be lowercase letters, digits and '-', starting with a letter or digit"
+            );
+        }
+        if let Some(s) = DOMAIN_SUFFIXES.iter().find(|s| t.name.ends_with(*s)) {
+            bail!("name must not end in {s:?}: distrohop names its own domains so");
+        }
+        for (key, value) in [
+            ("distro", &t.distro),
+            ("version", &t.version),
+            ("desktop", &t.desktop),
+            ("password", &t.password),
+        ] {
+            if value.trim().is_empty() {
+                bail!("{key} is empty");
+            }
+        }
+        let Some(desktop) = self.desktops.get(&t.desktop) else {
+            bail!(
+                "no desktop {:?} (desktops/{}.toml); desktops: {}",
+                t.desktop,
+                t.desktop,
+                self.desktops.keys().cloned().collect::<Vec<_>>().join(", ")
+            );
+        };
+        if t.ssh_port < 1024 {
+            bail!("ssh_port {} is below 1024", t.ssh_port);
+        }
+        if !is_user_name(&t.user) {
+            bail!("user {:?} is not a valid Linux user name", t.user);
+        }
+        let backend = match (t.backend, t.disk, t.bootc) {
+            (BackendKind::Disk, Some(disk), None) => {
+                validate_disk(&disk)?;
+                BackendSpec::Disk(disk)
+            }
+            (BackendKind::Bootc, None, Some(bootc)) => {
+                self.validate_bootc(&bootc)?;
+                BackendSpec::Bootc(bootc)
+            }
+            (BackendKind::Disk, _, _) => {
+                bail!("backend \"disk\" needs a [target.disk] table and no other")
+            }
+            (BackendKind::Bootc, _, _) => {
+                bail!("backend \"bootc\" needs a [target.bootc] table and no other")
+            }
+        };
+        Ok(Target {
+            name: t.name,
+            distro: t.distro,
+            version: t.version,
+            desktop: desktop.clone(),
+            desktop_version: t.desktop_version,
+            session: t.session,
+            ssh_port: t.ssh_port,
+            user: t.user,
+            password: t.password,
+            backend,
+            instance: Instance::Main,
+        })
+    }
+
+    fn validate_bootc(&self, b: &BootcSpec) -> Result<()> {
+        check_image(&b.from)?;
+        if b.layers.is_empty() {
+            bail!("bootc.layers is empty");
+        }
+        for layer in &b.layers {
+            if !is_id(layer) {
+                bail!("bootc layer {layer:?} must name a directory under images/ ([a-z0-9-])");
+            }
+            if !self.has_layer(layer) {
+                bail!("bootc layer {layer:?} has no images/{layer}/Containerfile");
+            }
+        }
+        check_disk_gib(b.disk_gib)
+    }
+
+    fn validate_distro(&self, d: &Distro) -> Result<()> {
+        if !is_id(&d.name) || !is_id(&d.layer) {
+            bail!("name and layer must be lowercase letters, digits and '-'");
+        }
+        if d.version.trim().is_empty() {
+            bail!("version is empty");
+        }
+        check_image(&d.from)?;
+        if !self.has_layer(&d.layer) {
+            bail!(
+                "layer {:?} has no images/{}/Containerfile",
+                d.layer,
+                d.layer
+            );
+        }
+        if !(1..=99).contains(&d.number) {
+            bail!("number {} is outside 1..=99", d.number);
+        }
+        Ok(())
+    }
+
     /// Refuses a disk target whose swap_gib disagrees with its recipe: set exactly when
     /// a file of the recipe holds `@SWAP_GIB@`. `distrohop build` asks before any download.
     pub fn check_swap(&self, t: &Target) -> Result<()> {
@@ -339,9 +673,8 @@ impl Catalog {
             return Ok(());
         };
         let prefix = format!("recipes/{}/", d.recipe);
-        let texts: Vec<String> = match &self.root {
-            Some(root) => {
-                let dir = root.join(&prefix);
+        let texts: Vec<String> = match self.local(&prefix) {
+            Some(dir) => {
                 let mut texts = Vec::new();
                 for e in
                     std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?
@@ -381,85 +714,11 @@ impl Catalog {
     }
 }
 
-/// Parses and validates a targets file.
-fn parse(text: &str) -> Result<Vec<Target>> {
-    let raw: RawFile = toml::from_str(text)?;
-    if raw.target.is_empty() {
-        bail!("no [[target]] entries");
-    }
-    let mut names = HashSet::new();
-    let mut ports = HashSet::new();
-    let mut targets = Vec::with_capacity(raw.target.len());
-    for t in raw.target {
-        let name = t.name.clone();
-        let target = validate(t).with_context(|| format!("target {name:?}"))?;
-        if !names.insert(target.name.clone()) {
-            bail!("target {name:?} is listed twice");
-        }
-        if !ports.insert(target.ssh_port) {
-            bail!(
-                "target {name:?}: ssh_port {} is already used by another target",
-                target.ssh_port
-            );
-        }
-        targets.push(target);
-    }
-    Ok(targets)
-}
-
-fn validate(t: RawTarget) -> Result<Target> {
-    if !is_id(&t.name) {
-        bail!("name must be lowercase letters, digits and '-', starting with a letter or digit");
-    }
-    if let Some(s) = DOMAIN_SUFFIXES.iter().find(|s| t.name.ends_with(*s)) {
-        bail!("name must not end in {s:?}: distrohop names its own domains so");
-    }
-    for (key, value) in [
-        ("distro", &t.distro),
-        ("version", &t.version),
-        ("desktop", &t.desktop),
-        ("password", &t.password),
-    ] {
-        if value.trim().is_empty() {
-            bail!("{key} is empty");
-        }
-    }
-    crate::desktop::lookup(&t.desktop)?;
-    if t.ssh_port < 1024 {
-        bail!("ssh_port {} is below 1024", t.ssh_port);
-    }
-    if !is_user_name(&t.user) {
-        bail!("user {:?} is not a valid Linux user name", t.user);
-    }
-    let backend = match (t.backend, t.disk, t.bootc) {
-        (BackendKind::Disk, Some(disk), None) => {
-            validate_disk(&disk)?;
-            BackendSpec::Disk(disk)
-        }
-        (BackendKind::Bootc, None, Some(bootc)) => {
-            validate_bootc(&bootc)?;
-            BackendSpec::Bootc(bootc)
-        }
-        (BackendKind::Disk, _, _) => {
-            bail!("backend \"disk\" needs a [target.disk] table and no other")
-        }
-        (BackendKind::Bootc, _, _) => {
-            bail!("backend \"bootc\" needs a [target.bootc] table and no other")
-        }
-    };
-    Ok(Target {
-        name: t.name,
-        distro: t.distro,
-        version: t.version,
-        desktop: t.desktop,
-        desktop_version: t.desktop_version,
-        session: t.session,
-        ssh_port: t.ssh_port,
-        user: t.user,
-        password: t.password,
-        backend,
-        instance: Instance::Main,
-    })
+fn embedded(rel: &str) -> Option<&'static str> {
+    EMBEDDED_FILES
+        .iter()
+        .find(|(p, _)| *p == rel)
+        .map(|(_, text)| *text)
 }
 
 fn validate_disk(d: &DiskSpec) -> Result<()> {
@@ -496,17 +755,11 @@ fn validate_disk(d: &DiskSpec) -> Result<()> {
     }
 }
 
-fn validate_bootc(b: &BootcSpec) -> Result<()> {
-    if b.from.trim().is_empty() || b.from.contains(char::is_whitespace) {
-        bail!("bootc.from must be an image reference");
+fn check_image(from: &str) -> Result<()> {
+    if from.trim().is_empty() || from.contains(char::is_whitespace) {
+        bail!("from must be an image reference");
     }
-    if b.layers.is_empty() {
-        bail!("bootc.layers is empty");
-    }
-    if let Some(bad) = b.layers.iter().find(|l| !is_id(l)) {
-        bail!("bootc layer {bad:?} must name a directory under images/ ([a-z0-9-])");
-    }
-    check_disk_gib(b.disk_gib)
+    Ok(())
 }
 
 fn check_disk_gib(gib: u32) -> Result<()> {
@@ -566,165 +819,302 @@ user = "tester"
 password = "tester"
 [target.bootc]
 from = "ghcr.io/bootcrew/arch-bootc:latest"
-layers = ["arch", "sway", "testkit"]
+layers = ["arch", "arch-sway", "testkit"]
 "#;
 
-    /// Each row: a description, the file text, and `None` when it must load and agree with
-    /// the built-in recipes, or `Some(fragment)` of the error it must fail with.
+    /// Each row: a description, the files of a `--targets` folder (its targets.toml first),
+    /// and either targets the catalog must then have, by name and ssh port, or a fragment of
+    /// the error it must fail with. Every disk target must agree with its recipe.
     #[test]
     fn targets_file_validation() {
         let dup_name = format!("{UBUNTU}{}", UBUNTU.replace("2297", "2299"));
         let dup_port = format!("{UBUNTU}{}", SWAY.replace("2298", "2297"));
-        let rows: Vec<(&str, String, Option<&str>)> = vec![
-            ("built-in file", EMBEDDED_TARGETS.to_string(), None),
-            ("empty file", String::new(), Some("no [[target]]")),
-            ("duplicate name", dup_name, Some("listed twice")),
-            ("duplicate ssh port", dup_port, Some("already used")),
+        let xfce = include_str!("../desktops/xfce.toml");
+        let lxqt = xfce.replace("number = 6", "number = 7");
+        let layer = "ARG BASE\nFROM ${BASE}\n";
+        type Files = Vec<(&'static str, String)>;
+        type Want<'a> = Result<&'a [(&'a str, u16)], &'a str>;
+        let file = |text: &str| vec![("targets.toml", text.to_string())];
+        let rows: Vec<(&str, Files, Want)> = vec![
+            ("built-in file", file(EMBEDDED_TARGETS), Ok(&[])),
+            (
+                // The built-in targets, listed and composed: a port never moves.
+                "an empty file adds nothing",
+                file(""),
+                Ok(&[
+                    ("arch-hyprland", 2302),
+                    ("arch-sway", 2298),
+                    ("arch-xfce", 22106),
+                    ("fedora-kde", 2303),
+                    ("gentoo-sway", 2300),
+                    ("mint-cinnamon", 2299),
+                    ("nixos-gnome", 2301),
+                    ("ubuntu-gnome", 2297),
+                ]),
+            ),
+            (
+                "a listed target wins over the composed one",
+                file(
+                    &SWAY
+                        .replace("arch-sway\"\n", "arch-xfce\"\n")
+                        .replace("2298", "2400"),
+                ),
+                Ok(&[("arch-xfce", 2400), ("arch-sway", 2298)]),
+            ),
+            (
+                "a listed target with its own desktop on built-in layers",
+                vec![
+                    (
+                        "targets.toml",
+                        SWAY.replace("\"sway\"", "\"mine\"")
+                            .replace("arch-sway\"\n", "arch-mine\"\n")
+                            .replace("2298", "2400"),
+                    ),
+                    ("desktops/mine.toml", lxqt.clone()),
+                ],
+                Ok(&[("arch-mine", 2400)]),
+            ),
+            (
+                "a desktop and a layer next to the file compose a target",
+                vec![
+                    ("targets.toml", String::new()),
+                    ("desktops/lxqt.toml", lxqt.clone()),
+                    ("images/arch-lxqt/Containerfile", layer.to_string()),
+                ],
+                Ok(&[("arch-lxqt", 22107), ("arch-xfce", 22106)]),
+            ),
+            (
+                "a desktop next to the file wins over the built-in one",
+                vec![
+                    ("targets.toml", String::new()),
+                    ("desktops/xfce.toml", lxqt.clone()),
+                ],
+                Ok(&[("arch-xfce", 22107)]),
+            ),
+            (
+                "a distro in the file wins over the built-in one",
+                file(
+                    "[[distro]]\nname = \"arch\"\nversion = \"rolling\"\n\
+                     from = \"localhost/arch\"\nlayer = \"arch\"\nnumber = 3\n",
+                ),
+                Ok(&[("arch-xfce", 22306), ("arch-sway", 2298)]),
+            ),
+            (
+                "two desktops with one number",
+                vec![
+                    ("targets.toml", String::new()),
+                    ("desktops/lxqt.toml", xfce.to_string()),
+                ],
+                Err("number 6 is lxqt's too"),
+            ),
+            (
+                "a desktop number that would reach the next distro's ports",
+                vec![
+                    ("targets.toml", String::new()),
+                    (
+                        "desktops/lxqt.toml",
+                        xfce.replace("number = 6", "number = 100"),
+                    ),
+                ],
+                Err("number 100 is outside 1..=99"),
+            ),
+            (
+                "a desktop file without a terminal",
+                vec![
+                    ("targets.toml", String::new()),
+                    (
+                        "desktops/lxqt.toml",
+                        "number = 7\nsession = \"x11\"\nprocess = \"a\"\nanswers = \"b\"\n"
+                            .to_string(),
+                    ),
+                ],
+                Err("missing field `terminal`"),
+            ),
+            (
+                "a port a composed target has",
+                file(&UBUNTU.replace("2297", "22106")),
+                Err("ssh_port 22106 is already used by arch-xfce"),
+            ),
+            (
+                "a tested name that is no target",
+                file("tested = [\"arch-lxqt\"]\n"),
+                Err("there is no target \"arch-lxqt\""),
+            ),
+            ("duplicate name", file(&dup_name), Err("listed twice")),
+            ("duplicate ssh port", file(&dup_port), Err("already used")),
             (
                 "bad name",
-                UBUNTU.replace("\"ubuntu-gnome\"\ndistro", "\"Ubuntu_GNOME\"\ndistro"),
-                Some("name must be"),
+                file(&UBUNTU.replace("\"ubuntu-gnome\"\ndistro", "\"Ubuntu_GNOME\"\ndistro")),
+                Err("name must be"),
             ),
             (
                 "name ending like a test VM's domain",
-                UBUNTU.replace("\"ubuntu-gnome\"\ndistro", "\"ubuntu-test\"\ndistro"),
-                Some("must not end in \"-test\""),
+                file(&UBUNTU.replace("\"ubuntu-gnome\"\ndistro", "\"ubuntu-test\"\ndistro")),
+                Err("must not end in \"-test\""),
             ),
             (
-                "desktop with no readiness check",
-                UBUNTU.replace("desktop = \"gnome\"", "desktop = \"xfce\""),
-                Some("desktop \"xfce\""),
+                "a desktop with no file",
+                file(&UBUNTU.replace("desktop = \"gnome\"", "desktop = \"lxqt\"")),
+                Err("no desktop \"lxqt\""),
             ),
             (
                 "privileged ssh port",
-                UBUNTU.replace("2297", "22"),
-                Some("below 1024"),
+                file(&UBUNTU.replace("2297", "22")),
+                Err("below 1024"),
             ),
             (
                 "bad user",
-                UBUNTU.replace("user = \"tester\"", "user = \"Tester X\""),
-                Some("not a valid Linux user"),
+                file(&UBUNTU.replace("user = \"tester\"", "user = \"Tester X\"")),
+                Err("not a valid Linux user"),
             ),
             (
                 "disk backend without its table",
-                UBUNTU.split("[target.disk]").next().unwrap().to_string(),
-                Some("needs a [target.disk]"),
+                file(UBUNTU.split("[target.disk]").next().unwrap()),
+                Err("needs a [target.disk]"),
             ),
             (
                 "disk backend with a bootc table too",
-                format!("{UBUNTU}[target.bootc]\nfrom = \"x\"\nlayers = []\n"),
-                Some("needs a [target.disk]"),
+                file(&format!(
+                    "{UBUNTU}[target.bootc]\nfrom = \"x\"\nlayers = []\n"
+                )),
+                Err("needs a [target.disk]"),
             ),
             (
                 "bootc backend without its table",
-                SWAY.split("[target.bootc]").next().unwrap().to_string(),
-                Some("needs a [target.bootc]"),
+                file(SWAY.split("[target.bootc]").next().unwrap()),
+                Err("needs a [target.bootc]"),
             ),
             (
                 "short sha256",
-                UBUNTU.replace("e907d92e", "e907"),
-                Some("64 hex digits"),
+                file(&UBUNTU.replace("e907d92e", "e907")),
+                Err("64 hex digits"),
             ),
             (
                 "iso url without a file name",
-                UBUNTU.replace("https://example.org/u.iso", "https://example.org/"),
-                Some("iso_url"),
+                file(&UBUNTU.replace("https://example.org/u.iso", "https://example.org/")),
+                Err("iso_url"),
             ),
             (
                 "latest pointer not over https",
-                UBUNTU.replace(
+                file(&UBUNTU.replace(
                     "recipe = ",
                     "iso_latest = \"http://example.org/latest.txt\"\nrecipe = ",
-                ),
-                Some("iso_latest must be an https URL"),
+                )),
+                Err("iso_latest must be an https URL"),
             ),
             (
                 "bootc layer that is not a directory name",
-                SWAY.replace("\"testkit\"]", "\"../testkit\"]"),
-                Some("bootc layer"),
+                file(&SWAY.replace("\"testkit\"]", "\"../testkit\"]")),
+                Err("bootc layer"),
+            ),
+            (
+                "bootc layer with no Containerfile",
+                file(&SWAY.replace("\"arch-sway\",", "\"arch-lxqt\",")),
+                Err("no images/arch-lxqt/Containerfile"),
             ),
             (
                 "bootc without layers",
-                SWAY.replace("[\"arch\", \"sway\", \"testkit\"]", "[]"),
-                Some("layers is empty"),
+                file(&SWAY.replace("[\"arch\", \"arch-sway\", \"testkit\"]", "[]")),
+                Err("layers is empty"),
             ),
             (
                 "bootc from that is not an image reference",
-                SWAY.replace("ghcr.io/bootcrew/arch-bootc:latest", "arch bootc"),
-                Some("image reference"),
+                file(&SWAY.replace("ghcr.io/bootcrew/arch-bootc:latest", "arch bootc")),
+                Err("image reference"),
             ),
             (
                 "bootc backend with a disk too small",
-                format!("{SWAY}disk_gib = 5\n"),
-                Some("disk_gib 5"),
+                file(&format!("{SWAY}disk_gib = 5\n")),
+                Err("disk_gib 5"),
             ),
             (
                 "disk backend with a disk too large",
-                format!("{UBUNTU}disk_gib = 900\n"),
-                Some("disk_gib 900"),
+                file(&format!("{UBUNTU}disk_gib = 900\n")),
+                Err("disk_gib 900"),
             ),
             (
                 "swap over half the disk",
-                format!("{UBUNTU}swap_gib = 16\n"),
-                Some("swap_gib 16 is outside 1..=15"),
+                file(&format!("{UBUNTU}swap_gib = 16\n")),
+                Err("swap_gib 16 is outside 1..=15"),
             ),
             (
                 "no swap",
-                format!("{UBUNTU}swap_gib = 0\n"),
-                Some("swap_gib 0 is outside 1..=15"),
+                file(&format!("{UBUNTU}swap_gib = 0\n")),
+                Err("swap_gib 0 is outside 1..=15"),
             ),
             (
                 "a recipe's swap partition without swap_gib",
-                EMBEDDED_TARGETS.replace("swap_gib = 8\n", ""),
-                Some(
+                file(&EMBEDDED_TARGETS.replace("swap_gib = 8\n", "")),
+                Err(
                     "target \"nixos-gnome\": recipe nixos-gnome makes a swap partition: set swap_gib",
                 ),
             ),
             (
                 "swap_gib for a recipe without a swap partition",
-                format!("{UBUNTU}swap_gib = 4\n"),
-                Some(
+                file(&format!("{UBUNTU}swap_gib = 4\n")),
+                Err(
                     "target \"ubuntu-gnome\": recipe ubuntu-gnome makes no swap partition: remove swap_gib",
                 ),
             ),
         ];
-        for (row, text, want_err) in rows {
-            let got = parse(&text).and_then(|targets| {
-                let catalog = Catalog {
-                    targets,
-                    root: None,
-                };
-                catalog
-                    .targets
-                    .iter()
-                    .try_for_each(|t| catalog.check_swap(t))
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let scratch = repo.join("target/test-scratch/targets-file");
+        let _ = std::fs::remove_dir_all(&scratch);
+        for (i, (row, files, want)) in rows.into_iter().enumerate() {
+            let root = scratch.join(i.to_string());
+            for (rel, text) in &files {
+                let path = root.join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, text).unwrap_or_else(|e| panic!("{row}: {e}"));
+            }
+            let got = Catalog::load(Some(&root.join("targets.toml"))).and_then(|catalog| {
+                for t in &catalog.targets {
+                    catalog.check_swap(t)?;
+                }
+                Ok(catalog)
             });
-            match (want_err, got) {
-                (None, Ok(_)) => {}
-                (None, Err(e)) => panic!("{row}: want Ok, got error: {e:#}"),
-                (Some(frag), Ok(_)) => panic!("{row}: want an error with {frag:?}, got Ok"),
-                (Some(frag), Err(e)) => {
+            match (want, got) {
+                (Ok(want), Ok(catalog)) => {
+                    for (name, port) in want {
+                        let t = catalog.get(name).unwrap_or_else(|e| panic!("{row}: {e:#}"));
+                        assert_eq!(t.ssh_port, *port, "{row}: {name}'s ssh port");
+                    }
+                }
+                (Ok(_), Err(e)) => panic!("{row}: want Ok, got error: {e:#}"),
+                (Err(frag), Ok(_)) => panic!("{row}: want an error with {frag:?}, got Ok"),
+                (Err(frag), Err(e)) => {
                     let msg = format!("{e:#}");
                     assert!(msg.contains(frag), "{row}: error {msg:?} lacks {frag:?}");
                 }
             }
         }
 
-        // Every image layer of the built-in file is built into the binary.
+        // A composed target is its distro's layer, its own and the test kit; an unknown
+        // name's error lists the targets.
         let builtin = Catalog::load(None).unwrap();
-        for t in &builtin.targets {
-            if let BackendSpec::Bootc(b) = &t.backend {
-                for layer in &b.layers {
-                    let rel = format!("images/{layer}/Containerfile");
-                    builtin
-                        .read_file(&rel)
-                        .unwrap_or_else(|e| panic!("{}: {e:#}", t.name));
-                }
+        let xfce = builtin.get("arch-xfce").unwrap();
+        let BackendSpec::Bootc(b) = &xfce.backend else {
+            panic!("arch-xfce is not bootc");
+        };
+        assert_eq!(b.layers, ["arch", "arch-xfce", "testkit"]);
+        assert_eq!(xfce.session, Session::X11);
+        let unknown = format!("{:#}", builtin.get("arch-lxqt").unwrap_err());
+        assert!(unknown.contains("arch-sway, arch-xfce"), "{unknown}");
+
+        // Every desktop and layer of the repo is built into the binary: a layer that is not
+        // composes no target.
+        for dir in ["desktops", "images"] {
+            for e in std::fs::read_dir(repo.join(dir)).unwrap() {
+                let name = e.unwrap().file_name().into_string().unwrap();
+                let rel = match dir {
+                    "images" => format!("images/{name}/Containerfile"),
+                    _ => format!("desktops/{name}"),
+                };
+                assert!(embedded(&rel).is_some(), "{rel} is not built in");
             }
         }
 
         // A --targets folder whose recipe file is a symlink: the swap check reads through it.
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
         let root = repo.join("target/test-scratch/swap-symlink");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("recipes/nixos-gnome")).unwrap();
@@ -733,13 +1123,10 @@ layers = ["arch", "sway", "testkit"]
             root.join("recipes/nixos-gnome/install.sh.in"),
         )
         .unwrap();
-        let catalog = Catalog {
-            targets: parse(EMBEDDED_TARGETS).unwrap(),
-            root: Some(root),
-        };
-        let nixos = catalog.targets.iter().find(|t| t.name == "nixos-gnome");
+        std::fs::write(root.join("targets.toml"), "").unwrap();
+        let catalog = Catalog::load(Some(&root.join("targets.toml"))).unwrap();
         catalog
-            .check_swap(nixos.unwrap())
+            .check_swap(catalog.get("nixos-gnome").unwrap())
             .expect("swap_gib set, the swap partition behind a symlink");
     }
 }

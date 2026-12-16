@@ -414,7 +414,7 @@ fn one_target(
                 ("DISTROHOP_TARGET", t.name.as_str()),
                 ("DISTROHOP_DISTRO", t.distro.as_str()),
                 ("DISTROHOP_VERSION", t.version.as_str()),
-                ("DISTROHOP_DESKTOP", t.desktop.as_str()),
+                ("DISTROHOP_DESKTOP", t.desktop.name.as_str()),
                 ("DISTROHOP_SESSION", session.as_str()),
                 ("DISTROHOP_USER", t.user.as_str()),
                 ("DISTROHOP_PASSWORD", t.password.as_str()),

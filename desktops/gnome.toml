@@ -1,0 +1,28 @@
+number = 1
+session = "wayland"
+process = "gnome-shell"
+answers = """
+v=$(gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell \
+  --method org.freedesktop.DBus.Properties.Get org.gnome.Shell ShellVersion 2>/dev/null) || exit 1
+detail="GNOME Shell $(printf '%s' "$v" | tr -dc '0-9.')"
+"""
+# GNOME Shell 46 can stall before its first frame when a keyboard appears while it starts
+# (an app's uinput keyboard at login): the output is on but empty, and input goes nowhere,
+# until that keyboard is gone. Leaving its VT and coming back makes it set the mode again
+# and draw.
+wake = 'vt=$(S fgconsole) && S chvt $((vt == 3 ? 4 : 3)) && sleep 1 && S chvt "$vt"'
+# GNOME blanks and locks after 5 min idle; a test run must not. Upstream GNOME starts in
+# the overview, where keys go to its search and not to a window opened later: leave it
+# when it is open (Ubuntu's starts on the desktop).
+tweaks = """
+gsettings set org.gnome.desktop.session idle-delay 0 && \
+  gsettings set org.gnome.desktop.screensaver lock-enabled false && \
+  if gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell \
+  --method org.freedesktop.DBus.Properties.Get org.gnome.Shell OverviewActive | \
+  grep -q true; then gdbus call --session --dest org.gnome.Shell \
+  --object-path /org/gnome/Shell --method org.freedesktop.DBus.Properties.Set \
+  org.gnome.Shell OverviewActive '<false>' >/dev/null; fi
+"""
+terminal = 'gnome-terminal --title="$title" -- sh -c "$cmd"'
+# No focus: GNOME Shell takes no focus requests from clients (Shell.Eval is locked since
+# GNOME 41); a window launched from the session gets the focus.

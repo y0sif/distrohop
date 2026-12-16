@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::desktop::{self, session_prelude};
+use crate::desktop::session_prelude;
 use crate::interrupt;
 use crate::libvirt;
 use crate::ssh::{Ssh, sh_quote};
@@ -49,7 +49,7 @@ fn check_title(title: &str) -> Result<()> {
 /// asking) the window has the keyboard focus.
 pub fn window(t: &Target, ssh: &Ssh, title: &str, line: &str) -> Result<()> {
     check_title(title)?;
-    let d = desktop::lookup(&t.desktop)?;
+    let d = &t.desktop;
     let pidfile = format!("/tmp/distrohop-window-{title}.pid");
     let cmd = format!("echo $$ > {pidfile}; exec sh -c {}", sh_quote(line));
     let focus = if d.focus.is_empty() {

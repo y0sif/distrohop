@@ -11,8 +11,8 @@
 //! inside the container's network namespace (nothing listens on the host).
 //!
 //! Each layer's Containerfile starts `ARG BASE` / `FROM ${BASE}`: distrohop passes the
-//! image below it (`from` in targets.toml for the first layer), and the guest user's
-//! settings to the layers that declare them (see [`build_args`]). The images are
+//! image below it (the target's or its distro's `from` for the first layer), and the
+//! guest user's settings to the layers that declare them (see [`build_args`]). The images are
 //! tagged `localhost/distrohop-<target>:<layer>`, the last one also `:latest`. The
 //! target's ssh public key is one of those settings, so the base carries it like a
 //! disk target's base does; nothing is injected at boot.

@@ -19,7 +19,9 @@ cargo fmt --check
 
 ## How it works
 
-- **Targets** are listed in `targets.toml`: a distro, a desktop, and a backend.
+- **Targets**: a distro with a desktop, listed in `targets.toml` or composed from a
+  `[[distro]]` there, a `desktops/<name>.toml` and the layer `images/<distro>-<desktop>/`.
+  Names, ports and `--targets`: `src/targets.rs`; list each built-in file in `EMBEDDED_FILES`.
 - **Backends** build a target's base: `bootc` and `disk` in `src/backend/`; every target runs
   on the shared path in `src/backend/sealed.rs`. Where bases, runs and logs live: `src/paths.rs`.
 - **Scenarios**: built-in ones in `scenarios/<name>/`, embedded like `images/` (list each file in
@@ -59,8 +61,8 @@ cargo fmt --check
   the initramfs for the base image's kernel.
 - Fedora's bootc image differs from a plain install (read-only `/usr/local` and `/opt`, groups
   in `/usr/lib/group`): see `images/fedora/Containerfile`. Fedora layers keep `/var/log`'s
-  directories (why: `images/kde/Containerfile`).
-- KDE layer: what it changes from stock, and why, in `images/kde/Containerfile`.
+  directories (why: `images/fedora-kde/Containerfile`).
+- KDE layer: what it changes from stock, and why, in `images/fedora-kde/Containerfile`.
 - Ubuntu disk recipe: boot the base once before sealing (cloud-init installs snaps on first
   boot), disable systemd-networkd, mark gnome-initial-setup done for the guest user.
 - Ubuntu recipe: no updater runs at boot; how, in `recipes/ubuntu-gnome/user-data.in`.
@@ -69,6 +71,6 @@ cargo fmt --check
 - Gentoo recipe: the Handbook's install, no updater at boot; in `recipes/gentoo-sway/install.sh.in`.
 - NixOS recipe: typed on the ISO's serial console (`Typed`, `src/backend/disk.rs`); in `recipes/nixos-gnome/`.
 - OpenRC guests have no systemd user manager: see `session_prelude` and `mic_setup`.
-- GNOME, Cinnamon and KDE blank, lock or sleep when idle, and Hyprland's first config shows a
-  warning bar: off under `desktop_tweaks` (`tweaks`, `src/desktop.rs`).
-- GNOME Shell 46 can stall dark at start when a keyboard appears: see `wake` in `src/desktop.rs`.
+- GNOME, Cinnamon, KDE and Xfce blank, lock or sleep when idle, and Hyprland's first config
+  shows a warning bar: off under `desktop_tweaks` (`tweaks` in `desktops/<name>.toml`).
+- GNOME Shell 46 can stall dark at start when a keyboard appears: see `wake` in `desktops/gnome.toml`.

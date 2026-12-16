@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail};
 
 use super::sealed::{BuildDomain, Sealed, on_path, run_tool};
 use super::{Backend, BaseState, Booted, human_bytes, iso};
-use crate::desktop::{self, secs};
+use crate::desktop::secs;
 use crate::libvirt::{self, BUILD_SIZE, DomainSpec, KernelBoot, Size, Spice};
 use crate::ssh::{Reply, Ssh, sh_quote};
 use crate::targets::{Catalog, DiskSpec, Installer, Target};
@@ -478,7 +478,7 @@ impl<'a> Disk<'a> {
     fn first_boot(&self, kind: &InstallerKind, tools: &Tools) -> Result<Duration> {
         let fb = self.base.first_boot(SSH_TIMEOUT, tools)?;
         let (name, ssh, t0) = (fb.domain.name.clone(), &fb.ssh, fb.started);
-        let d = desktop::lookup(&self.target().desktop)?;
+        let d = &self.target().desktop;
         let waited = ssh.script(kind.first_boot_wait)?;
         fs::write(self.base.dirs.logs.join("firstboot-wait.txt"), &waited)?;
         self.base.log(&format!(

@@ -2,11 +2,11 @@
 # Makes the empty-password KDE wallet that the Containerfile next to this file puts in
 # /etc/skel, the way pam_kwallet makes one at a password login (salt file, PBKDF2-SHA512
 # of the password, `ksecretd --pam-login`), on a private session bus. Not part of the
-# build. Run it in a throwaway container of the kde layer, then put the two files into
-# the Containerfile as base64:
+# build. Run it in a throwaway container of the fedora-kde layer, then put the two files
+# into the Containerfile as base64:
 #   mkdir out
-#   podman run --rm --tmpfs /run --tmpfs /tmp -v ./images/kde/mkwallet.sh:/mkwallet.sh:ro \
-#     -v ./out:/out localhost/distrohop-fedora-kde:kde sh /mkwallet.sh /out
+#   podman run --rm --tmpfs /run --tmpfs /tmp -v ./images/fedora-kde/mkwallet.sh:/mkwallet.sh:ro \
+#     -v ./out:/out localhost/distrohop-fedora-kde:fedora-kde sh /mkwallet.sh /out
 #   base64 -w0 out/kwalletd/kdewallet.kwl; base64 -w0 out/kwalletd/kdewallet.salt
 set -eu
 out=$1
