@@ -20,15 +20,6 @@ RUN --mount=type=tmpfs,dst=/tmp \
     systemctl enable plasmalogin.service && \
     systemctl set-default graphical.target
 
-# A keyboard layout, `us`, as Fedora's installer sets one (Fedora's image has none): the
-# console keymap and font in /etc/vconsole.conf, and the X11 layout in the file
-# systemd-localed writes for it. `localectl status` shows both.
-RUN printf 'KEYMAP="us"\nFONT="eurlatgr"\n' > /etc/vconsole.conf && \
-    install -d /etc/X11/xorg.conf.d && \
-    printf '%s\n' 'Section "InputClass"' '        Identifier "system-keyboard"' \
-      '        MatchIsKeyboard "on"' '        Option "XkbLayout" "us"' 'EndSection' \
-      > /etc/X11/xorg.conf.d/00-keyboard.conf
-
 # For the guest user (the test kit copies /etc/skel to its home): no updater in the
 # session (Discover's notifier checks for updates at every login); the Welcome Center,
 # which opens at the first login, seen (every run starts from the base, so each would

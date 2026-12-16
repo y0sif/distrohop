@@ -27,7 +27,7 @@ installs to a disk. Each desktop with a layer for a distro makes a target, like 
 | Distro | Desktops |
 |---|---|
 | Arch Linux (rolling) | COSMIC, GNOME, Hyprland, KDE Plasma and Sway (Wayland); Cinnamon, i3 and Xfce (X11) |
-| Fedora 45 | KDE Plasma (Wayland) |
+| Fedora 45 | COSMIC, GNOME, KDE Plasma and Sway (Wayland); Cinnamon, i3 and Xfce (X11) |
 
 `disk` targets have one desktop each: distrohop downloads the distro's installer ISO and runs
 its install in a VM, unattended. They are `gentoo-sway` (Gentoo, rolling), `nixos-gnome`

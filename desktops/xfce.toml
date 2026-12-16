@@ -16,9 +16,12 @@ xfconf-query -c xfce4-power-manager -p /xfce4-power-manager/power-button-action 
   -n -t uint -s 4
 """
 # The power manager puts the display to sleep when idle, and the X server's own
-# screensaver, which it leaves on, blanks it after 10 min.
+# screensaver, which it leaves on, blanks it after 10 min. xfce4-screensaver, where
+# installed, blanks and locks after 5 min.
 tweaks = """
 xfconf-query -c xfce4-power-manager -p /xfce4-power-manager/dpms-enabled -n -t bool -s false && \
+  xfconf-query -c xfce4-screensaver -p /saver/enabled -n -t bool -s false && \
+  xfconf-query -c xfce4-screensaver -p /lock/enabled -n -t bool -s false && \
   xset s off
 """
 # Its own process: a window opened in a running xfce4-terminal would not get this

@@ -6,6 +6,8 @@ answers = '''
 pid=$(pgrep -u "$(id -u)" -xo sway) && sock="/run/user/$(id -u)/sway-ipc.$(id -u).$pid.sock" && swaymsg -s "$sock" -r -t get_outputs 2>/dev/null | grep -Eq '"active": ?true' || exit 1
 detail="Sway $(swaymsg -s "$sock" -r -t get_version | sed -n 's/.*"human_readable": *"\([^"]*\)".*/\1/p')"
 '''
-# No tweaks: Sway has no idle blanking or lock unless configured.
+# Sway has no idle blanking or lock of its own; Fedora's config starts swayidle, which
+# locks after 5 min idle and turns the output off.
+tweaks = 'pkill -u "$(id -u)" -x swayidle || true'
 terminal = 'foot --title="$title" -- sh -c "$cmd"'
 focus = 'swaymsg "[title=\"^$title\$\"] focus" >/dev/null 2>&1'

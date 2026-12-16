@@ -1,0 +1,41 @@
+# Xfce (X11): the groups Fedora's Xfce Desktop requires, without its default app groups
+# (xfce-apps, xfce-media), with LightDM logging the guest user in at boot. The group's
+# xfce4-screensaver blanks and locks the screen when idle; desktop_tweaks turns it off.
+# spice-vdagent (guest-desktop-agents) gives a SPICE viewer clipboard and resize: its udev
+# rule starts the daemon when the VM has the agent channel, and its XDG autostart entry
+# starts the session agent. xfce4-terminal is the terminal, xdotool gives a window the
+# focus (desktops/xfce.toml).
+ARG BASE
+FROM ${BASE}
+
+# Log files go, the packages' log directories stay (why: images/fedora-kde/Containerfile).
+RUN --mount=type=tmpfs,dst=/tmp \
+    --mount=type=tmpfs,dst=/var/cache \
+    dnf -y install @xfce-desktop @base-x @core @desktop-accessibility @dial-up @fonts \
+      @guest-desktop-agents @hardware-support @input-methods @input-methods-xorg \
+      @multimedia @networkmanager-submodules @printing @standard xdotool && \
+    find /var/log -type f -delete && \
+    systemctl enable lightdm.service && \
+    systemctl set-default graphical.target
+
+# For the guest user (the test kit copies /etc/skel to its home): no updater in the
+# session. dnfdragora-updater (XDG autostart) has dnf5daemon-server fetch every repo's
+# metadata at each login, and a shutdown meanwhile waits for it.
+RUN install -d /etc/skel/.config/autostart && \
+    printf '[Desktop Entry]\nHidden=true\n' \
+      > /etc/skel/.config/autostart/org.mageia.dnfdragora-updater.desktop
+
+ARG TEST_USER
+ARG TEST_PASSWORD
+
+# LightDM logs the guest user in to Xfce at boot. The secret store is oo7-daemon, started
+# with the user's service manager and opened with the guest's password as its systemd
+# credential (why: images/fedora-sway/Containerfile).
+RUN test -n "$TEST_USER" && test -n "$TEST_PASSWORD" && \
+    systemctl --global enable oo7-daemon.service && \
+    install -d /etc/lightdm/lightdm.conf.d && \
+    printf '%s\n' '[Seat:*]' "autologin-user=$TEST_USER" 'autologin-session=xfce' \
+      > /etc/lightdm/lightdm.conf.d/50-distrohop-autologin.conf && \
+    install -d /etc/skel/.config && install -d -m 0700 /etc/skel/.config/credstore && \
+    printf '%s' "$TEST_PASSWORD" > /etc/skel/.config/credstore/oo7.keyring-encryption-password && \
+    chmod 0600 /etc/skel/.config/credstore/oo7.keyring-encryption-password

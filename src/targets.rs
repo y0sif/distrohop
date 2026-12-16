@@ -138,8 +138,32 @@ const EMBEDDED_FILES: &[(&str, &str)] = &[
         include_str!("../images/fedora/Containerfile"),
     ),
     (
+        "images/fedora-cinnamon/Containerfile",
+        include_str!("../images/fedora-cinnamon/Containerfile"),
+    ),
+    (
+        "images/fedora-cosmic/Containerfile",
+        include_str!("../images/fedora-cosmic/Containerfile"),
+    ),
+    (
+        "images/fedora-gnome/Containerfile",
+        include_str!("../images/fedora-gnome/Containerfile"),
+    ),
+    (
+        "images/fedora-i3/Containerfile",
+        include_str!("../images/fedora-i3/Containerfile"),
+    ),
+    (
         "images/fedora-kde/Containerfile",
         include_str!("../images/fedora-kde/Containerfile"),
+    ),
+    (
+        "images/fedora-sway/Containerfile",
+        include_str!("../images/fedora-sway/Containerfile"),
+    ),
+    (
+        "images/fedora-xfce/Containerfile",
+        include_str!("../images/fedora-xfce/Containerfile"),
     ),
     (
         "images/testkit/Containerfile",
@@ -1060,7 +1084,13 @@ layers = ["arch", "arch-sway", "testkit"]
                     ("arch-kde", 22104, true),
                     ("arch-sway", 2298, true),
                     ("arch-xfce", 22106, true),
+                    ("fedora-cinnamon", 22203, true),
+                    ("fedora-cosmic", 22208, true),
+                    ("fedora-gnome", 22201, true),
+                    ("fedora-i3", 22207, true),
                     ("fedora-kde", 2303, true),
+                    ("fedora-sway", 22202, true),
+                    ("fedora-xfce", 22206, true),
                     ("gentoo-sway", 2300, true),
                     ("mint-cinnamon", 2299, true),
                     ("nixos-gnome", 2301, true),
@@ -1083,8 +1113,8 @@ layers = ["arch", "arch-sway", "testkit"]
             ),
             (
                 "a pin of a name a distro and a desktop make without a layer",
-                file(&pin("fedora-gnome")),
-                Err("images/fedora-gnome/Containerfile"),
+                file(&pin("fedora-hyprland")),
+                Err("images/fedora-hyprland/Containerfile"),
             ),
             (
                 "a pin of a target no distro and desktop make",
@@ -1413,9 +1443,9 @@ layers = ["arch", "arch-sway", "testkit"]
             );
         }
         assert_eq!(builtin.get("arch-xfce").unwrap().session, Session::X11);
-        let unknown = format!("{:#}", builtin.get("fedora-gnome").unwrap_err());
+        let unknown = format!("{:#}", builtin.get("fedora-hyprland").unwrap_err());
         assert!(
-            unknown.contains("images/fedora-gnome/Containerfile")
+            unknown.contains("images/fedora-hyprland/Containerfile")
                 && unknown.contains("arch-sway, arch-xfce"),
             "{unknown}"
         );

@@ -60,7 +60,7 @@
 
 tested = [
   "arch-cinnamon", "arch-cosmic", "arch-gnome", "arch-hyprland", "arch-i3", "arch-kde",
-  "arch-sway", "arch-xfce", "fedora-kde",
+  "arch-sway", "arch-xfce", "fedora-cinnamon", "fedora-cosmic", "fedora-gnome", "fedora-i3", "fedora-kde", "fedora-sway", "fedora-xfce",
   "gentoo-sway", "mint-cinnamon", "nixos-gnome", "ubuntu-gnome",
 ]
 

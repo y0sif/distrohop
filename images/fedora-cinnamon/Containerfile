@@ -1,0 +1,33 @@
+# Cinnamon (X11): the groups Fedora's Cinnamon Desktop requires, with LightDM (Slick
+# Greeter) logging the guest user in at boot. spice-vdagent (guest-desktop-agents) gives a
+# SPICE viewer clipboard and resize: its udev rule starts the daemon when the VM has the
+# agent channel, and its XDG autostart entry starts the session agent. gnome-terminal is
+# the terminal (desktops/cinnamon.toml), xset turns the X server's screensaver off under
+# desktop_tweaks.
+ARG BASE
+FROM ${BASE}
+
+# Log files go, the packages' log directories stay (why: images/fedora-kde/Containerfile).
+RUN --mount=type=tmpfs,dst=/tmp \
+    --mount=type=tmpfs,dst=/var/cache \
+    dnf -y install @cinnamon-desktop @base-x @core @desktop-accessibility @dial-up @fonts \
+      @guest-desktop-agents @hardware-support @multimedia @networkmanager-submodules \
+      @printing @standard xset && \
+    find /var/log -type f -delete && \
+    systemctl enable lightdm.service && \
+    systemctl set-default graphical.target
+
+ARG TEST_USER
+ARG TEST_PASSWORD
+
+# LightDM logs the guest user in to Cinnamon at boot. The secret store is oo7-daemon,
+# which Cinnamon's session starts, with the guest's password as its systemd credential:
+# without it the first app asking for a secret opens Cinnamon's modal "Authentication
+# required" dialog (why: images/fedora-gnome/Containerfile).
+RUN test -n "$TEST_USER" && test -n "$TEST_PASSWORD" && \
+    install -d /etc/lightdm/lightdm.conf.d && \
+    printf '%s\n' '[Seat:*]' "autologin-user=$TEST_USER" 'autologin-session=cinnamon' \
+      > /etc/lightdm/lightdm.conf.d/50-distrohop-autologin.conf && \
+    install -d /etc/skel/.config && install -d -m 0700 /etc/skel/.config/credstore && \
+    printf '%s' "$TEST_PASSWORD" > /etc/skel/.config/credstore/oo7.keyring-encryption-password && \
+    chmod 0600 /etc/skel/.config/credstore/oo7.keyring-encryption-password

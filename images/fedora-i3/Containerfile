@@ -1,0 +1,32 @@
+# i3 (X11): the groups Fedora's i3 desktop requires, which bring LightDM, Fedora's i3
+# config (dex-autostart for XDG autostart, xss-lock with i3lock, i3status) and Firefox,
+# with LightDM logging the guest user in at boot. Plus guest-desktop-agents, which that
+# desktop leaves out: spice-vdagent gives a SPICE viewer clipboard and resize (its udev
+# rule starts the daemon when the VM has the agent channel, its XDG autostart entry the
+# session agent). xss-lock locks the screen when the X server's screensaver starts;
+# desktop_tweaks turns that off, with xset. xterm is the terminal, xdotool reads which
+# window has the focus (desktops/i3.toml).
+ARG BASE
+FROM ${BASE}
+
+# Log files go, the packages' log directories stay (why: images/fedora-kde/Containerfile).
+RUN --mount=type=tmpfs,dst=/tmp \
+    --mount=type=tmpfs,dst=/var/cache \
+    dnf -y install @i3 @base-x @core @dial-up @fonts @guest-desktop-agents \
+      @hardware-support @input-methods @input-methods-xorg @multimedia \
+      @networkmanager-submodules @printing @standard xterm xdotool xset && \
+    find /var/log -type f -delete && \
+    systemctl enable lightdm.service && \
+    systemctl set-default graphical.target
+
+# For the guest user (the test kit copies /etc/skel to its home): i3's config, which i3
+# uses when the user has none. Its last line runs i3-config-wizard, which with no user
+# config opens at every login (every run would be a first one) and takes the keyboard.
+RUN install -D -m 0644 /etc/i3/config /etc/skel/.config/i3/config
+
+ARG TEST_USER
+
+RUN test -n "$TEST_USER" && \
+    install -d /etc/lightdm/lightdm.conf.d && \
+    printf '%s\n' '[Seat:*]' "autologin-user=$TEST_USER" 'autologin-session=i3' \
+      > /etc/lightdm/lightdm.conf.d/50-distrohop-autologin.conf

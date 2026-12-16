@@ -1,0 +1,44 @@
+# GNOME (Wayland): the groups Fedora Workstation requires, without its apps (the firefox
+# and libreoffice groups), with GDM logging the guest user in at boot. gnome-terminal is
+# the terminal (desktops/gnome.toml; Fedora's own is Ptyxis). spice-vdagent
+# (guest-desktop-agents) gives a SPICE viewer clipboard and resize: its udev rule starts
+# the daemon when the VM has the agent channel, and its user unit starts the session agent
+# with the graphical session. GNOME Initial Setup needs nothing: at the first login it
+# skips itself for an existing user, with no window.
+ARG BASE
+FROM ${BASE}
+
+# Log files go, the packages' log directories stay (why: images/fedora-kde/Containerfile).
+RUN --mount=type=tmpfs,dst=/tmp \
+    --mount=type=tmpfs,dst=/var/cache \
+    dnf -y install @gnome-desktop @base-graphical @container-management @core \
+      @desktop-accessibility @fonts @guest-desktop-agents @hardware-support @multimedia \
+      @networkmanager-submodules @printing @workstation-product gnome-terminal && \
+    find /var/log -type f -delete && \
+    systemctl enable gdm.service && \
+    systemctl set-default graphical.target
+
+# For the guest user (the test kit copies /etc/skel to its home): GNOME Shell's welcome
+# dialog seen, in the user's dconf database, as after a first login (every run would be
+# one, and the dialog takes the keyboard).
+RUN --mount=type=tmpfs,dst=/tmp \
+    printf "[org/gnome/shell]\nwelcome-dialog-last-shown-version='%s'\n" \
+      "$(rpm -q --qf '%{VERSION}' gnome-shell)" > /tmp/shell && \
+    install -d /etc/skel/.config/dconf && \
+    dconf compile /etc/skel/.config/dconf/user /tmp
+
+ARG TEST_USER
+ARG TEST_PASSWORD
+
+# The secret store is oo7-daemon (pam_oo7), which a password login gives the password to
+# make and open the login keyring. Autologin has none, so the keyring stays locked, and
+# the first app asking for a secret opens GNOME Shell's modal "Authentication required"
+# dialog, which takes the keyboard. oo7-daemon also takes that password from the user's
+# systemd credential oo7.keyring-encryption-password: the guest's, as after a password
+# login.
+RUN test -n "$TEST_USER" && test -n "$TEST_PASSWORD" && \
+    printf '%s\n' '[daemon]' 'AutomaticLoginEnable=True' "AutomaticLogin=$TEST_USER" \
+      > /etc/gdm/custom.conf && \
+    install -d -m 0700 /etc/skel/.config/credstore && \
+    printf '%s' "$TEST_PASSWORD" > /etc/skel/.config/credstore/oo7.keyring-encryption-password && \
+    chmod 0600 /etc/skel/.config/credstore/oo7.keyring-encryption-password
