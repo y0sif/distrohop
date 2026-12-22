@@ -102,6 +102,9 @@ enum Cmd {
         /// A scenario param (repeatable)
         #[arg(long = "param", value_name = "NAME=VALUE")]
         params: Vec<String>,
+        /// Save a shareable report.md alongside the run's summary.txt
+        #[arg(long, value_name = "FORMAT", value_parser = ["markdown"])]
+        report: Option<String>,
         /// Leave the last target's VM running
         #[arg(long)]
         keep: bool,
@@ -283,6 +286,7 @@ fn run(cli: Cli) -> Result<()> {
             scenario,
             on,
             params,
+            report,
             keep,
             local,
             force,
@@ -295,6 +299,7 @@ fn run(cli: Cli) -> Result<()> {
                 scenario: &found,
                 on: &on,
                 params: &params,
+                markdown: report.is_some(),
                 keep,
                 targets_file: cli.targets.as_deref(),
                 local: local.as_deref(),

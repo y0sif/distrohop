@@ -13,10 +13,12 @@
 //! `--local` its build in `local/` and `local-build.log` (built once, before any VM;
 //! when it fails, no VM starts and every target fails), then one directory per
 //! target with the snapshots, screenshots, `scenario.log`, the scenario's own
-//! evidence and `verdict.txt`; `summary.txt` holds the table printed at the end.
+//! evidence and `verdict.txt`. The full table goes to `summary.txt`, and on request
+//! a shareable table without paths or scenario output goes to `report.md`.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -41,6 +43,7 @@ pub struct TestArgs<'a> {
     pub scenario: &'a scenario::Found,
     pub on: &'a [String],
     pub params: &'a [String],
+    pub markdown: bool,
     /// Leave the last target's VM running.
     pub keep: bool,
     /// The `--targets` file, passed on to the scenario's own distrohop calls.
@@ -290,6 +293,14 @@ pub fn test(catalog: &Catalog, a: &TestArgs) -> Result<bool> {
     print!("\n{table}");
     fs::write(root.join("summary.txt"), &table)?;
     interrupt::check()?;
+    if a.markdown {
+        let built = (local.is_some() && unbuilt.is_none()).then_some(build.as_path());
+        let report = root.join("report.md");
+        fs::File::create_new(&report)
+            .and_then(|mut f| f.write_all(markdown_report(name, &rows, built).as_bytes()))
+            .with_context(|| format!("writing {}", report.display()))?;
+        println!("Report: {}", report.display());
+    }
     if a.keep
         && unbuilt.is_none()
         && let Some((last, _)) = vms.last()
@@ -521,9 +532,117 @@ fn summary(rows: &[Row]) -> String {
     out
 }
 
+/// A successful local build can identify the checkout with the tag written by
+/// whisrs-dictation. Ignore other contents, including links, pipes and large files.
+fn report_build(build: &Path) -> Option<String> {
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(build.join("tag"))
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    // One byte past the longest tag, including its optional final newline.
+    file.take(26).read_to_string(&mut text).ok()?;
+    let tag = text
+        .strip_suffix('\n')
+        .unwrap_or(&text)
+        .strip_prefix("local-")?;
+    let hash = tag.strip_suffix("-dirty").unwrap_or(tag);
+    (hash.len() == 12 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| tag.to_owned())
+}
+
+fn report_target(name: &str) -> String {
+    let Some((distro, desktop)) = name.split_once('-') else {
+        return name.to_owned();
+    };
+    let distro = match distro {
+        "arch" => "Arch",
+        "fedora" => "Fedora",
+        "gentoo" => "Gentoo",
+        "mint" => "Mint",
+        "nixos" => "NixOS",
+        "ubuntu" => "Ubuntu",
+        _ => return name.to_owned(),
+    };
+    let desktop = match desktop {
+        "cinnamon" => "Cinnamon",
+        "cosmic" => "COSMIC",
+        "gnome" => "GNOME",
+        "hyprland" => "Hyprland",
+        "i3" => "i3",
+        "kde" => "KDE Plasma",
+        "sway" => "Sway",
+        "xfce" => "Xfce",
+        _ => return name.to_owned(),
+    };
+    format!("{distro} {desktop}")
+}
+
+/// Use only validated names, results and timings. Even a PASS reason can contain
+/// private text, so never derive the report from the terminal summary.
+fn markdown_report(name: &str, rows: &[Row], build: Option<&Path>) -> String {
+    let mut out = format!("### distrohop · {name}\n\n");
+    if let Some(id) = build.and_then(report_build) {
+        out.push_str(&format!("Build `{id}` · "));
+    }
+    let passed = rows.iter().filter(|r| r.pass).count();
+    let failed = rows.len() - passed;
+    out.push_str(&format!("**{passed} passed, {failed} failed**\n\n"));
+    out.push_str("| Target | Result | Duration |\n|---|---|---|\n");
+    for row in rows {
+        let target = report_target(&row.target);
+        let result = if row.pass { "✅ PASS" } else { "❌ FAIL" };
+        let seconds = row.took.as_secs();
+        out.push_str(&format!("| {target} | {result} | {seconds}s |\n"));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_shares_only_results_and_known_build_ids() {
+        let exe = std::env::current_exe().unwrap();
+        let build = new_dir(exe.parent().unwrap(), "report-test").unwrap();
+        let rows =
+            [("ubuntu-gnome", true), ("my-custom-target", false)].map(|(target, pass)| Row {
+                target: target.into(),
+                pass,
+                took: Duration::from_secs(42),
+                reason: "private transcript | failure\nsecond line".into(),
+                dir: build.clone(),
+            });
+        for (tag, prefix) in [
+            (None, ""),
+            (Some("local-012345abcdef\n"), "Build `012345abcdef` · "),
+            (
+                Some("local-012345abcdef-dirty\n"),
+                "Build `012345abcdef-dirty` · ",
+            ),
+            (Some("local-012345abcdeg"), ""),
+            (Some("local-012345abcdef-dirty\nsecret"), ""),
+        ] {
+            if let Some(text) = tag {
+                fs::write(build.join("tag"), text).unwrap_or_else(|e| panic!("{tag:?}: {e}"));
+            }
+            assert_eq!(
+                markdown_report("sample", &rows, Some(&build)),
+                format!(
+                    "### distrohop · sample\n\n{prefix}**1 passed, 1 failed**\n\n\
+                    | Target | Result | Duration |\n|---|---|---|\n\
+                    | Ubuntu GNOME | ✅ PASS | 42s |\n| my-custom-target | ❌ FAIL | 42s |\n"
+                ),
+                "{tag:?}"
+            );
+        }
+        fs::remove_dir_all(build).unwrap();
+    }
 
     /// `--local`'s build runs in `DISTROHOP_LOCAL_BUILD` within the scenario's limit, and
     /// a failed one gives the reason every target fails with. Each row: the script after
