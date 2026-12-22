@@ -128,10 +128,13 @@ autoinstall:
       WantedBy=multi-user.target
       UNIT
       systemctl enable distrohop-snap-hold.service
-      # No update-notifier popups (updates, a new Ubuntu release) in the test session.
+      # GNOME skips a bare Hidden=true override and starts the system notifier instead.
       install -d -o @USER@ -g @USER@ -m 0755 /home/@USER@/.config/autostart
-      printf '[Desktop Entry]\nHidden=true\n' > /home/@USER@/.config/autostart/update-notifier.desktop
-      chown @USER@:@USER@ /home/@USER@/.config/autostart/update-notifier.desktop
+      notifier=/home/@USER@/.config/autostart/update-notifier.desktop
+      printf '[Desktop Entry]\nType=Application\nName=Update Notifier\nExec=/usr/bin/true\nHidden=true\n' > "$notifier"
+      chown @USER@:@USER@ "$notifier"
+      desktop-file-validate "$notifier"
+      grep -qx 'Hidden=true' "$notifier"
       # The new-release prompt also comes from root's login message: once the base is a day
       # old, each run's first ssh login (pam_motd) checks again and rewrites the stamp below,
       # and the session's update-notifier-release.path opens check-new-release-gtk: an
