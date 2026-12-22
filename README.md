@@ -126,8 +126,11 @@ distrohop test example --on arch-sway
 This boots a test VM of its own, opens a terminal window on the desktop that writes a line to a
 file, reads the file back over ssh, saves a screenshot and stops the VM. It ends with PASS or FAIL
 for each target, the reason, and the directory with its logs and screenshots, under
-`~/.local/state/distrohop/runs/`. `--on` takes several targets, comma-separated, and runs them in
-turn.
+`~/.local/state/distrohop/runs/`. Use `--on` with comma-separated targets to run them in turn.
+
+Add `--report markdown` to save a local `report.md` beside the run's `summary.txt` for sharing.
+It lists the scenario, the build ID when available, and each target's result and duration.
+It leaves out paths, parameter values, logs and reasons.
 
 ## Scenarios
 
