@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>distrohop | Distro hop without reinstalling.</title>
+  <meta name="description" content="Test Linux apps on 19 distro and desktop combinations in local virtual machines. Run a scenario, check the result and reset in seconds.">
+  <meta name="theme-color" content="#0c1514">
+  <link rel="canonical" href="https://y0sif.github.io/distrohop/">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <meta property="og:title" content="distrohop | Distro hop without reinstalling.">
+  <meta property="og:description" content="Test your Linux app on the desktops you don't run.">
+  <meta property="og:url" content="https://y0sif.github.io/distrohop/">
+  <meta property="og:type" content="website">
+</head>
+<body>
+  <header>
+    <a class="brand" href="./"><img src="icon.svg" width="30" height="30" alt="">distrohop</a>
+    <nav aria-label="Main">
+      <a href="#quick-start">Quick start</a>
+      <a href="#scenarios">Scenarios</a>
+      <a href="https://github.com/y0sif/distrohop">GitHub ↗</a>
+    </nav>
+  </header>
+  <main>
+    <section id="install">
+      <h1>Distro hop <br>without <br><span>reinstalling.</span></h1>
+      <img class="rabbit" src="hop.svg" width="540" height="390" alt="">
+      <div class="intro">
+        <p>Test your app on the Linux desktops you don’t run. Boot a local virtual machine, run a test, then reset it in seconds.</p>
+        <div class="command">
+          <code>curl -fsSL https://y0sif.github.io/<wbr>distrohop/install.sh | bash</code>
+          <button hidden aria-live="polite" aria-label="Copy install command">Copy</button>
+        </div>
+        <p class="note">Installs to <code>~/.local/bin</code> on x86_64 Linux without sudo.</p>
+        <div class="links">
+          <a href="install.sh">Read the script</a>
+          <a href="https://github.com/y0sif/distrohop#install">AUR &amp; Cargo</a>
+          <a href="https://github.com/y0sif/distrohop/releases/latest">Latest release ↗</a>
+        </div>
+      </div>
+    </section>
+
+    <section id="quick-start">
+      <div>
+        <span class="kicker">Quick start</span>
+        <h2>Pick a desktop.</h2>
+        <p>Choose from 19 targets across 6 distros. Build a base once, then run each test on a fresh copy.</p>
+        <p class="note">You’ll need KVM, libvirt, QEMU and a few <a href="https://github.com/y0sif/distrohop#requirements">other host tools</a>. Allow 6 to 18 GiB of disk per base and 4 GiB of RAM per VM by default.</p>
+      </div>
+      <div>
+        <label hidden id="picker">Target
+          <select>
+            <optgroup label="Arch Linux">
+              <option value="arch-sway">Arch Linux / Sway</option>
+              <option value="arch-cinnamon">Arch Linux / Cinnamon</option>
+              <option value="arch-cosmic">Arch Linux / COSMIC</option>
+              <option value="arch-gnome">Arch Linux / GNOME</option>
+              <option value="arch-hyprland">Arch Linux / Hyprland</option>
+              <option value="arch-i3">Arch Linux / i3</option>
+              <option value="arch-kde">Arch Linux / KDE Plasma</option>
+              <option value="arch-xfce">Arch Linux / Xfce</option>
+            </optgroup>
+            <optgroup label="Fedora">
+              <option value="fedora-cinnamon">Fedora / Cinnamon</option>
+              <option value="fedora-cosmic">Fedora / COSMIC</option>
+              <option value="fedora-gnome">Fedora / GNOME</option>
+              <option value="fedora-i3">Fedora / i3</option>
+              <option value="fedora-kde">Fedora / KDE Plasma</option>
+              <option value="fedora-sway">Fedora / Sway</option>
+              <option value="fedora-xfce">Fedora / Xfce</option>
+            </optgroup>
+            <optgroup label="ISO installs">
+              <option value="gentoo-sway">Gentoo / Sway</option>
+              <option value="mint-cinnamon">Linux Mint / Cinnamon</option>
+              <option value="nixos-gnome">NixOS / GNOME</option>
+              <option value="ubuntu-gnome">Ubuntu / GNOME</option>
+            </optgroup>
+          </select>
+        </label>
+        <div class="command">
+          <code>distrohop build <span>arch-sway</span></code>
+          <button hidden aria-live="polite" aria-label="Copy build command">Copy</button>
+        </div>
+        <div class="command">
+          <code>distrohop test example --on <span>arch-sway</span></code>
+          <button hidden aria-live="polite" aria-label="Copy example command">Copy</button>
+        </div>
+        <p class="note">The example writes a line from the desktop terminal, reads it back over SSH and saves a screenshot.</p>
+      </div>
+    </section>
+
+    <section id="scenarios">
+      <div>
+        <span class="kicker">Scenarios</span>
+        <h2>Catch a typing bug.</h2>
+        <p>The built-in <a href="https://github.com/y0sif/distrohop/tree/main/scenarios/whisrs-dictation">whisrs scenario</a> installs the app, plays speech into a virtual microphone and checks what lands in a terminal.</p>
+        <a href="https://github.com/y0sif/distrohop#your-apps-scenarios">Write your own scenario →</a>
+      </div>
+      <div>
+        <h3>whisrs on Arch Linux / Sway</h3>
+        <dl>
+          <dt>Fail</dt>
+          <dd>whisrs tried to load a keyboard layout named <code>(unset)</code>. No text appeared.</dd>
+          <dt>Pass</dt>
+          <dd>With the <a href="https://github.com/y0sif/whisrs/pull/300">keyboard layout fix</a>, the same test typed the transcript into the terminal.</dd>
+        </dl>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <span>By <a href="https://github.com/y0sif">y0sif</a> · <a href="https://github.com/y0sif/distrohop/blob/main/LICENSE">MIT license</a></span>
+    <a href="https://github.com/y0sif/distrohop/blob/main/README.md">Documentation ↗</a>
+  </footer>
+
+  <script>
+    const picker = document.querySelector('#picker');
+    const select = picker.querySelector('select');
+    function updateCommands() {
+      for (const target of document.querySelectorAll('.command span')) {
+        target.textContent = select.value;
+        target.parentElement.nextElementSibling.textContent = "Copy";
+      }
+    }
+    picker.hidden = false;
+    select.addEventListener('change', updateCommands);
+    window.addEventListener('pageshow', updateCommands);
+
+    for (const button of document.querySelectorAll('button')) {
+      button.hidden = false;
+      const command = button.previousElementSibling;
+      let timer;
+      button.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(command.textContent);
+          button.textContent = 'Copied';
+        } catch {
+          window.getSelection().selectAllChildren(command);
+          button.textContent = 'Ctrl+C';
+        }
+        clearTimeout(timer);
+        timer = setTimeout(() => button.textContent = 'Copy', 2000);
+      });
+    }
+  </script>
+</body>
+</html>
