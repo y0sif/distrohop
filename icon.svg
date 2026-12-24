@@ -1,4 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect width="32" height="32" rx="6" fill="#101314"/>
-  <path fill="#b4e996" fill-rule="evenodd" d="M19 5h4v22h-4v-2q-1 2-5 2-6 0-6-8t6-8q4 0 5 2zm-3.5 9.5Q12 14.5 12 19t3.5 4.5T19 19t-3.5-4.5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+<rect width="16" height="16" rx="3.4" fill="#101517"/>
+<path d="M2.4 9.5 4 14Q8 15.4 12 14L13.6 9.5M2.5 9.5 8.9 14.65M6.3 9.6 12 14M13.5 9.5 7.1 14.65M9.7 9.6 4 14" fill="none" stroke="#f6faf8" stroke-width="0.72" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M3 9.5C3.9 6.7 3.2 1.1 8 1.1s4.1 5.6 5 8.4Z" fill="#101517" stroke="#edf4ef" stroke-width=".65"/>
+<path d="M3 10q1.1-3.4 5-3.4t5 3.4Z" fill="#f9faf3"/>
+<g fill="#fff">
+  <ellipse cx="6.55" cy="4.85" rx="1.25" ry="1.68"/>
+  <ellipse cx="9.45" cy="4.85" rx="1.25" ry="1.68"/>
+</g>
+<g fill="#101517">
+  <ellipse cx="6.93" cy="5.15" rx=".52" ry=".86"/>
+  <ellipse cx="9.07" cy="5.15" rx=".52" ry=".86"/>
+</g>
+<path d="M5.15 6.8Q8 4.15 10.85 6.8Q8 9.6 5.15 6.8" fill="#ffb33f"/>
+<path d="M1.9 9Q8 10 14.1 9" stroke="#ff913f" stroke-linecap="round" stroke-width="1.8"/>
 </svg>
