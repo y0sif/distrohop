@@ -3,53 +3,50 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>distrohop | Distro hop without reinstalling.</title>
+  <title>distrohop | Test your app across Linux desktops.</title>
   <meta name="description" content="Test Linux apps on 19 distro and desktop combinations in local virtual machines. Run a scenario, check the result and reset in seconds.">
-  <meta name="theme-color" content="#0c1514">
+  <meta name="theme-color" content="#101314">
   <link rel="canonical" href="https://y0sif.github.io/distrohop/">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
-  <meta property="og:title" content="distrohop | Distro hop without reinstalling.">
+  <meta property="og:title" content="distrohop | Test your app across Linux desktops.">
   <meta property="og:description" content="Test your Linux app on the desktops you don't run.">
   <meta property="og:url" content="https://y0sif.github.io/distrohop/">
   <meta property="og:type" content="website">
 </head>
 <body>
   <header>
-    <a class="brand" href="./"><img src="icon.svg" width="30" height="30" alt="">distrohop</a>
+    <a class="brand" href="./">distrohop</a>
     <nav aria-label="Main">
-      <a href="#quick-start">Quick start</a>
-      <a href="#scenarios">Scenarios</a>
+      <a href="https://github.com/y0sif/distrohop/blob/main/README.md">Docs</a>
       <a href="https://github.com/y0sif/distrohop">GitHub ↗</a>
     </nav>
   </header>
   <main>
+    <h1>Test your app across Linux desktops.</h1>
+    <p class="intro">Choose from 19 setups across 6 distros. Build a base once, then run each test in a fresh local virtual machine.</p>
+
     <section id="install">
-      <h1>Distro hop <br>without <br><span>reinstalling.</span></h1>
-      <img class="rabbit" src="hop.svg" width="540" height="390" alt="">
-      <div class="intro">
-        <p>Test your app on the Linux desktops you don’t run. Boot a local virtual machine, run a test, then reset it in seconds.</p>
+      <div class="heading">
+        <h2>Install</h2>
+        <span class="platform">x86_64 Linux</span>
+      </div>
+      <div class="commands">
         <div class="command">
           <code>curl -fsSL https://y0sif.github.io/<wbr>distrohop/install.sh | bash</code>
           <button hidden aria-live="polite" aria-label="Copy install command">Copy</button>
         </div>
-        <p class="note">Installs to <code>~/.local/bin</code> on x86_64 Linux without sudo.</p>
-        <div class="links">
-          <a href="install.sh">Read the script</a>
-          <a href="https://github.com/y0sif/distrohop#install">AUR &amp; Cargo</a>
-          <a href="https://github.com/y0sif/distrohop/releases/latest">Latest release ↗</a>
-        </div>
+      </div>
+      <div class="note links">
+        <a href="https://github.com/y0sif/distrohop#requirements">Requirements</a>
+        <a href="install.sh">Read the script</a>
+        <a href="https://github.com/y0sif/distrohop#install">AUR &amp; Cargo</a>
       </div>
     </section>
 
     <section id="quick-start">
-      <div>
-        <span class="kicker">Quick start</span>
-        <h2>Pick a desktop.</h2>
-        <p>Choose from 19 targets across 6 distros. Build a base once, then run each test on a fresh copy.</p>
-        <p class="note">You’ll need KVM, libvirt, QEMU and a few <a href="https://github.com/y0sif/distrohop#requirements">other host tools</a>. Allow 6 to 18 GiB of disk per base and 4 GiB of RAM per VM by default.</p>
-      </div>
-      <div>
+      <div class="heading">
+        <h2>Run an example</h2>
         <label hidden id="picker">Target
           <select>
             <optgroup label="Arch Linux">
@@ -79,6 +76,8 @@
             </optgroup>
           </select>
         </label>
+      </div>
+      <div class="commands">
         <div class="command">
           <code>distrohop build <span>arch-sway</span></code>
           <button hidden aria-live="polite" aria-label="Copy build command">Copy</button>
@@ -87,31 +86,30 @@
           <code>distrohop test example --on <span>arch-sway</span></code>
           <button hidden aria-live="polite" aria-label="Copy example command">Copy</button>
         </div>
-        <p class="note">The example writes a line from the desktop terminal, reads it back over SSH and saves a screenshot.</p>
       </div>
+      <p class="note">The test writes a line in a terminal, reads it back over SSH and saves a screenshot.</p>
     </section>
 
     <section id="scenarios">
-      <div>
-        <span class="kicker">Scenarios</span>
-        <h2>Catch a typing bug.</h2>
-        <p>The built-in <a href="https://github.com/y0sif/distrohop/tree/main/scenarios/whisrs-dictation">whisrs scenario</a> installs the app, plays speech into a virtual microphone and checks what lands in a terminal.</p>
-        <a href="https://github.com/y0sif/distrohop#your-apps-scenarios">Write your own scenario →</a>
-      </div>
-      <div>
-        <h3>whisrs on Arch Linux / Sway</h3>
-        <dl>
-          <dt>Fail</dt>
-          <dd>whisrs tried to load a keyboard layout named <code>(unset)</code>. No text appeared.</dd>
-          <dt>Pass</dt>
-          <dd>With the <a href="https://github.com/y0sif/whisrs/pull/300">keyboard layout fix</a>, the same test typed the transcript into the terminal.</dd>
-        </dl>
-      </div>
+      <h2>A typing bug in whisrs</h2>
+      <p>On Arch Linux with Sway, <a href="https://github.com/y0sif/distrohop/tree/main/scenarios/whisrs-dictation">whisrs</a> treated <code>(unset)</code> as a keyboard layout. Here’s the same dictation test before and after <a href="https://github.com/y0sif/whisrs/pull/300">the fix</a>.</p>
+      <dl>
+        <dt>FAIL</dt>
+        <dd><time datetime="PT40S">40s</time> No text appeared in the terminal.</dd>
+        <dt>PASS</dt>
+        <dd><time datetime="PT39S">39s</time> The typed text matched the transcript.</dd>
+      </dl>
     </section>
   </main>
   <footer>
-    <span>By <a href="https://github.com/y0sif">y0sif</a> · <a href="https://github.com/y0sif/distrohop/blob/main/LICENSE">MIT license</a></span>
-    <a href="https://github.com/y0sif/distrohop/blob/main/README.md">Documentation ↗</a>
+    <div class="links">
+      <span>By <a href="https://github.com/y0sif">y0sif</a></span>
+      <a class="license" href="https://github.com/y0sif/distrohop/blob/main/LICENSE">MIT license</a>
+    </div>
+    <div class="links">
+      <a href="https://github.com/y0sif/distrohop#your-apps-scenarios">Write a scenario</a>
+      <a href="https://github.com/y0sif/distrohop/releases/latest">Latest release</a>
+    </div>
   </footer>
 
   <script>
