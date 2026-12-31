@@ -8,7 +8,7 @@ distrohop runs Linux distros and desktops in virtual machines (VMs) on your comp
 them in seconds. Its main use is testing an app on the Linux setups you don't run: boot a target,
 install the app the way users do, run a scenario, check the result, reset.
 
-![distrohop switches between Arch Sway, Arch Hyprland and Fedora KDE Plasma, then runs the same test on all three. All pass.](demo/demo.gif)
+![distrohop switches between Arch Sway, Arch Hyprland and Fedora KDE Plasma, then runs the same test on all three. All pass.](https://raw.githubusercontent.com/y0sif/distrohop/main/demo/demo.gif)
 
 You can also try a distro for a while. Each target has a sealed base disk you build once.
 The VM saves changes in a layer on top. `reset` or a rebuild discards that layer, so
