@@ -64,10 +64,12 @@ fn names(out: &str) -> Vec<String> {
         .collect()
 }
 
+pub fn domains() -> Result<Vec<String>> {
+    Ok(names(&run(&["list", "--all", "--name"])?))
+}
+
 pub fn defined(name: &str) -> Result<bool> {
-    Ok(names(&run(&["list", "--all", "--name"])?)
-        .iter()
-        .any(|n| n == name))
+    Ok(domains()?.iter().any(|n| n == name))
 }
 
 /// The domains running in the session, of any tool.
@@ -77,15 +79,6 @@ pub fn running() -> Result<Vec<String>> {
 
 pub fn is_running(name: &str) -> Result<bool> {
     Ok(running()?.iter().any(|n| n == name))
-}
-
-/// `virsh domstate`, or `None` when no such domain is defined.
-pub fn state(name: &str) -> Result<Option<String>> {
-    if !defined(name)? {
-        return Ok(None);
-    }
-    let out = run(&["domstate", name])?;
-    Ok(out.lines().next().map(|l| l.trim().to_string()))
 }
 
 pub fn uuid(name: &str) -> Result<Option<String>> {

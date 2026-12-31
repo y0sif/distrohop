@@ -16,30 +16,32 @@ distrohop is best suited to testing apps rather than daily use.
 
 ## Targets
 
-A target is one distro with one desktop, named `<distro>-<desktop>`. `distrohop ls` lists every
-target, and whether its maintainers tested it.
+A target pairs one distro with one desktop. Run `distrohop ls` to see the combinations.
+`verified` means the catalog maintainers tested the target. `available` means it has an
+install plan you can try. Unavailable pairs are listed with the reason. The BASE column
+shows what you've built locally.
 
-`bootc` targets combine a distro with a desktop: a bootc image, an operating system packaged as a
-container image, which distrohop builds with podman from a distro layer and a desktop layer and
-installs to a disk. Each desktop with a layer for a distro makes a target, like `arch-xfce`:
+For example, `distrohop build arch-ratspace` installs Arch Linux with Ratspace as the
+Wayland compositor. Use `distrohop run arch-ratspace` to boot it. The same desktop can
+run on several distros without a separate image definition for each pair. All six use
+the same [Ratspace release](https://github.com/orhun/ratspace/releases/tag/v0.6.0)
+and verify the archive's SHA-256 before installation.
 
-| Distro | Desktops |
-|---|---|
-| Arch Linux (rolling) | COSMIC, GNOME, Hyprland, KDE Plasma and Sway (Wayland); Cinnamon, i3 and Xfce (X11) |
-| Fedora 45 | COSMIC, GNOME, KDE Plasma and Sway (Wayland); Cinnamon, i3 and Xfce (X11) |
+| Backend | Distros | How the base is built |
+|---|---|---|
+| `bootc` | Arch Linux (rolling), Fedora 45 | Podman builds a container image with the desktop, then bcvk installs it to disk. |
+| `disk` | Gentoo (rolling), Linux Mint 22.3, NixOS 26.11, Ubuntu 24.04.4 | The distro's installer runs unattended in a VM with the selected desktop settings. |
 
-`disk` targets have one desktop each: distrohop downloads the distro's installer ISO and runs
-its install in a VM, unattended. They are `gentoo-sway` (Gentoo, rolling), `nixos-gnome`
-(NixOS 26.11, GNOME 51) and `ubuntu-gnome` (Ubuntu 24.04.4, GNOME 46) on Wayland, and
-`mint-cinnamon` (Linux Mint 22.3, Cinnamon 6.6) on X11.
-
-Every target logs in to its desktop by itself as the user `tester`, password `tester`, who can
-use sudo inside the VM.
+Wayland desktops are COSMIC, GNOME, Hyprland, KDE Plasma, Ratspace and Sway. Cinnamon,
+i3 and Xfce use X11. Each built-in target logs in automatically as `tester`, password
+`tester`, with sudo inside the VM.
 
 Your own targets, distros and desktops go in a `targets.toml` like [this repo's](targets.toml)
 (its header lists the fields), with `desktops/`, `recipes/` and `images/` next to it. Pass it
 with `--targets FILE` or `DISTROHOP_TARGETS=FILE`: it adds to the built-in ones, and wins over
-those of the same name.
+those of the same name. An explicit target takes priority, followed by a dedicated
+desktop layer or recipe, then the built-in [install plan](src/composition.rs). A
+custom target can also supply a combination listed as unavailable.
 
 ## Requirements
 

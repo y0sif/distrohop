@@ -1,6 +1,7 @@
 //! distrohop: switch Linux distros and desktops in a VM, and reset them in seconds.
 
 mod backend;
+mod composition;
 mod config;
 mod desktop;
 mod guest;
@@ -49,8 +50,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// List every target, listed in a targets file or composed (each bootc distro with each
-    /// desktop it has a layer for), whether its maintainers tested it, its base and VM
+    /// List targets, their verification status, bases and VMs, and why some pairs are unavailable
     Ls,
     /// Build a target's base
     Build { target: String },
@@ -444,12 +444,16 @@ fn require_running(t: &Target) -> Result<()> {
 }
 
 fn ls(catalog: &Catalog) -> Result<()> {
+    // Listing all combinations should not launch several virsh processes for
+    // every pair, especially when most of them have never been built.
+    let running = libvirt::running()?;
+    let domains = libvirt::domains()?;
     let mut rows = vec![[
         "TARGET".to_string(),
         "SYSTEM".to_string(),
         "BACKEND".to_string(),
         "SSH".to_string(),
-        "TESTED".to_string(),
+        "STATUS".to_string(),
         "BASE".to_string(),
         "VM".to_string(),
     ]];
@@ -471,9 +475,14 @@ fn ls(catalog: &Catalog) -> Result<()> {
             format!("{} {}, {desktop}, {}", t.distro, t.version, t.session),
             t.backend.kind().to_string(),
             t.ssh_port.to_string(),
-            if catalog.tested(t) { "yes" } else { "no" }.to_string(),
+            if catalog.tested(t) {
+                "verified"
+            } else {
+                "available"
+            }
+            .to_string(),
             base,
-            vm_state(t)?,
+            vm_state(t, &running, &domains)?,
         ]);
     }
     let widths: Vec<usize> = (0..7)
@@ -487,20 +496,29 @@ fn ls(catalog: &Catalog) -> Result<()> {
             .collect();
         println!("{}", line.join("  ").trim_end());
     }
+    if !catalog.unavailable.is_empty() {
+        println!("\nUnavailable");
+        for (name, reason) in &catalog.unavailable {
+            println!("{name}  {reason}");
+        }
+    }
     Ok(())
 }
 
-fn vm_state(t: &Target) -> Result<String> {
+fn vm_state(t: &Target, running: &[String], domains: &[String]) -> Result<String> {
     let domain = t.main_domain();
     for (suffix, what) in BUILD_DOMAINS {
-        if libvirt::is_running(&format!("{domain}{suffix}"))? {
+        if running.contains(&format!("{domain}{suffix}")) {
             return Ok(format!("building ({what})"));
         }
     }
-    if libvirt::is_running(&t.as_instance(Instance::Test).domain())? {
+    if running.contains(&t.as_instance(Instance::Test).domain()) {
         return Ok("test VM running".to_string());
     }
-    Ok(libvirt::state(&domain)?.unwrap_or_else(|| "-".to_string()))
+    if domains.contains(&domain) {
+        return Ok(libvirt::run(&["domstate", &domain])?.trim().to_string());
+    }
+    Ok("-".to_string())
 }
 
 /// Tells that the command's `--set` values miss the VM `t`, which already runs.

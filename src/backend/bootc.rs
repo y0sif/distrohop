@@ -1,5 +1,5 @@
-//! The bootc backend: the target is an OCI image built with podman from layered
-//! Containerfiles in `images/` (distro, desktop, test kit), installed by
+//! The bootc backend: podman builds an OCI image from the distro, desktop and
+//! test kit. The desktop layer comes from images/ or an install plan. The image is installed by
 //! `bcvk to-disk` into a qcow2, booted once and sealed as the base. From there it
 //! runs like any target, on the shared [`super::sealed`] path: distrohop's own
 //! domain XML, a throwaway overlay per run, reset = delete the overlay.
@@ -70,6 +70,20 @@ impl<'a> Bootc<'a> {
         for layer in &self.spec.layers {
             let rel = format!("images/{layer}/Containerfile");
             layers.push((layer, rel.clone(), self.catalog.read_file(&rel)?));
+        }
+        if let Some(plan) = &t.plan {
+            let crate::composition::Plan::Bootc(desktop) = plan else {
+                bail!("a bootc image cannot use a disk installer");
+            };
+            // Composed images always end with the test kit.
+            layers.insert(
+                layers.len() - 1,
+                (
+                    &t.name,
+                    format!("desktop {}", t.desktop.name),
+                    desktop.clone(),
+                ),
+            );
         }
         let settings = [
             ("TEST_USER", t.user.as_str()),
@@ -326,6 +340,30 @@ mod tests {
     #[test]
     fn layer_build_args() {
         let settings = [("TEST_USER", "tester"), ("TEST_SSH_KEY", "ssh-ed25519 AAA")];
+        let catalog = Catalog::load(None).unwrap();
+        for t in &catalog.targets {
+            if let Some(crate::composition::Plan::Bootc(file)) = &t.plan {
+                let args = build_args(file, "below", &settings).unwrap();
+                assert_eq!(
+                    args,
+                    [("BASE", "below"), ("TEST_USER", "tester")],
+                    "{}",
+                    t.name
+                );
+                let (_, script) = file.split_once("RUN <<'DESKTOP'\n").unwrap();
+                let script = script.trim_end().strip_suffix("\nDESKTOP").unwrap();
+                let check = Command::new("sh")
+                    .args(["-n", "-c", script])
+                    .output()
+                    .unwrap();
+                assert!(
+                    check.status.success() && check.stderr.is_empty(),
+                    "{}: {}",
+                    t.name,
+                    String::from_utf8_lossy(&check.stderr)
+                );
+            }
+        }
         // (row, Containerfile, the arguments or a fragment of the error)
         type Row<'a> = (&'a str, &'a str, Result<Vec<&'a str>, &'a str>);
         let rows: Vec<Row> = vec![

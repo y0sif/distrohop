@@ -27,9 +27,9 @@ publish. Then `cargo publish`, and update the AUR's `distrohop` (`pkgver`, the t
 
 ## How it works
 
-- **Targets**: a distro with a desktop, listed in `targets.toml` or composed from a
-  `[[distro]]` there, a `desktops/<name>.toml` and the layer `images/<distro>-<desktop>/`.
-  Names, ports and `--targets`: `src/targets.rs`; list each built-in file in `EMBEDDED_FILES`.
+- **Targets**: `src/targets.rs` combines distros from `targets.toml` with `desktops/<name>.toml`.
+  Built-in install plans live in `src/composition.rs` and `src/composition/`. An explicit target
+  or matching image layer takes priority. Register desktop, recipe and image files in `EMBEDDED_FILES`.
 - **Backends** build a target's base: `bootc` and `disk` in `src/backend/`; every target runs
   on the shared path in `src/backend/sealed.rs`. Where bases, runs and logs live: `src/paths.rs`.
 - **Scenarios**: built-in ones in `scenarios/<name>/`, embedded like `images/` (list each file in

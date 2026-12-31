@@ -4,7 +4,7 @@
 # Handbook's for OpenRC and UEFI: GPT with a 1 GiB EFI system partition, the
 # desktop-openrc stage 3 (its signature checked), the official binary package host,
 # the distribution kernel with dracut, GRUB. Then the test kit, the Gentoo wiki's way:
-# Sway started from tty1 with dbus-run-session, elogind, PipeWire as OpenRC user
+# Desktop autologin, elogind, PipeWire as OpenRC user
 # services, plus sshd, sudo and the guest user. `distrohop build` fills the @...@
 # placeholders. Prints DISTROHOP-LATE-END and powers off when it all went through.
 #
@@ -73,8 +73,7 @@ cat > /mnt/gentoo/etc/portage/package.use/distrohop <<'EOF'
 sys-kernel/installkernel dracut grub
 # PipeWire as the sound server, ALSA apps routed into it.
 media-video/pipewire sound-server pipewire-alsa
-# The wallpaper Sway's default config names (without it Sway reports a config error).
-gui-wm/sway wallpapers
+@USE@
 EOF
 # The stage 3 names the official binary host already; older ones did not.
 if ! grep -qs '^sync-uri' /mnt/gentoo/etc/portage/binrepos.conf/*.conf; then
@@ -132,19 +131,7 @@ install -d -m 0750 /etc/sudoers.d
 printf '%%wheel ALL=(ALL:ALL) ALL\n' > /etc/sudoers.d/10-wheel
 chmod 0440 /etc/sudoers.d/10-wheel
 
-# Autologin on tty1 (agetty), and Sway started there from ~/.bashrc as the Gentoo
-# wiki does it; the VM's GPU has no 3D, so pixman renders, with a software cursor.
-sed -i 's|^c1:.*|c1:12345:respawn:/sbin/agetty --autologin @USER@ --noclear 38400 tty1 linux|' /etc/inittab
-grep '^c1:' /etc/inittab | grep -q -- '--autologin @USER@'
-cat >> /home/@USER@/.bashrc <<'BASHRC'
-
-# Sway on tty1 (distrohop).
-if [ "$(tty)" = /dev/tty1 ]; then
-  export WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1
-  exec dbus-run-session sway
-fi
-BASHRC
-chown @USER@: /home/@USER@/.bashrc
+@DESKTOP@
 
 root_uuid=$(blkid -s UUID -o value /dev/vda2)
 efi_uuid=$(blkid -s UUID -o value /dev/vda1)
@@ -163,7 +150,7 @@ emerge --quiet-build=y --autounmask-continue=y --keep-going=y --noreplace \
   sys-kernel/installkernel sys-kernel/gentoo-kernel-bin sys-boot/grub \
   app-admin/sudo app-admin/sysklogd net-misc/dhcpcd net-misc/openssh \
   sys-auth/elogind sys-apps/dbus \
-  gui-wm/sway gui-apps/swaybg gui-terms/foot x11-base/xwayland media-fonts/dejavu \
+  @PACKAGES@ media-fonts/dejavu \
   media-video/pipewire media-video/wireplumber app-emulation/spice-vdagent
 
 grep -q '^[@#]includedir /etc/sudoers.d' /etc/sudoers || echo '@includedir /etc/sudoers.d' >> /etc/sudoers
@@ -183,10 +170,9 @@ rc-update add sshd default
 rc-update add dbus default
 rc-update add sysklogd default
 rc-update add elogind boot
-# spice-vdagent: clipboard and resize with a SPICE viewer; Sway starts its session agent.
+# spice-vdagent: clipboard and resize with a SPICE viewer.
 rc-update add spice-vdagent default
-mkdir -p /etc/sway/config.d
-echo 'exec spice-vdagent' > /etc/sway/config.d/50-spice-vdagent.conf
+@SETUP@
 
 # PipeWire, its PulseAudio server and WirePlumber in the user's default runlevel, as
 # `rc-update --user add` puts them (they pull in the user's D-Bus); pam_openrc starts
@@ -203,7 +189,7 @@ for s in pipewire pipewire-pulse wireplumber; do
   fi
 done
 
-for p in sys-apps/openrc sys-auth/elogind gui-wm/sway gui-libs/wlroots gui-terms/foot \
+for p in sys-apps/openrc sys-auth/elogind @VERIFY@ \
   media-video/pipewire media-video/wireplumber sys-apps/dbus sys-kernel/gentoo-kernel-bin \
   sys-libs/glibc net-misc/openssh sys-boot/grub; do
   echo "$p: $(portageq best_version / "$p" || true)"

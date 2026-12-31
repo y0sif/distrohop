@@ -1,16 +1,17 @@
 # distrohop targets. A target is one distro with one desktop: listed here as a [[target]],
 # or composed. Each [[distro]] with each desktop in desktops/ makes the target
-# <distro>-<desktop> when images/<distro>-<desktop>/ holds its layer; a [[target]] of that
-# name wins. `distrohop ls` lists them all.
+# <distro>-<desktop> when it has a matching image layer, disk recipe or built-in install
+# plan. A full [[target]] wins. `distrohop ls` also explains unavailable pairs.
 #
 # tested             the targets this file's maintainers tested; `distrohop ls` marks them
 #                    (a built-in one only while your files change no part of it)
 #
-# [[distro]], a bootc distro targets are composed on:
+# [[distro]], the base for composed targets (user and password tester):
 #   name, version    the distro and its release
-#   from             image its layer builds on
-#   layer            its layer, under images/; a composed target's layers are this one,
-#                    images/<distro>-<desktop> and images/testkit (user and password tester)
+#   from, layer      for bootc, the source image and its layer under images/. The desktop
+#                    layer or install plan follows, then images/testkit.
+#   [distro.disk]    instead of from and layer, an ISO and recipe (keys as in [target.disk]).
+#                    The recipe named <distro>-<desktop> installs that desktop directly.
 #   number           1 to 99, never changed: a composed target's ssh port is 22000 +
 #                    100 x its distro's number + its desktop's; yours take 50 to 99 (one
 #                    you redefine may keep its own), distrohop's 1 to 49
@@ -27,12 +28,14 @@
 #   terminal         opens a window titled $title running sh -c "$cmd"
 #   focus            optional, exits 0 once that window has the keyboard focus, giving it
 #                    the focus if it can
+#   session_env      optional, exports session variables after reading the user manager's
+#                    environment (a desktop process on OpenRC), before checking the display
 #   per_boot         optional, run after every boot; tweaks: after it, for tests (nothing
 #                    blanks or locks)
 #   reload           optional list of strings, run last, one by one: make the desktop read
 #                    what they wrote
 #
-# [[target]], or only name and ssh_port to pin the port of the composed target of that name:
+# [[target]], or only name, ssh_port and optional desktop_version to pin a composed target:
 #   name             used in commands, libvirt domain names and data dirs ([a-z0-9-])
 #   distro, version  the distro and its release
 #   desktop          a desktop in desktops/
@@ -63,7 +66,8 @@
 
 tested = [
   "arch-cinnamon", "arch-cosmic", "arch-gnome", "arch-hyprland", "arch-i3", "arch-kde",
-  "arch-sway", "arch-xfce", "fedora-cinnamon", "fedora-cosmic", "fedora-gnome", "fedora-i3", "fedora-kde", "fedora-sway", "fedora-xfce",
+  "arch-ratspace", "arch-sway", "arch-xfce", "fedora-cinnamon", "fedora-cosmic", "fedora-gnome",
+  "fedora-i3", "fedora-kde", "fedora-sway", "fedora-xfce",
   "gentoo-sway", "mint-cinnamon", "nixos-gnome", "ubuntu-gnome",
 ]
 
@@ -81,54 +85,44 @@ from = "quay.io/fedora/fedora-bootc:45"
 layer = "fedora"
 number = 2
 
-[[target]]
-name = "ubuntu-gnome"
-distro = "ubuntu"
+[[distro]]
+name = "ubuntu"
 version = "24.04.4"
-desktop = "gnome"
-desktop_version = "46"
-session = "wayland"
-backend = "disk"
-ssh_port = 2297
-user = "tester"
-password = "tester"
+number = 3
 
-[target.disk]
+[distro.disk]
 installer = "ubuntu-autoinstall"
 iso_url = "https://releases.ubuntu.com/24.04.4/ubuntu-24.04.4-live-server-amd64.iso"
 iso_sha256 = "e907d92eeec9df64163a7e454cbc8d7755e8ddc7ed42f99dbc80c40f1a138433"
 recipe = "ubuntu-gnome"
 
 [[target]]
-name = "mint-cinnamon"
-distro = "mint"
-version = "22.3"
-desktop = "cinnamon"
-desktop_version = "6.6"
-session = "x11"
-backend = "disk"
-ssh_port = 2299
-user = "tester"
-password = "tester"
+name = "ubuntu-gnome"
+ssh_port = 2297
+desktop_version = "46"
 
-[target.disk]
+[[distro]]
+name = "mint"
+version = "22.3"
+number = 4
+
+[distro.disk]
 installer = "mint-ubiquity"
 iso_url = "https://mirrors.edge.kernel.org/linuxmint/stable/22.3/linuxmint-22.3-cinnamon-64bit.iso"
 iso_sha256 = "a081ab202cfda17f6924128dbd2de8b63518ac0531bcfe3f1a1b88097c459bd4"
 recipe = "mint-cinnamon"
 
 [[target]]
-name = "gentoo-sway"
-distro = "gentoo"
-version = "rolling"
-desktop = "sway"
-session = "wayland"
-backend = "disk"
-ssh_port = 2300
-user = "tester"
-password = "tester"
+name = "mint-cinnamon"
+ssh_port = 2299
+desktop_version = "6.6"
 
-[target.disk]
+[[distro]]
+name = "gentoo"
+version = "rolling"
+number = 5
+
+[distro.disk]
 installer = "gentoo-livecd"
 iso_url = "https://distfiles.gentoo.org/releases/amd64/autobuilds/20261206T170153Z/install-amd64-minimal-20261206T170153Z.iso"
 iso_sha256 = "24259e1f329bdd9d6d2efd0dd342bbedfc7b0810c793887196910f7c16ed4322"
@@ -136,24 +130,26 @@ iso_latest = "https://distfiles.gentoo.org/releases/amd64/autobuilds/latest-inst
 recipe = "gentoo-sway"
 
 [[target]]
-name = "nixos-gnome"
-distro = "nixos"
-version = "26.11"
-desktop = "gnome"
-desktop_version = "51"
-session = "wayland"
-backend = "disk"
-ssh_port = 2301
-user = "tester"
-password = "tester"
+name = "gentoo-sway"
+ssh_port = 2300
 
-[target.disk]
+[[distro]]
+name = "nixos"
+version = "26.11"
+number = 6
+
+[distro.disk]
 installer = "nixos-install"
 iso_url = "https://releases.nixos.org/nixos/26.11/nixos-26.11.2099.66c57d832198/nixos-minimal-26.11.2099.66c57d832198-x86_64-linux.iso"
 iso_sha256 = "494eb1aa1d5489fcaaaa039362c2b67af63a1c3584f077279d26fcba12bd6fbf"
 recipe = "nixos-gnome"
 # A Rust build from source in a 4 GiB VM (Nix installs build from source) needs the swap.
 swap_gib = 8
+
+[[target]]
+name = "nixos-gnome"
+ssh_port = 2301
+desktop_version = "51"
 
 # arch-sway, arch-hyprland and fedora-kde keep their ssh ports; composed, they would get
 # 22102, 22105 and 22204.
