@@ -2,10 +2,9 @@
 //! point at.
 //!
 //! A target is one distro with one desktop. A targets file lists some (`[[target]]`);
-//! the others are composed: a bootc distro (`[[distro]]`) and a desktop
-//! (`desktops/<name>.toml`) make the target `<distro>-<desktop>` when the layer
-//! `images/<distro>-<desktop>/` exists. Its layers are the distro's, that one and
-//! [`TESTKIT`]; its ssh port is [`COMPOSED_PORTS`] + 100 × the distro's number + the
+//! the others combine a distro (`[[distro]]`) with a desktop (`desktops/<name>.toml`).
+//! A matching bootc layer or disk recipe takes precedence over a built-in install plan.
+//! A composed target's ssh port is [`COMPOSED_PORTS`] + 100 × the distro's number + the
 //! desktop's, so adding a distro or a desktop never moves a port. Numbers under
 //! [`USER_NUMBERS`] are the built-in ones', and listed ports have [`BUILT_IN_PORTS`] and
 //! [`USER_PORTS`], so a later built-in one never takes a user's.
@@ -27,6 +26,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::composition::{self, Plan};
 use crate::desktop::Desktop;
 
 const EMBEDDED_TARGETS: &str = include_str!("../targets.toml");
@@ -52,6 +52,10 @@ const EMBEDDED_FILES: &[(&str, &str)] = &[
     ),
     ("desktops/i3.toml", include_str!("../desktops/i3.toml")),
     ("desktops/kde.toml", include_str!("../desktops/kde.toml")),
+    (
+        "desktops/ratspace.toml",
+        include_str!("../desktops/ratspace.toml"),
+    ),
     ("desktops/sway.toml", include_str!("../desktops/sway.toml")),
     ("desktops/xfce.toml", include_str!("../desktops/xfce.toml")),
     (
@@ -183,7 +187,7 @@ const USER_NUMBERS: u16 = 50;
 const BUILT_IN_PORTS: std::ops::RangeInclusive<u16> = 2297..=2399;
 const USER_PORTS: std::ops::RangeInclusive<u16> = 2400..=2999;
 
-/// The last layer of every composed target: the guest user and distrohop's ssh key.
+/// The last layer of every composed bootc target: the guest user and distrohop's ssh key.
 const TESTKIT: &str = "testkit";
 
 /// A composed target's guest user and password.
@@ -232,7 +236,7 @@ pub enum Installer {
     NixosInstall,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiskSpec {
     pub installer: Installer,
@@ -291,22 +295,23 @@ struct RawFile {
     target: Vec<RawTarget>,
 }
 
-/// A distro bootc targets are composed on.
-#[derive(Debug, Deserialize)]
+/// A distro targets are composed on.
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Distro {
     name: String,
     version: String,
     /// The image its layer builds on.
-    from: String,
+    from: Option<String>,
     /// Its own layer, under images/.
-    layer: String,
+    layer: Option<String>,
+    /// A disk distro has an installer instead of an image and layer.
+    disk: Option<DiskSpec>,
     /// 1 to 99, never changed: the hundreds of its composed targets' ssh ports.
     number: u16,
 }
 
-/// A `[[target]]` as written: every key it needs, or only `name` and `ssh_port` to pin the
-/// port of the composed target of that name.
+/// A `[[target]]` as written: the full definition or a port pin with an optional version.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawTarget {
@@ -325,7 +330,7 @@ struct RawTarget {
 }
 
 impl RawTarget {
-    /// Only a name and a port: a composed target's port.
+    /// A composed target's port, optionally with the desktop version for ls.
     fn is_pin(&self) -> bool {
         matches!(
             self,
@@ -335,7 +340,7 @@ impl RawTarget {
                 distro: None,
                 version: None,
                 desktop: None,
-                desktop_version: None,
+                desktop_version: _,
                 session: None,
                 backend: None,
                 user: None,
@@ -349,9 +354,7 @@ impl RawTarget {
 
 /// A key every `[[target]]` but a port pin has.
 fn required<T>(key: &str, value: Option<T>) -> Result<T> {
-    value.with_context(|| {
-        format!("{key} is missing; only a target with nothing but name and ssh_port leaves it out")
-    })
+    value.with_context(|| format!("{key} is missing; only a port pin leaves it out"))
 }
 
 /// Which VM of a target: its own, which `run`, `reset` and `view` boot, or the one
@@ -380,6 +383,8 @@ pub struct Target {
     pub user: String,
     pub password: String,
     pub backend: BackendSpec,
+    /// Extra installation steps when no dedicated desktop layer or recipe exists.
+    pub plan: Option<Plan>,
     /// The VM a command works on; the catalog's targets are [`Instance::Main`].
     pub instance: Instance,
 }
@@ -419,9 +424,11 @@ impl Target {
 pub struct Catalog {
     /// By name.
     pub targets: Vec<Target>,
+    /// Known pairs with no supported install path. Never handed to a backend.
+    pub unavailable: BTreeMap<String, String>,
     /// Names the targets files' maintainers tested; see [`Catalog::tested`].
     tested: BTreeSet<String>,
-    /// The names of the `[[distro]]`s.
+    /// Bootc distros for which a user can provide an image layer.
     distros: BTreeSet<String>,
     desktops: BTreeMap<String, Arc<Desktop>>,
     /// The `--targets` file's directory, whose files win over the built-in ones.
@@ -434,13 +441,18 @@ struct File {
     distros: Vec<Distro>,
     targets: Vec<Target>,
     /// Composed targets' ports, by name.
-    pins: Vec<(String, u16)>,
+    pins: Vec<(String, Pin)>,
+}
+
+struct Pin {
+    port: u16,
+    desktop_version: Option<String>,
 }
 
 /// A `[[target]]`: a whole target, or a composed one's port.
 enum Listed {
     Whole(Box<Target>),
-    Pin(u16),
+    Pin(Pin),
 }
 
 impl Catalog {
@@ -462,6 +474,7 @@ impl Catalog {
     fn assemble(own: Option<(&str, &str)>, root: Option<PathBuf>) -> Result<Catalog> {
         let mut c = Catalog {
             targets: Vec::new(),
+            unavailable: BTreeMap::new(),
             tested: BTreeSet::new(),
             distros: BTreeSet::new(),
             desktops: BTreeMap::new(),
@@ -479,6 +492,7 @@ impl Catalog {
         };
         // Each by name, with whether the built-in file has it.
         let mut distros: BTreeMap<String, (Distro, bool)> = BTreeMap::new();
+        let mut custom_distros = BTreeSet::new();
         let mut listed: BTreeMap<String, (Listed, bool)> = BTreeMap::new();
         let mut tested = Vec::new();
         let files = [(EMBEDDED_TARGETS, "built-in targets.toml", true)]
@@ -494,21 +508,39 @@ impl Catalog {
                         .map(|(d, _)| d.number);
                     check_number("distro", d.number, built_in, kept)
                         .with_context(|| format!("distro {:?}", d.name))?;
-                    c.distros.insert(d.name.clone());
-                    distros.insert(d.name.clone(), (d, built_in));
-                }
-                for (name, port) in file.pins {
-                    if c.pair(&name).is_none() || !c.has_layer(&name) {
-                        bail!(
-                            "target {name:?}: with only name and ssh_port it pins a composed \
-                             target's port, and {}",
-                            c.no_layer(&name)
-                                .unwrap_or_else(|| "no distro and desktop make it".to_string())
+                    // Built-in plans depend on this distro's image or ISO and installer.
+                    if !built_in && distros.get(&d.name).is_none_or(|(base, _)| base != &d) {
+                        custom_distros.insert(d.name.clone());
+                    }
+                    // A user could already have a bootc distro named ubuntu, for
+                    // instance. Keep the original ISO target and its port independent
+                    // of that distro, just as when it was a full [[target]].
+                    if let Some((base, true)) = distros.get(&d.name)
+                        && let Some(old) = &base.disk
+                        && d.disk.as_ref().is_none_or(|new| new.recipe != old.recipe)
+                        && let Some((Listed::Pin(pin), true)) = listed.get(&old.recipe)
+                        && let Some(k) = c
+                            .desktops
+                            .values()
+                            .find(|k| format!("{}-{}", base.name, k.name) == old.recipe)
+                    {
+                        let original = c.compose(base, k, Some(pin), None)?;
+                        listed.insert(
+                            old.recipe.clone(),
+                            (Listed::Whole(Box::new(original)), true),
                         );
                     }
-                    check_port(port, built_in, kept_ports.get(&name).copied())
+                    distros.insert(d.name.clone(), (d, built_in));
+                }
+                for (name, mut pin) in file.pins {
+                    check_port(pin.port, built_in, kept_ports.get(&name).copied())
                         .with_context(|| format!("target {name:?}"))?;
-                    listed.insert(name, (Listed::Pin(port), built_in));
+                    if let Some((Listed::Pin(old), _)) = listed.get(&name)
+                        && pin.desktop_version.is_none()
+                    {
+                        pin.desktop_version.clone_from(&old.desktop_version);
+                    }
+                    listed.insert(name, (Listed::Pin(pin), built_in));
                 }
                 for t in file.targets {
                     check_port(t.ssh_port, built_in, kept_ports.get(&t.name).copied())
@@ -522,6 +554,9 @@ impl Catalog {
         }
         let mut numbers = BTreeMap::new();
         for (d, _) in distros.values() {
+            if d.disk.is_none() {
+                c.distros.insert(d.name.clone());
+            }
             if let Some(other) = numbers.insert(d.number, &d.name) {
                 bail!("distro {:?}: number {} is {other}'s too", d.name, d.number);
             }
@@ -538,28 +573,63 @@ impl Catalog {
                     }
                     targets.insert(name, *t);
                 }
-                Listed::Pin(port) => {
-                    pins.insert(name, (port, b));
+                Listed::Pin(pin) => {
+                    pins.insert(name, (pin, b));
                 }
             }
         }
         let mut composed = BTreeMap::new();
         for (d, distro_built_in) in distros.values() {
+            let plans = !custom_distros.contains(&d.name)
+                && d.disk
+                    .as_ref()
+                    .is_none_or(|disk| c.recipe_takes_desktop(&disk.recipe));
             for k in c.desktops.values() {
                 let name = format!("{}-{}", d.name, k.name);
-                if targets.contains_key(&name) || !c.has_layer(&name) {
+                if targets.contains_key(&name) {
                     continue;
                 }
+                let exact = match &d.disk {
+                    Some(spec) => spec.recipe == name,
+                    None => c.has_layer(&name),
+                };
+                let plan = if exact {
+                    None
+                } else {
+                    if !plans || (d.disk.is_none() && c.local(&format!("images/{name}")).is_some())
+                    {
+                        continue;
+                    }
+                    match composition::resolve(&d.name, &k.name) {
+                        Some(Ok(plan)) => Some(plan),
+                        Some(Err(reason)) => {
+                            c.unavailable.insert(name, reason);
+                            continue;
+                        }
+                        None => continue,
+                    }
+                };
                 let pin = pins.get(&name);
                 let t = c
-                    .compose(d, k, pin.map(|(port, _)| *port))
+                    .compose(d, k, pin.map(|(pin, _)| pin), plan)
                     .with_context(|| format!("distro {:?} with desktop {:?}", d.name, k.name))?;
                 if *distro_built_in && pin.is_none_or(|(_, b)| *b) && c.files_built_in(&t) {
                     built_in.insert(name.clone());
                 }
-                if composed.insert(name.clone(), t).is_some() {
+                if c.unavailable.contains_key(&name) || composed.insert(name.clone(), t).is_some() {
                     bail!("two distro and desktop pairs make the target {name:?}");
                 }
+            }
+        }
+        for name in pins.keys() {
+            if !composed.contains_key(name) {
+                let reason = c
+                    .unavailable
+                    .get(name)
+                    .cloned()
+                    .or_else(|| c.no_layer(name))
+                    .unwrap_or_else(|| "no distro and desktop make it".to_string());
+                bail!("target {name:?}: cannot pin its ssh port: {reason}");
             }
         }
         targets.append(&mut composed);
@@ -591,6 +661,9 @@ impl Catalog {
     }
 
     pub fn get(&self, name: &str) -> Result<&Target> {
+        if let Some(reason) = self.unavailable.get(name) {
+            bail!("target {name:?} is unavailable: {reason}");
+        }
         match self.targets.iter().find(|t| t.name == name) {
             Some(t) => Ok(t),
             None => bail!(
@@ -671,6 +744,20 @@ impl Catalog {
         root.join(top).exists().then(|| root.join(rel))
     }
 
+    /// A user's older recipe may install one desktop unconditionally. Keep that
+    /// target, but don't advertise the same install under other desktop names.
+    fn recipe_takes_desktop(&self, recipe: &str) -> bool {
+        let prefix = format!("recipes/{recipe}/");
+        if self.local(&prefix).is_none() {
+            return true;
+        }
+        EMBEDDED_FILES.iter().any(|(path, body)| {
+            path.starts_with(&prefix)
+                && body.contains("@DESKTOP@")
+                && self.read_file(path).is_ok_and(|s| s.contains("@DESKTOP@"))
+        })
+    }
+
     fn has_layer(&self, layer: &str) -> bool {
         let rel = format!("images/{layer}/Containerfile");
         match self.local(&rel) {
@@ -740,7 +827,13 @@ impl Catalog {
                 bail!("target {name:?} is listed twice");
             }
             if t.is_pin() {
-                pins.push((name, t.ssh_port));
+                pins.push((
+                    name,
+                    Pin {
+                        port: t.ssh_port,
+                        desktop_version: t.desktop_version,
+                    },
+                ));
                 continue;
             }
             targets.push(
@@ -765,26 +858,51 @@ impl Catalog {
     }
 
     /// The target of distro `d` with desktop `k`, at port `pin` when that is set.
-    fn compose(&self, d: &Distro, k: &Desktop, pin: Option<u16>) -> Result<Target> {
+    fn compose(
+        &self,
+        d: &Distro,
+        k: &Desktop,
+        pin: Option<&Pin>,
+        plan: Option<Plan>,
+    ) -> Result<Target> {
         let name = format!("{}-{}", d.name, k.name);
-        self.validate(RawTarget {
+        let (kind, bootc) = match (&d.from, &d.layer) {
+            (Some(from), Some(layer)) => {
+                let mut layers = vec![layer.clone()];
+                if plan.is_none() {
+                    layers.push(name.clone());
+                }
+                layers.push(TESTKIT.to_string());
+                (
+                    BackendKind::Bootc,
+                    Some(BootcSpec {
+                        from: from.clone(),
+                        layers,
+                        disk_gib: default_bootc_disk_gib(),
+                    }),
+                )
+            }
+            _ => (BackendKind::Disk, None),
+        };
+        let mut t = self.validate(RawTarget {
             distro: Some(d.name.clone()),
             version: Some(d.version.clone()),
             desktop: Some(k.name.clone()),
-            desktop_version: None,
+            desktop_version: pin.and_then(|p| p.desktop_version.clone()).or_else(|| {
+                (plan.is_some() && k.name == "ratspace")
+                    .then(|| composition::RATSPACE_VERSION.to_string())
+            }),
             session: Some(k.session),
-            backend: Some(BackendKind::Bootc),
-            ssh_port: pin.unwrap_or(COMPOSED_PORTS + 100 * d.number + k.number),
+            backend: Some(kind),
+            ssh_port: pin.map_or(COMPOSED_PORTS + 100 * d.number + k.number, |p| p.port),
             user: Some(GUEST.to_string()),
             password: Some(GUEST.to_string()),
-            disk: None,
-            bootc: Some(BootcSpec {
-                from: d.from.clone(),
-                layers: vec![d.layer.clone(), name.clone(), TESTKIT.to_string()],
-                disk_gib: default_bootc_disk_gib(),
-            }),
+            disk: d.disk.clone(),
+            bootc,
             name,
-        })
+        })?;
+        t.plan = plan;
+        Ok(t)
     }
 
     fn validate(&self, t: RawTarget) -> Result<Target> {
@@ -852,6 +970,7 @@ impl Catalog {
             user,
             password,
             backend,
+            plan: None,
             instance: Instance::Main,
         })
     }
@@ -873,19 +992,24 @@ impl Catalog {
     }
 
     fn validate_distro(&self, d: &Distro) -> Result<()> {
-        if !is_id(&d.name) || !is_id(&d.layer) {
-            bail!("name and layer must be lowercase letters, digits and '-'");
+        if !is_id(&d.name) {
+            bail!("name must be lowercase letters, digits and '-'");
         }
         if d.version.trim().is_empty() {
             bail!("version is empty");
         }
-        check_image(&d.from)?;
-        if !self.has_layer(&d.layer) {
-            bail!(
-                "layer {:?} has no images/{}/Containerfile",
-                d.layer,
-                d.layer
-            );
+        match (&d.from, &d.layer, &d.disk) {
+            (None, None, Some(spec)) => validate_disk(spec)?,
+            (Some(from), Some(layer), None) => {
+                check_image(from)?;
+                if !is_id(layer) {
+                    bail!("layer must be lowercase letters, digits and '-'");
+                }
+                if !self.has_layer(layer) {
+                    bail!("layer {layer:?} has no images/{layer}/Containerfile");
+                }
+            }
+            _ => bail!("set either from and layer or [distro.disk]"),
         }
         if !(1..=99).contains(&d.number) {
             bail!("number {} is outside 1..=99", d.number);
@@ -925,14 +1049,12 @@ impl Catalog {
         let swap = texts.iter().any(|text| text.contains("@SWAP_GIB@"));
         match (swap, d.swap_gib) {
             (true, None) => bail!(
-                "target {:?}: recipe {} makes a swap partition: set swap_gib (GiB) in its \
-                 [target.disk]",
+                "target {:?}: recipe {} makes a swap partition: set swap_gib (GiB) in its disk table",
                 t.name,
                 d.recipe
             ),
             (false, Some(_)) => bail!(
-                "target {:?}: recipe {} makes no swap partition: remove swap_gib from its \
-                 [target.disk]",
+                "target {:?}: recipe {} makes no swap partition: remove swap_gib from its disk table",
                 t.name,
                 d.recipe
             ),
@@ -1093,7 +1215,7 @@ layers = ["arch", "arch-sway", "testkit"]
 
     /// Each row: a description, the files of a `--targets` folder (its targets.toml first),
     /// and either targets the catalog must then have, by name, ssh port and whether
-    /// `ls` says tested, or a fragment of the error it must fail with. Every disk target
+    /// `ls` says verified, or a fragment of the error it must fail with. Every disk target
     /// must agree with its recipe.
     #[test]
     fn targets_file_validation() {
@@ -1135,6 +1257,7 @@ layers = ["arch", "arch-sway", "testkit"]
                     ("arch-hyprland", 2302, true),
                     ("arch-i3", 22107, true),
                     ("arch-kde", 22104, true),
+                    ("arch-ratspace", 22109, true),
                     ("arch-sway", 2298, true),
                     ("arch-xfce", 22106, true),
                     ("fedora-cinnamon", 22203, true),
@@ -1142,6 +1265,7 @@ layers = ["arch", "arch-sway", "testkit"]
                     ("fedora-gnome", 22201, true),
                     ("fedora-i3", 22207, true),
                     ("fedora-kde", 2303, true),
+                    ("fedora-ratspace", 22209, false),
                     ("fedora-sway", 22202, true),
                     ("fedora-xfce", 22206, true),
                     ("gentoo-sway", 2300, true),
@@ -1166,12 +1290,48 @@ layers = ["arch", "arch-sway", "testkit"]
             ),
             (
                 "a pin of a name a distro and a desktop make without a layer",
+                file(&format!("{}{}", distro("alpine", 50), pin("alpine-sway"))),
+                Err("images/alpine-sway/Containerfile"),
+            ),
+            (
+                "a pin cannot make an unavailable target runnable",
                 file(&pin("fedora-hyprland")),
-                Err("images/fedora-hyprland/Containerfile"),
+                Err("Hyprland"),
+            ),
+            (
+                "a local layer supplies an otherwise unavailable target",
+                vec![
+                    ("targets.toml", String::new()),
+                    ("images/fedora-hyprland/Containerfile", layer.to_string()),
+                ],
+                Ok(&[("fedora-hyprland", 22205, false)]),
+            ),
+            (
+                "a pin works for install plans and disk recipes",
+                file(&format!(
+                    "{}{}",
+                    pin("arch-ratspace"),
+                    pin_at("ubuntu-gnome", 2401)
+                )),
+                Ok(&[
+                    ("arch-ratspace", 2400, false),
+                    ("ubuntu-gnome", 2401, false),
+                ]),
+            ),
+            (
+                "a legacy disk recipe cannot install other desktops",
+                vec![
+                    ("targets.toml", "tested = [\"ubuntu-ratspace\"]".to_string()),
+                    (
+                        "recipes/ubuntu-gnome/user-data.in",
+                        "packages: [ubuntu-desktop-minimal]".to_string(),
+                    ),
+                ],
+                Err("there is no target \"ubuntu-ratspace\""),
             ),
             (
                 "a pin of a target no distro and desktop make",
-                file(&pin("ubuntu-gnome")),
+                file(&pin("unknown-gnome")),
                 Err("no distro and desktop make it"),
             ),
             (
@@ -1241,6 +1401,25 @@ layers = ["arch", "arch-sway", "testkit"]
                     ("arch-sway", 2298, false),
                     ("fedora-kde", 2303, true),
                 ]),
+            ),
+            (
+                "a custom bootc distro can share a name with a built-in ISO distro",
+                vec![
+                    ("targets.toml", distro("ubuntu", 50)),
+                    ("images/ubuntu-sway/Containerfile", layer.to_string()),
+                ],
+                Ok(&[("ubuntu-gnome", 2297, true), ("ubuntu-sway", 27002, false)]),
+            ),
+            (
+                "a user pin can still select a local layer over the original ISO target",
+                vec![
+                    (
+                        "targets.toml",
+                        format!("{}{}", distro("ubuntu", 50), pin("ubuntu-gnome")),
+                    ),
+                    ("images/ubuntu-gnome/Containerfile", layer.to_string()),
+                ],
+                Ok(&[("ubuntu-gnome", 2400, false)]),
             ),
             (
                 "a distro the file redefines with another built-in number",
@@ -1545,12 +1724,66 @@ layers = ["arch", "arch-sway", "testkit"]
             );
         }
         assert_eq!(builtin.get("arch-xfce").unwrap().session, Session::X11);
-        let unknown = format!("{:#}", builtin.get("fedora-hyprland").unwrap_err());
+        let custom = Catalog::assemble(Some((&distro("alpine", 50), "custom")), None).unwrap();
+        let unknown = format!("{:#}", custom.get("alpine-sway").unwrap_err());
         assert!(
-            unknown.contains("images/fedora-hyprland/Containerfile")
+            unknown.contains("images/alpine-sway/Containerfile")
                 && unknown.contains("arch-sway, arch-xfce"),
             "{unknown}"
         );
+
+        // Every built-in pair has either a runnable target or a reason visible to the CLI.
+        let file: RawFile = toml::from_str(EMBEDDED_TARGETS).unwrap();
+        for d in file.distro {
+            for k in builtin.desktops() {
+                let name = format!("{}-{}", d.name, k.name);
+                if k.name == "ratspace" {
+                    let t = builtin.get(&name).unwrap();
+                    assert_eq!(
+                        t.desktop_version.as_deref(),
+                        Some(composition::RATSPACE_VERSION),
+                        "{name}"
+                    );
+                }
+                if let Some(reason) = builtin.unavailable.get(&name) {
+                    let error = builtin.get(&name).unwrap_err().to_string();
+                    assert!(
+                        !reason.is_empty() && error.contains(reason),
+                        "{name}: {error}"
+                    );
+                    continue;
+                }
+                let t = builtin.get(&name).unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(t.session, k.session, "{name}");
+                match (&t.backend, &d.disk) {
+                    (BackendSpec::Disk(spec), Some(disk)) => {
+                        assert_eq!(spec, disk, "{name}");
+                        if disk.recipe == name {
+                            assert!(t.plan.is_none(), "{name}");
+                        } else {
+                            assert!(matches!(t.plan, Some(Plan::Disk(_))), "{name}");
+                        }
+                    }
+                    (BackendSpec::Bootc(b), None) if k.name == "ratspace" => {
+                        assert_eq!(b.layers, [d.name.as_str(), "testkit"], "{name}");
+                        assert!(matches!(t.plan, Some(Plan::Bootc(_))), "{name}");
+                    }
+                    (BackendSpec::Bootc(_), None) => assert!(t.plan.is_none(), "{name}"),
+                    _ => panic!("{name}: wrong backend"),
+                }
+            }
+        }
+        for (name, version) in [
+            ("ubuntu-gnome", "46"),
+            ("mint-cinnamon", "6.6"),
+            ("nixos-gnome", "51"),
+        ] {
+            assert_eq!(
+                builtin.get(name).unwrap().desktop_version.as_deref(),
+                Some(version),
+                "{name}"
+            );
+        }
 
         // Every desktop and layer of the repo is built into the binary: a layer that is not
         // composes no target.

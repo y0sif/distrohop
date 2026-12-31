@@ -40,6 +40,11 @@ pub struct Desktop {
     /// Shell run over plain ssh, without the session's environment, once the process
     /// is up: exits non-zero until the desktop answers, and sets `detail` for the report.
     pub answers: String,
+    /// Shell that exports additional session variables before the display check.
+    /// On OpenRC it gets the main process environment, without assuming which
+    /// child process started first.
+    #[serde(default)]
+    pub session_env: String,
     /// Also wait for a frame that is not the boot splash.
     #[serde(default = "yes")]
     pub frame_check: bool,
@@ -84,6 +89,7 @@ impl Desktop {
         let shell = [
             &mut d.process,
             &mut d.answers,
+            &mut d.session_env,
             &mut d.wake,
             &mut d.per_boot,
             &mut d.tweaks,
@@ -130,10 +136,18 @@ pub fn group(s: &str) -> String {
 /// terminal opened in that session has it: the environment the session's systemd
 /// user manager holds (WAYLAND_DISPLAY or DISPLAY, D-Bus, XDG_CURRENT_DESKTOP,
 /// SWAYSOCK on Sway; desktops put it there for the apps and services they start),
-/// or with no user manager (OpenRC) the environment of the oldest process the
-/// desktop's main process started; the session type, and no trace of ssh. Fails
-/// when there is no graphical session.
+/// or with no user manager (OpenRC) the environment of the desktop or its first
+/// child. The desktop can export extra variables with `session_env`. The session
+/// has its proper type and no trace of ssh. Fails when there is no display.
 pub fn session_prelude(t: &Target) -> String {
+    let (child, extra) = if t.desktop.session_env.is_empty() {
+        (
+            r#"distrohop_pid=$(pgrep -u "$(id -u)" -o -P "${distrohop_pid:-0}" || echo "$distrohop_pid")"#,
+            String::new(),
+        )
+    } else {
+        ("", format!("{} || exit 1\n", group(&t.desktop.session_env)))
+    };
     format!(
         r#"distrohop_keep() {{
   case ${{1%%=*}} in
@@ -153,8 +167,8 @@ $distrohop_env
 DISTROHOP_ENV
 else
   distrohop_pid=$(pgrep -u "$(id -u)" -xo {pattern})
-  distrohop_pid=$(pgrep -u "$(id -u)" -o -P "${{distrohop_pid:-0}}" || echo "$distrohop_pid")
-  distrohop_from="the environment of the first process {name} started (no systemd user manager)"
+  {child}
+  distrohop_from="the {name} session environment (no systemd user manager)"
   # Values come raw, one per NUL-ended line.
   while IFS= read -r l; do
     distrohop_keep "$l" && export "$l"
@@ -165,7 +179,7 @@ fi
 unset SSH_CLIENT SSH_CONNECTION SSH_TTY distrohop_env distrohop_pid
 unset -f distrohop_keep
 export XDG_SESSION_TYPE={session}
-if [ -z "${{WAYLAND_DISPLAY:-}}${{DISPLAY:-}}" ]; then
+{extra}if [ -z "${{WAYLAND_DISPLAY:-}}${{DISPLAY:-}}" ]; then
   echo "distrohop: $(id -un) has no graphical session (no WAYLAND_DISPLAY or DISPLAY in $distrohop_from)" >&2
   exit 1
 fi
@@ -186,7 +200,13 @@ for s in $(loginctl list-sessions --no-legend | awk -v u={user} '$3==u {{print $
 done
 [ -n \"$sid\" ] || exit 1
 state=$(loginctl show-session \"$sid\" -p State --value)
-pgrep -u {user} -x {pattern} >/dev/null || exit 1
+distrohop_pid=$(pgrep -u {user} -xo {pattern}) || exit 1
+# On OpenRC the compositor may have a private dbus-run-session bus.
+# The SSH login cannot discover it at /run/user/UID/bus.
+if [ -z \"${{DBUS_SESSION_BUS_ADDRESS:-}}\" ]; then
+  distrohop_bus=$(tr '\\0' '\\n' < /proc/$distrohop_pid/environ | sed -n 's/^DBUS_SESSION_BUS_ADDRESS=//p')
+  if [ -n \"$distrohop_bus\" ]; then export DBUS_SESSION_BUS_ADDRESS=\"$distrohop_bus\"; fi
+fi
 {answers} || exit 1
 echo \"$detail, {session} session $sid $state\"",
         session = t.session,
@@ -362,6 +382,7 @@ mod tests {
             ("hyprland", "Hyprland|\\.Hyprland-wrapp"),
             ("i3", "i3|\\.i3-wrapped"),
             ("kde", "plasmashell|\\.plasmashell-wr"),
+            ("ratspace", "ratspace|\\.ratspace-wrapp"),
             ("sway", "sway|\\.sway-wrapped"),
             ("xfce", "xfce4-session|\\.xfce4-session-"),
         ];
@@ -372,6 +393,70 @@ mod tests {
             .collect();
         let want: Vec<(&str, String)> = rows.iter().map(|(n, p)| (*n, p.to_string())).collect();
         assert_eq!(got, want, "one row per desktop file, in name order");
+    }
+
+    /// A private bus is discoverable from a desktop process even over plain SSH.
+    #[test]
+    fn probe_finds_private_session_bus() {
+        let catalog = crate::targets::Catalog::load(None).unwrap();
+        let mut target = catalog.get("gentoo-xfce").unwrap().clone();
+        let mut desktop =
+            super::Desktop::parse("xfce", include_str!("../desktops/xfce.toml")).unwrap();
+        desktop.answers = r#"detail="$DBUS_SESSION_BUS_ADDRESS""#.into();
+        target.desktop = desktop.into();
+        // /proc/$$/environ retains the original environment after unset.
+        let script = format!(
+            r#"unset DBUS_SESSION_BUS_ADDRESS
+pgrep() {{ echo $$; }}
+loginctl() {{
+  case "$1 $4" in
+    list-sessions*) echo '1 1000 tester' ;;
+    *Type) echo x11 ;;
+    *State) echo active ;;
+  esac
+}}
+{}"#,
+            super::probe_script(&target)
+        );
+        let out = std::process::Command::new("bash")
+            .args(["-c", &script])
+            .env_clear()
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/private")
+            .output()
+            .unwrap();
+        assert_eq!(out.stdout, b"unix:path=/private, x11 session 1 active\n");
+    }
+
+    /// The session hook can supply a missing display or reject a stale one.
+    #[test]
+    fn session_env_runs_before_checking_the_display() {
+        let catalog = crate::targets::Catalog::load(None).unwrap();
+        let mut target = catalog.get("arch-sway").unwrap().clone();
+        for (hook, manager, expected) in [
+            ("export WAYLAND_DISPLAY=live", "return 1", Some("live")),
+            ("false", "echo WAYLAND_DISPLAY=stale", None),
+            ("", "echo WAYLAND_DISPLAY=default", Some("default")),
+            ("true", "return 1", None),
+        ] {
+            let mut desktop =
+                super::Desktop::parse("sway", include_str!("../desktops/sway.toml")).unwrap();
+            desktop.session_env = hook.into();
+            target.desktop = desktop.into();
+            let script = format!(
+                "systemctl() {{ {manager}; }}\npgrep() {{ echo $$; }}\n{}printf %s \"$WAYLAND_DISPLAY\"",
+                super::session_prelude(&target)
+            );
+            let out = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .env_clear()
+                .output()
+                .unwrap();
+            let got = out
+                .status
+                .success()
+                .then(|| String::from_utf8(out.stdout).unwrap());
+            assert_eq!(got.as_deref(), expected, "{hook} with {manager}");
+        }
     }
 
     /// A desktop file's snippet, grouped, is one command that exits as the snippet does,

@@ -1,0 +1,51 @@
+number = 9
+session = "wayland"
+process = "ratspace"
+# A detached Ratspace host answers ping too. The tty1 client must own the display.
+answers = '''
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+pid=$(pgrep -u "$(id -u)" -t tty1 -xo 'ratspace|\.ratspace-wrapp') || exit 1
+tr '\0' '\n' <"/proc/$pid/cmdline" | grep -Fxq -- --tty || exit 1
+ls -l "/proc/$pid/fd" | grep -q '/dev/dri/card' || exit 1
+ratspace -s distrohop ping >/dev/null 2>&1 || exit 1
+socket=$(ratspace session inspect distrohop | sed -n 's/^WAYLAND_DISPLAY=//p')
+test -S "$socket" || exit 1
+if test -d /run/systemd/system; then
+  test "$(systemctl --user show-environment | sed -n 's/^WAYLAND_DISPLAY=//p')" = "$socket" || exit 1
+fi
+detail="$(ratspace --version) --tty"
+'''
+# On OpenRC the first child is the Ratspace host. It creates the socket after
+# starting, so its initial environment cannot supply the display.
+session_env = '''
+WAYLAND_DISPLAY=$(ratspace session inspect distrohop | sed -n 's/^WAYLAND_DISPLAY=//p')
+export WAYLAND_DISPLAY
+test -S "$WAYLAND_DISPLAY"
+'''
+# Ratspace reserves pane-* and requires short, unique labels. Fall back to a
+# distinct label and focus the actual pane ID returned by run in either case.
+terminal = '''
+label=$title
+if [[ $label == pane-* || ${#label} -gt 64 ]] || ratspace -s distrohop pane inspect -- "$label" >/dev/null 2>&1; then
+  label="win-${title:0:48}-$$"
+fi
+ratspace -s distrohop run --label="$label" -- sh -c "$cmd" > "$XDG_RUNTIME_DIR/distrohop-$title.pane"
+'''
+focus = '''
+read -r pane < "$XDG_RUNTIME_DIR/distrohop-$title.pane" &&
+  ratspace -s distrohop --json pane focus "$pane" | grep -q '"focused": true'
+'''
+# Spacelock locks the session after five minutes by default. Keep other settings.
+tweaks = '''
+config=${XDG_CONFIG_HOME:-$HOME/.config}/ratspace/ratspace.toml
+mkdir -p "${config%/*}" &&
+if grep -qs '^[[:space:]]*\[ *spacelock *\]' "$config"; then
+  sed -i '/^[[:space:]]*\[ *spacelock *\]/,/^[[:space:]]*\[/ {
+    /^[[:space:]]*idle_seconds[[:space:]]*=/d
+    /^[[:space:]]*\[ *spacelock *\]/a idle_seconds = 0
+  }' "$config"
+else
+  printf '\n[spacelock]\nidle_seconds = 0\n' >> "$config"
+fi
+'''
+reload = ['ratspace -s distrohop reload >/dev/null']

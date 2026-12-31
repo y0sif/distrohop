@@ -1,0 +1,9 @@
+packages:
+  - ubuntu-desktop-minimal
+# The snaps an Ubuntu 24.04 Desktop (minimal) has. Subiquity turns these
+# into cloud-init `snap install` commands that run on the FIRST BOOT.
+snaps:
+  - name: firefox
+  - name: snap-store
+  - name: snapd-desktop-integration
+  - name: firmware-updater

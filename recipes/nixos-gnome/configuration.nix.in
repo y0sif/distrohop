@@ -1,7 +1,7 @@
-# distrohop's NixOS GNOME base: /etc/nixos/configuration.nix as install.sh puts it before
+# distrohop's NixOS base: /etc/nixos/configuration.nix as install.sh puts it before
 # nixos-install, next to the hardware-configuration.nix nixos-generate-config writes. The
-# NixOS manual's UEFI install with GNOME, plus the test kit: GDM autologin, ssh with
-# distrohop's key, PipeWire, GNOME Terminal. `distrohop build` fills the @...@ placeholders.
+# NixOS manual's UEFI install plus the test kit: desktop autologin, ssh with
+# distrohop's key, PipeWire and a terminal. `distrohop build` fills the @...@ placeholders.
 #
 # No updater or GC runs at boot: NixOS's defaults leave system.autoUpgrade, nix.gc and
 # nix.optimise off, and GNOME Software (PackageKit) comes only with flatpak.
@@ -21,21 +21,7 @@
   time.timeZone = "UTC";
   i18n.defaultLocale = "en_US.UTF-8";
 
-  # GNOME (Wayland only), GDM logging the guest user in. The getty on tty1 races GDM's
-  # autologin (the NixOS wiki's GNOME page).
-  services.displayManager.gdm.enable = true;
-  services.desktopManager.gnome.enable = true;
-  services.displayManager.autoLogin = {
-    enable = true;
-    user = "@USER@";
-  };
-  systemd.services."getty@tty1".enable = false;
-  systemd.services."autovt@tty1".enable = false;
-  # No first-login wizard or welcome tour over the test session.
-  services.gnome.gnome-initial-setup.enable = false;
-  environment.gnome.excludePackages = [ pkgs.gnome-tour ];
-  # The terminal distrohop opens windows with (GNOME on NixOS ships Console).
-  programs.gnome-terminal.enable = true;
+  @DESKTOP@
 
   # spice-vdagent: clipboard and resize with a SPICE viewer. The module runs the daemon only;
   # GNOME starts no autostart entry marked X-systemd-skip, as the agent's is.

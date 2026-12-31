@@ -31,15 +31,7 @@ autoinstall:
   # Ubuntu Desktop uses the HWE kernel.
   kernel:
     flavor: hwe
-  packages:
-    - ubuntu-desktop-minimal
-  # The snaps an Ubuntu 24.04 Desktop (minimal) has. Subiquity turns these
-  # into cloud-init `snap install` commands that run on the FIRST BOOT.
-  snaps:
-    - name: firefox
-    - name: snap-store
-    - name: snapd-desktop-integration
-    - name: firmware-updater
+  @PACKAGES@
   drivers:
     install: false
   codecs:
@@ -89,17 +81,7 @@ autoinstall:
       # Keep cloud-init: it finishes the install (snaps) on the first boot.
       apt-get install -y cloud-init
       apt-get autoremove -y
-      # GDM autologin for the guest user. Wayland is GDM's default; WaylandEnable stays commented.
-      f=/etc/gdm3/custom.conf
-      sed -i -e 's/^#\s*AutomaticLoginEnable\s*=.*/AutomaticLoginEnable=true/' \
-             -e 's/^#\s*AutomaticLogin\s*=.*/AutomaticLogin=@USER@/' "$f"
-      if ! grep -q '^AutomaticLoginEnable=true' "$f" || ! grep -q '^AutomaticLogin=@USER@' "$f"; then
-        sed -i '/^\[daemon\]/a AutomaticLoginEnable=true\nAutomaticLogin=@USER@' "$f"
-      fi
-      # The guest user has been through GNOME's first-login welcome, else it shows on every fresh overlay.
-      install -d -o @USER@ -g @USER@ -m 0755 /home/@USER@/.config
-      echo yes > /home/@USER@/.config/gnome-initial-setup-done
-      chown @USER@:@USER@ /home/@USER@/.config/gnome-initial-setup-done
+      @DESKTOP@
       # A login keyring with an empty password, which gnome-keyring unlocks without asking,
       # so apps get the Secret Service API (org.freedesktop.secrets) as after a password
       # login. A password login makes and unlocks it with the password (pam_gnome_keyring);
@@ -142,10 +124,10 @@ autoinstall:
       sed -i 's/^Prompt=.*/Prompt=never/' /etc/update-manager/release-upgrades
       grep -qx 'Prompt=never' /etc/update-manager/release-upgrades
       rm -f /var/lib/ubuntu-release-upgrader/release-upgrade-available
-      for p in ubuntu-desktop-minimal gdm3 gnome-shell openssh-server network-manager cloud-init; do
+      for p in @VERIFY@ openssh-server network-manager cloud-init; do
         [ "$(dpkg-query -W -f '${db:Status-Status}' "$p")" = installed ]
       done
-      dpkg-query -W -f '${Package} ${Version}\n' gnome-shell gdm3 ubuntu-desktop-minimal linux-generic-hwe-24.04 > /root/distrohop-versions.txt
+      dpkg-query -W -f '${Package} ${Version}\n' @VERIFY@ linux-generic-hwe-24.04 > /root/distrohop-versions.txt
       EOF
     - curtin in-target -- sh /root/distrohop-late-target.sh > /dev/ttyS0 2>&1
     - cat /proc/net/dev > /target/root/distrohop-netdev-late-end.txt

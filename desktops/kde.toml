@@ -12,18 +12,28 @@ detail="Plasma $(printf '%s' "$v" | tr -dc '0-9.')"
 # The power button (`distrohop stop`) opens the logout screen, which waits for an answer:
 # it shuts down instead.
 per_boot = """
-kwriteconfig6 --file powerdevilrc --group AC --group SuspendAndShutdown \
-  --key PowerButtonAction 8
+if command -v kwriteconfig6 >/dev/null; then
+  kwriteconfig6 --file powerdevilrc --group AC --group SuspendAndShutdown --key PowerButtonAction 8
+else
+  kwriteconfig5 --file powermanagementprofilesrc --group AC --group HandleButtonEvents --key powerButtonAction 8
+fi
 """
 # Plasma dims the screen and locks it after 5 min idle and turns it off after 10
-# (Powerdevil's AC profile, the one a VM gets).
+# (Powerdevil's AC profile, the one a VM gets). Plasma 5 enables idle actions
+# by presence of their config groups. Only the VM's AC profile is changed.
 tweaks = """
-kwriteconfig6 --file kscreenlockerrc --group Daemon --key Autolock false && \
-  kwriteconfig6 --file kscreenlockerrc --group Daemon --key LockOnResume false && \
-  kwriteconfig6 --file powerdevilrc --group AC --group Display \
-  --key DimDisplayWhenIdle false && \
-  kwriteconfig6 --file powerdevilrc --group AC --group Display \
-  --key TurnOffDisplayWhenIdle false
+if command -v kwriteconfig6 >/dev/null; then
+  write=kwriteconfig6
+  kwriteconfig6 --file powerdevilrc --group AC --group Display --key DimDisplayWhenIdle false && \
+    kwriteconfig6 --file powerdevilrc --group AC --group Display --key TurnOffDisplayWhenIdle false
+else
+  write=kwriteconfig5
+  drop() { kwriteconfig5 --file powermanagementprofilesrc --group AC --group "$1" --key "$2" --delete; }
+  drop DimDisplay idleTime && drop DPMSControl idleTime && drop DPMSControl lockBeforeTurnOff && \
+    drop SuspendSession idleTime && drop SuspendSession suspendType
+fi && \
+  "$write" --file kscreenlockerrc --group Daemon --key Autolock false && \
+  "$write" --file kscreenlockerrc --group Daemon --key LockOnResume false
 """
 # The screen locker (in KWin, up when the desktop answers) and Powerdevil (it may not be on
 # D-Bus yet) read their config again when asked.

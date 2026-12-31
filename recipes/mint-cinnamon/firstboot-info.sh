@@ -5,7 +5,7 @@ echo "== installer NIC at late start"; S cat /root/distrohop-netdev-late-start.t
 echo "== installer NIC at late end"; S cat /root/distrohop-netdev-late-end.txt
 echo "== this boot's NIC"; cat /proc/net/dev
 echo "== apt Fetched lines in installer logs"; S sh -c 'grep -rh "Fetched" /var/log/installer/ 2>/dev/null' || true
-echo "== autologin"; S cat /root/distrohop-autologin.txt; grep -rs '^autologin\|^user-session\|^greeter-session' /etc/lightdm/
+echo "== autologin"; if S test -f /root/distrohop-autologin.txt; then S cat /root/distrohop-autologin.txt; fi; grep -rs '^autologin\|^user-session\|^greeter-session' /etc/lightdm/
 echo "== sessions"; loginctl list-sessions; for s in $(loginctl list-sessions --no-legend | awk '{print $1}'); do loginctl show-session "$s" -p Name -p Type -p State -p Class -p Desktop -p Service; done
 echo "== session environment (systemd user manager)"; systemctl --user show-environment | grep -E '^(DISPLAY|XAUTHORITY|WAYLAND_DISPLAY|XDG_CURRENT_DESKTOP|XDG_SESSION_TYPE|DBUS_SESSION_BUS_ADDRESS)='
 echo "== tools a scenario uses"; for c in curl gnome-terminal pw-play pw-cli pw-metadata gdbus gsettings getfacl xdotool wmctrl; do printf '%s: %s\n' "$c" "$(command -v "$c" || echo missing)"; done; systemctl --user is-active pipewire.service pipewire-pulse.service wireplumber.service

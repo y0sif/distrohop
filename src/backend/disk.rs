@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail};
 
 use super::sealed::{BuildDomain, Sealed, on_path, run_tool};
 use super::{Backend, BaseState, Booted, human_bytes, iso};
+use crate::composition::{Plan, disk};
 use crate::desktop::secs;
 use crate::libvirt::{self, BUILD_SIZE, DomainSpec, KernelBoot, Size, Spice};
 use crate::ssh::{Reply, Ssh, sh_quote};
@@ -222,17 +223,7 @@ impl<'a> Disk<'a> {
         let b = &self.base.dirs.build;
         let hash = password_hash(&self.target().password)?;
         let hostname = self.target().main_domain();
-        let mut vars = vec![
-            ("@SSH_PUBKEY@", public_key.to_string()),
-            ("@PASSWORD_HASH@", hash),
-            ("@USER@", self.target().user.clone()),
-            ("@HOSTNAME@", hostname.clone()),
-        ];
-        // Set exactly when the recipe makes swap ([`Catalog::check_swap`]).
-        if let Some(gib) = self.spec.swap_gib {
-            vars.push(("@SWAP_GIB@", gib.to_string()));
-        }
-        let vars: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let vars = seed_vars(self.target(), self.spec, public_key, hash)?;
         let mut files = Vec::new();
         for (src, dst) in kind.files {
             let template = self
@@ -515,7 +506,11 @@ impl<'a> Disk<'a> {
             .catalog
             .read_file(&format!("recipes/{}/firstboot-info.sh", self.spec.recipe))?;
         // Facts for the log: a command among them failing does not fail the build.
-        let mut info = ssh.script_status(&format!("{sudo}{info_script}"))?.1;
+        let desktop = sh_quote(&d.process);
+        let mut info = ssh.script_status(&format!(
+            "{sudo}desktop={desktop}\necho \"== desktop: $desktop\"; pgrep -a -u {user} -x \"$desktop\"\n\
+             if [ \"$desktop\" = ratspace ]; then ratspace --version; ratspace session list; fi\n{info_script}"
+        ))?.1;
         info.push_str("== fstrim\n");
         info.push_str(&ssh.script_status(&format!("{sudo}S fstrim -av"))?.1);
         fs::write(self.base.dirs.logs.join("firstboot-info.txt"), &info)?;
@@ -688,8 +683,33 @@ fn isolinux_entry(cfg: &str, label: &str) -> Result<(String, String, String)> {
     }
 }
 
+/// Desktop setup can itself use the target's login name. Expand its fragments first.
+fn seed_vars(
+    t: &Target,
+    spec: &DiskSpec,
+    key: &str,
+    hash: String,
+) -> Result<Vec<(&'static str, String)>> {
+    let mut vars = match &t.plan {
+        Some(Plan::Disk(vars)) => vars.clone(),
+        Some(Plan::Bootc(_)) => bail!("a disk installer cannot use a bootc layer"),
+        None => disk::defaults(spec.installer),
+    };
+    vars.extend([
+        ("@SSH_PUBKEY@", key.into()),
+        ("@PASSWORD_HASH@", hash),
+        ("@USER@", t.user.clone()),
+        ("@HOSTNAME@", t.main_domain()),
+    ]);
+    // Set exactly when the recipe makes swap ([`Catalog::check_swap`]).
+    if let Some(gib) = spec.swap_gib {
+        vars.push(("@SWAP_GIB@", gib.to_string()));
+    }
+    Ok(vars)
+}
+
 /// Fills `@NAME@` placeholders; fails when one is left.
-fn render(template: &str, vars: &[(&str, &str)]) -> Result<String> {
+fn render(template: &str, vars: &[(&str, String)]) -> Result<String> {
     let mut out = template.to_string();
     for (key, value) in vars {
         out = out.replace(key, value);
@@ -796,6 +816,47 @@ fn password_hash(password: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_installer_seeds() -> Result<()> {
+        let catalog = Catalog::load(None)?;
+        for name in catalog.names() {
+            let t = catalog.get(name)?;
+            let crate::targets::BackendSpec::Disk(spec) = &t.backend else {
+                continue;
+            };
+            let vars = seed_vars(t, spec, "public-key", "hashed-password".into())?;
+            for (src, _) in installer(spec.installer).files {
+                let template = catalog.read_file(&format!("recipes/{}/{src}", spec.recipe))?;
+                let seed = render(&template, &vars).with_context(|| format!("{name}: {src}"))?;
+                // Parse the actual shell, including the chroot heredocs passed to
+                // the installed system and the YAML block scalar on Ubuntu.
+                let script = match *src {
+                    "user-data.in" => seed
+                        .split_once("<<'EOF'\n")
+                        .unwrap()
+                        .1
+                        .split_once("\n      EOF\n")
+                        .unwrap()
+                        .0
+                        .replace("\n      ", "\n"),
+                    "install.sh.in" if spec.installer == Installer::GentooLivecd => {
+                        seed.replace("<<'CHROOT'", "").replace("\nCHROOT\n", "\n")
+                    }
+                    "late.sh.in" => seed.replace("<<'DESKTOP'", "").replace("\nDESKTOP\n", "\n"),
+                    "install.sh.in" | "distrohop.start.in" => seed,
+                    _ => continue,
+                };
+                let check = Command::new("bash").args(["-n", "-c", &script]).output()?;
+                assert!(
+                    check.status.success() && check.stderr.is_empty(),
+                    "{name}: {src}: {}",
+                    String::from_utf8_lossy(&check.stderr)
+                );
+            }
+        }
+        Ok(())
+    }
 
     /// An isolinux entry is the lines from its `LABEL` to the next `LABEL`, keys in
     /// any case, `KERNEL` as `LINUX`; `MENU LABEL` is not a label; an entry without
