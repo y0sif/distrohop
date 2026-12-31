@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>distrohop | Test your app across Linux desktops.</title>
-  <meta name="description" content="Test Linux apps on 19 distro and desktop combinations in local virtual machines. Run a scenario, check the result and reset in seconds.">
+  <meta name="description" content="Test Linux apps in local virtual machines with 47 desktop setups across 6 distros. Run a scenario, check the result and reset in seconds.">
   <meta name="theme-color" content="#101314">
   <link rel="canonical" href="https://y0sif.github.io/distrohop/">
   <link rel="icon" href="icon.svg?v=hoop" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
   <meta property="og:title" content="distrohop | Test your app across Linux desktops.">
-  <meta property="og:description" content="Test your Linux app on the desktops you don't run.">
+  <meta property="og:description" content="Test your Linux app on 47 desktop setups across 6 distros in local virtual machines.">
   <meta property="og:url" content="https://y0sif.github.io/distrohop/">
   <meta property="og:type" content="website">
 </head>
@@ -24,7 +24,7 @@
   </header>
   <main>
     <h1>Test your app across Linux desktops.</h1>
-    <p class="intro">Choose from 19 setups across 6 distros. Build a base once, then run each test in a fresh local virtual machine.</p>
+    <p class="intro">Choose from 47 setups across 6 distros. Build a base once, then run each test in a fresh local virtual machine.</p>
 
     <section id="install">
       <div class="heading">
@@ -57,6 +57,7 @@
               <option value="arch-hyprland">Arch Linux / Hyprland</option>
               <option value="arch-i3">Arch Linux / i3</option>
               <option value="arch-kde">Arch Linux / KDE Plasma</option>
+              <option value="arch-ratspace">Arch Linux / Ratspace</option>
               <option value="arch-xfce">Arch Linux / Xfce</option>
             </optgroup>
             <optgroup label="Fedora">
@@ -65,14 +66,47 @@
               <option value="fedora-gnome">Fedora / GNOME</option>
               <option value="fedora-i3">Fedora / i3</option>
               <option value="fedora-kde">Fedora / KDE Plasma</option>
+              <option value="fedora-ratspace">Fedora / Ratspace</option>
               <option value="fedora-sway">Fedora / Sway</option>
               <option value="fedora-xfce">Fedora / Xfce</option>
             </optgroup>
-            <optgroup label="ISO installs">
+            <optgroup label="Gentoo">
+              <option value="gentoo-cinnamon">Gentoo / Cinnamon</option>
+              <option value="gentoo-gnome">Gentoo / GNOME</option>
+              <option value="gentoo-i3">Gentoo / i3</option>
+              <option value="gentoo-kde">Gentoo / KDE Plasma</option>
+              <option value="gentoo-ratspace">Gentoo / Ratspace</option>
               <option value="gentoo-sway">Gentoo / Sway</option>
+              <option value="gentoo-xfce">Gentoo / Xfce</option>
+            </optgroup>
+            <optgroup label="Linux Mint">
               <option value="mint-cinnamon">Linux Mint / Cinnamon</option>
+              <option value="mint-gnome">Linux Mint / GNOME</option>
+              <option value="mint-i3">Linux Mint / i3</option>
+              <option value="mint-kde">Linux Mint / KDE Plasma</option>
+              <option value="mint-ratspace">Linux Mint / Ratspace</option>
+              <option value="mint-sway">Linux Mint / Sway</option>
+              <option value="mint-xfce">Linux Mint / Xfce</option>
+            </optgroup>
+            <optgroup label="NixOS">
+              <option value="nixos-cinnamon">NixOS / Cinnamon</option>
+              <option value="nixos-cosmic">NixOS / COSMIC</option>
               <option value="nixos-gnome">NixOS / GNOME</option>
+              <option value="nixos-hyprland">NixOS / Hyprland</option>
+              <option value="nixos-i3">NixOS / i3</option>
+              <option value="nixos-kde">NixOS / KDE Plasma</option>
+              <option value="nixos-ratspace">NixOS / Ratspace</option>
+              <option value="nixos-sway">NixOS / Sway</option>
+              <option value="nixos-xfce">NixOS / Xfce</option>
+            </optgroup>
+            <optgroup label="Ubuntu">
+              <option value="ubuntu-cinnamon">Ubuntu / Cinnamon</option>
               <option value="ubuntu-gnome">Ubuntu / GNOME</option>
+              <option value="ubuntu-i3">Ubuntu / i3</option>
+              <option value="ubuntu-kde">Ubuntu / KDE Plasma</option>
+              <option value="ubuntu-ratspace">Ubuntu / Ratspace</option>
+              <option value="ubuntu-sway">Ubuntu / Sway</option>
+              <option value="ubuntu-xfce">Ubuntu / Xfce</option>
             </optgroup>
           </select>
         </label>
@@ -88,6 +122,7 @@
         </div>
       </div>
       <p class="note">The test writes a line in a terminal, reads it back over SSH and saves a screenshot.</p>
+      <p class="note">20 setups are verified and 27 more are available to try. Run <code>distrohop ls</code> to check each setup and see why 7 combinations are unavailable.</p>
     </section>
 
     <section id="scenarios">
